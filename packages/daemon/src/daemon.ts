@@ -365,10 +365,12 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
     }
   }
   const inFlightCommandBodyWaits = new Map<string, Promise<void>>();
-  const failedCommandBodyCleanups = new Map<
-    string,
-    { readonly redactedSignals: readonly string[]; readonly maxExpiredBefore: number | null }
-  >();
+  type BodiesCleanupSpec = {
+    readonly redactedSignals: readonly string[];
+    readonly deletedRevisions: readonly { readonly signalId: string; readonly rev: number }[];
+    readonly maxExpiredBefore: number | null;
+  };
+  const failedCommandBodyCleanups = new Map<string, BodiesCleanupSpec>();
   const inFlightBackgroundBodyOps = new Set<Promise<void>>();
 
   const makeThrottledBodiesRetryLogger = (
@@ -714,15 +716,12 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
       return { seq: eventSeq, message: msg };
     };
 
-    const runBodiesCleanupTasks = async (
-      redactedSignals: readonly string[],
-      maxExpiredBefore: number | null,
-    ): Promise<void> => {
+    const runBodiesCleanupTasks = async (spec: BodiesCleanupSpec): Promise<void> => {
       if (bodiesStore === null) {
         throw new Error('BodiesStore is closed');
       }
       const activeBodiesStore = bodiesStore;
-      for (const sigId of redactedSignals) {
+      for (const sigId of spec.redactedSignals) {
         await activeBodiesStore.deleteSignal(
           sigId,
           makeThrottledBodiesRetryLogger('bodies_delete_busy_retry', {
@@ -732,21 +731,45 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           shutdownController.signal,
         );
       }
-      if (maxExpiredBefore !== null) {
-        await activeBodiesStore.deleteExpiredBefore(
-          maxExpiredBefore,
+      for (const revSpec of spec.deletedRevisions) {
+        await activeBodiesStore.deleteRevision(
+          revSpec.signalId,
+          revSpec.rev,
           makeThrottledBodiesRetryLogger('bodies_delete_busy_retry', {
-            phase: 'expire_bodies',
-            before: maxExpiredBefore,
+            phase: 'rejected_command',
+            signalId: revSpec.signalId,
+            rev: revSpec.rev,
           }),
           shutdownController.signal,
         );
+      }
+      if (spec.maxExpiredBefore !== null) {
+        await activeBodiesStore.deleteExpiredBefore(
+          spec.maxExpiredBefore,
+          makeThrottledBodiesRetryLogger('bodies_delete_busy_retry', {
+            phase: 'expire_bodies',
+            before: spec.maxExpiredBefore,
+          }),
+          shutdownController.signal,
+        );
+        for (const [oldCmdId, oldSpec] of failedCommandBodyCleanups.entries()) {
+          if (
+            oldSpec.redactedSignals.length === 0 &&
+            oldSpec.deletedRevisions.length === 0 &&
+            oldSpec.maxExpiredBefore !== null &&
+            oldSpec.maxExpiredBefore <= spec.maxExpiredBefore
+          ) {
+            failedCommandBodyCleanups.delete(oldCmdId);
+          }
+        }
       }
     };
 
     const scheduleBodiesCleanupAfterCommittedEvents = (
       commandId: string,
       decisionEvents: readonly Event[],
+      extraRedactedSignalId?: string,
+      rejectedRevision?: { readonly signalId: string; readonly rev: number },
     ): Promise<void> | undefined => {
       if (bodiesStore === null) {
         return undefined;
@@ -763,11 +786,27 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
               : Math.max(maxExpiredBefore, ev.payload.before);
         }
       }
-      if (redactedSignals.length === 0 && maxExpiredBefore === null) {
+      if (
+        extraRedactedSignalId !== undefined &&
+        !redactedSignals.includes(extraRedactedSignalId)
+      ) {
+        redactedSignals.push(extraRedactedSignalId);
+      }
+      const deletedRevisions = rejectedRevision !== undefined ? [rejectedRevision] : [];
+      if (
+        redactedSignals.length === 0 &&
+        deletedRevisions.length === 0 &&
+        maxExpiredBefore === null
+      ) {
         return undefined;
       }
+      const spec: BodiesCleanupSpec = {
+        redactedSignals,
+        deletedRevisions,
+        maxExpiredBefore,
+      };
       hooks?.onAfterEventCommitBeforeBodyDelete?.();
-      const cleanupPromise = runBodiesCleanupTasks(redactedSignals, maxExpiredBefore);
+      const cleanupPromise = runBodiesCleanupTasks(spec);
 
       inFlightCommandBodyWaits.set(commandId, cleanupPromise);
       const tracked = cleanupPromise
@@ -776,10 +815,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         })
         .catch((err: unknown) => {
           if (!(err instanceof BodiesStoreAbortError) && !shuttingDown) {
-            failedCommandBodyCleanups.set(commandId, {
-              redactedSignals,
-              maxExpiredBefore,
-            });
+            failedCommandBodyCleanups.set(commandId, spec);
             logger.error('bodies_cleanup_failed', {
               commandId,
               error: err instanceof Error ? err.message : String(err),
@@ -806,7 +842,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
       }
       const failedSpec = failedCommandBodyCleanups.get(commandId);
       if (failedSpec !== undefined) {
-        await runBodiesCleanupTasks(failedSpec.redactedSignals, failedSpec.maxExpiredBefore);
+        await runBodiesCleanupTasks(failedSpec);
         failedCommandBodyCleanups.delete(commandId);
       }
     };
@@ -1053,34 +1089,21 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
             message: evolved.message,
           };
         }
+        const extraUnavailableSignalId =
+          wroteSignalRev !== null && !isSignalBodyAvailable(state, wroteSignalRev.signalId)
+            ? wroteSignalRev.signalId
+            : undefined;
         postCommitBodyWait = scheduleBodiesCleanupAfterCommittedEvents(
           storedRecord.id,
           decisionEvents,
+          extraUnavailableSignalId,
         );
-        if (
-          wroteSignalRev !== null &&
-          bodiesStore !== null &&
-          !isSignalBodyAvailable(state, wroteSignalRev.signalId)
-        ) {
-          await bodiesStore.deleteSignal(
-            wroteSignalRev.signalId,
-            makeThrottledBodiesRetryLogger('bodies_delete_busy_retry', {
-              phase: 'post_commit_unavailable',
-              signalId: wroteSignalRev.signalId,
-            }),
-            shutdownController.signal,
-          );
-        }
-      } else if (wroteSignalRev !== null && bodiesStore !== null) {
-        await bodiesStore.deleteRevision(
-          wroteSignalRev.signalId,
-          wroteSignalRev.rev,
-          makeThrottledBodiesRetryLogger('bodies_delete_busy_retry', {
-            phase: 'rejected_command',
-            signalId: wroteSignalRev.signalId,
-            rev: wroteSignalRev.rev,
-          }),
-          shutdownController.signal,
+      } else if (wroteSignalRev !== null) {
+        postCommitBodyWait = scheduleBodiesCleanupAfterCommittedEvents(
+          storedRecord.id,
+          [],
+          undefined,
+          wroteSignalRev,
         );
       }
 
@@ -2133,39 +2156,58 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           if (frame.kind === 'oversize') {
             const errId = extractRequestIdFromHead(frame.head);
             const nextChain = socketChain.then(() => {
-              sendResponse(socket, errId, {
-                ok: false,
-                code: 'bad_request',
-                message: `Request exceeds maximum size of ${String(MAX_IPC_REQUEST_BYTES)} bytes`,
-              });
+              try {
+                sendResponse(socket, errId, {
+                  ok: false,
+                  code: 'bad_request',
+                  message: `Request exceeds maximum size of ${String(MAX_IPC_REQUEST_BYTES)} bytes`,
+                });
+              } catch (err: unknown) {
+                logger.error('socket_oversize_reply_failed', {
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
             });
             socketChain = nextChain;
             activeLineChains.add(nextChain);
-            void nextChain.finally(() => {
-              activeLineChains.delete(nextChain);
-            });
+            void nextChain
+              .finally(() => {
+                activeLineChains.delete(nextChain);
+              })
+              .catch(() => undefined);
             continue;
           }
           if (frame.line.trim().length === 0) {
             continue;
           }
-          const nextChain = socketChain.then(() =>
-            handleLine(socket, connState, frame.line).catch((err: unknown) => {
+          const nextChain = socketChain.then(async () => {
+            try {
+              await handleLine(socket, connState, frame.line);
+            } catch (err: unknown) {
               logger.error('socket_line_unhandled_error', {
                 error: err instanceof Error ? err.message : String(err),
               });
-              sendResponse(socket, 'unknown', {
-                ok: false,
-                code: 'internal',
-                message: 'Internal server error',
-              });
-            }),
-          );
+              try {
+                const reqId = extractRequestIdFromHead(frame.line);
+                sendResponse(socket, reqId, {
+                  ok: false,
+                  code: 'internal',
+                  message: 'Internal server error',
+                });
+              } catch (replyErr: unknown) {
+                logger.error('socket_error_reply_failed', {
+                  error: replyErr instanceof Error ? replyErr.message : String(replyErr),
+                });
+              }
+            }
+          });
           socketChain = nextChain;
           activeLineChains.add(nextChain);
-          void nextChain.finally(() => {
-            activeLineChains.delete(nextChain);
-          });
+          void nextChain
+            .finally(() => {
+              activeLineChains.delete(nextChain);
+            })
+            .catch(() => undefined);
         }
       });
 
