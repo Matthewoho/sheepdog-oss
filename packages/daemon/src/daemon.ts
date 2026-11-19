@@ -365,6 +365,10 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
     }
   }
   const inFlightCommandBodyWaits = new Map<string, Promise<void>>();
+  const failedCommandBodyCleanups = new Map<
+    string,
+    { readonly redactedSignals: readonly string[]; readonly maxExpiredBefore: number | null }
+  >();
   const inFlightBackgroundBodyOps = new Set<Promise<void>>();
 
   const makeThrottledBodiesRetryLogger = (
@@ -710,6 +714,36 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
       return { seq: eventSeq, message: msg };
     };
 
+    const runBodiesCleanupTasks = async (
+      redactedSignals: readonly string[],
+      maxExpiredBefore: number | null,
+    ): Promise<void> => {
+      if (bodiesStore === null) {
+        throw new Error('BodiesStore is closed');
+      }
+      const activeBodiesStore = bodiesStore;
+      for (const sigId of redactedSignals) {
+        await activeBodiesStore.deleteSignal(
+          sigId,
+          makeThrottledBodiesRetryLogger('bodies_delete_busy_retry', {
+            phase: 'redact',
+            signalId: sigId,
+          }),
+          shutdownController.signal,
+        );
+      }
+      if (maxExpiredBefore !== null) {
+        await activeBodiesStore.deleteExpiredBefore(
+          maxExpiredBefore,
+          makeThrottledBodiesRetryLogger('bodies_delete_busy_retry', {
+            phase: 'expire_bodies',
+            before: maxExpiredBefore,
+          }),
+          shutdownController.signal,
+        );
+      }
+    };
+
     const scheduleBodiesCleanupAfterCommittedEvents = (
       commandId: string,
       decisionEvents: readonly Event[],
@@ -733,33 +767,25 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         return undefined;
       }
       hooks?.onAfterEventCommitBeforeBodyDelete?.();
-      const activeBodiesStore = bodiesStore;
-      const cleanupPromise = (async (): Promise<void> => {
-        for (const sigId of redactedSignals) {
-          await activeBodiesStore.deleteSignal(
-            sigId,
-            makeThrottledBodiesRetryLogger('bodies_delete_busy_retry', {
-              phase: 'redact',
-              signalId: sigId,
-            }),
-            shutdownController.signal,
-          );
-        }
-        if (maxExpiredBefore !== null) {
-          await activeBodiesStore.deleteExpiredBefore(
-            maxExpiredBefore,
-            makeThrottledBodiesRetryLogger('bodies_delete_busy_retry', {
-              phase: 'expire_bodies',
-              before: maxExpiredBefore,
-            }),
-            shutdownController.signal,
-          );
-        }
-      })();
+      const cleanupPromise = runBodiesCleanupTasks(redactedSignals, maxExpiredBefore);
 
       inFlightCommandBodyWaits.set(commandId, cleanupPromise);
       const tracked = cleanupPromise
-        .catch(() => undefined)
+        .then(() => {
+          failedCommandBodyCleanups.delete(commandId);
+        })
+        .catch((err: unknown) => {
+          if (!(err instanceof BodiesStoreAbortError) && !shuttingDown) {
+            failedCommandBodyCleanups.set(commandId, {
+              redactedSignals,
+              maxExpiredBefore,
+            });
+            logger.error('bodies_cleanup_failed', {
+              commandId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })
         .finally(() => {
           if (inFlightCommandBodyWaits.get(commandId) === cleanupPromise) {
             inFlightCommandBodyWaits.delete(commandId);
@@ -768,6 +794,21 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         });
       inFlightBackgroundBodyOps.add(tracked);
       return cleanupPromise;
+    };
+
+    const ensureCommandBodyCleanupConfirmed = async (
+      commandId: string,
+      initialWait?: Promise<void>,
+    ): Promise<void> => {
+      const activeWait = initialWait ?? inFlightCommandBodyWaits.get(commandId);
+      if (activeWait !== undefined) {
+        await activeWait;
+      }
+      const failedSpec = failedCommandBodyCleanups.get(commandId);
+      if (failedSpec !== undefined) {
+        await runBodiesCleanupTasks(failedSpec.redactedSignals, failedSpec.maxExpiredBefore);
+        failedCommandBodyCleanups.delete(commandId);
+      }
     };
 
     const applyCommittedEvents = (
@@ -1432,27 +1473,23 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
       });
 
       if (outcome.kind === 'ok') {
-        const pendingBodyWait =
-          outcome.postCommitBodyWait ?? inFlightCommandBodyWaits.get(input.envelope.id);
-        if (pendingBodyWait !== undefined) {
-          try {
-            await pendingBodyWait;
-          } catch (err) {
-            if (err instanceof BodiesStoreAbortError || shuttingDown) {
-              sendResponse(socket, reqId, {
-                ok: false,
-                code: 'shutting_down',
-                message: 'Daemon is shutting down',
-              });
-              return;
-            }
+        try {
+          await ensureCommandBodyCleanupConfirmed(input.envelope.id, outcome.postCommitBodyWait);
+        } catch (err) {
+          if (err instanceof BodiesStoreAbortError || shuttingDown) {
             sendResponse(socket, reqId, {
               ok: false,
-              code: 'internal',
-              message: 'Internal storage error',
+              code: 'shutting_down',
+              message: 'Daemon is shutting down',
             });
             return;
           }
+          sendResponse(socket, reqId, {
+            ok: false,
+            code: 'internal',
+            message: 'Internal storage error',
+          });
+          return;
         }
         hooks?.onAfterCommitBeforeReply?.();
         sendResponse(socket, reqId, { ok: true, result: outcome.result });
@@ -1714,26 +1751,23 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
             });
             return;
           }
-          const pendingBodyWait = inFlightCommandBodyWaits.get(parsed.data.id);
-          if (pendingBodyWait !== undefined) {
-            try {
-              await pendingBodyWait;
-            } catch (err) {
-              if (err instanceof BodiesStoreAbortError || shuttingDown) {
-                sendResponse(socket, reqId, {
-                  ok: false,
-                  code: 'shutting_down',
-                  message: 'Daemon is shutting down',
-                });
-                return;
-              }
+          try {
+            await ensureCommandBodyCleanupConfirmed(parsed.data.id);
+          } catch (err) {
+            if (err instanceof BodiesStoreAbortError || shuttingDown) {
               sendResponse(socket, reqId, {
                 ok: false,
-                code: 'internal',
-                message: 'Internal storage error',
+                code: 'shutting_down',
+                message: 'Daemon is shutting down',
               });
               return;
             }
+            sendResponse(socket, reqId, {
+              ok: false,
+              code: 'internal',
+              message: 'Internal storage error',
+            });
+            return;
           }
           sendResponse(socket, reqId, {
             ok: true,
@@ -2115,7 +2149,18 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           if (frame.line.trim().length === 0) {
             continue;
           }
-          const nextChain = socketChain.then(() => handleLine(socket, connState, frame.line));
+          const nextChain = socketChain.then(() =>
+            handleLine(socket, connState, frame.line).catch((err: unknown) => {
+              logger.error('socket_line_unhandled_error', {
+                error: err instanceof Error ? err.message : String(err),
+              });
+              sendResponse(socket, 'unknown', {
+                ok: false,
+                code: 'internal',
+                message: 'Internal server error',
+              });
+            }),
+          );
           socketChain = nextChain;
           activeLineChains.add(nextChain);
           void nextChain.finally(() => {
