@@ -1,0 +1,360 @@
+import { createConnection, type Socket } from 'node:net';
+import { join, resolve } from 'node:path';
+import { NdjsonLineReader } from './ndjson.js';
+import {
+  EventsReadResultSchema,
+  HealthResultSchema,
+  HelloResultSchema,
+  IpcResponseSchema,
+  QueryItemResultSchema,
+  QueryObligationResultSchema,
+  QueryStateResultSchema,
+  SignalBodyResultSchema,
+  SignalGetResultSchema,
+  SubmitResultSchema,
+  SubmittedCommandEnvelopeSchema,
+  hasDuplicateJsonKeys,
+  validateSocketPath,
+  type EventsReadResult,
+  type HealthResult,
+  type IpcErrorCode,
+  type QueryItemResult,
+  type QueryObligationResult,
+  type QueryStateResult,
+  type SignalBodyResult,
+  type SignalGetResult,
+  type SubmitResult,
+} from './protocol.js';
+
+export interface SubmittedCommandInput {
+  readonly id: string;
+  readonly type: string;
+  readonly actor: string;
+  readonly expectedRev?: number;
+  readonly payload: unknown;
+}
+
+export interface ConnectOptions {
+  readonly dataDir: string;
+  readonly token?: string;
+}
+
+/** Error returned by the daemon IPC layer (separate from kernel command `Rejection`). */
+export class SheepdogRpcError extends Error {
+  readonly code: IpcErrorCode;
+
+  constructor(code: IpcErrorCode, message: string) {
+    super(message);
+    this.name = 'SheepdogRpcError';
+    this.code = code;
+  }
+}
+
+interface PendingRpc {
+  readonly resolve: (result: unknown) => void;
+  readonly reject: (err: Error) => void;
+}
+
+function asError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+export function prepareSubmittedCommand(
+  commandOrRaw: SubmittedCommandInput | { readonly raw: string | Uint8Array },
+): { readonly id: string; readonly type: string; readonly rawCommandText: string } {
+  let rawCommandText: string;
+  if ('raw' in commandOrRaw) {
+    rawCommandText =
+      typeof commandOrRaw.raw === 'string'
+        ? commandOrRaw.raw
+        : Buffer.from(commandOrRaw.raw).toString('utf8');
+    if (hasDuplicateJsonKeys(rawCommandText)) {
+      throw new Error('Command JSON is invalid or contains duplicate object keys');
+    }
+  } else {
+    rawCommandText = JSON.stringify(commandOrRaw);
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawCommandText);
+  } catch (err) {
+    throw new Error(`Invalid command JSON: ${asError(err).message}`);
+  }
+
+  const envelope = SubmittedCommandEnvelopeSchema.safeParse(parsedJson);
+  if (!envelope.success) {
+    throw new Error(
+      `Invalid submitted command envelope: ${envelope.error.issues[0]?.message ?? 'invalid'}`,
+    );
+  }
+
+  return {
+    id: envelope.data.id,
+    type: envelope.data.type,
+    rawCommandText,
+  };
+}
+
+/** Persistent NDJSON-over-Unix-socket connection supporting pipelined requests. */
+export class SheepdogConnection {
+  private readonly socket: Socket;
+  private readonly reader = new NdjsonLineReader();
+  private readonly pending = new Map<string, PendingRpc>();
+  private nextReqNum = 1;
+  private closed = false;
+  private closeError: Error | null = null;
+  private readonly closedWaiters: Array<() => void> = [];
+
+  constructor(socket: Socket) {
+    this.socket = socket;
+    socket.setNoDelay(true);
+
+    socket.on('data', (chunk: Buffer) => {
+      let lines: string[];
+      try {
+        lines = this.reader.push(chunk);
+      } catch (err) {
+        this.failAll(asError(err));
+        this.socket.destroy();
+        return;
+      }
+
+      for (const line of lines) {
+        if (line.trim().length === 0) {
+          continue;
+        }
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(line);
+        } catch (err) {
+          this.failAll(new Error(`Malformed JSON response from daemon: ${asError(err).message}`));
+          this.socket.destroy();
+          return;
+        }
+        const parsedResp = IpcResponseSchema.safeParse(parsedJson);
+        if (!parsedResp.success) {
+          this.failAll(new Error('Invalid IPC response shape from daemon'));
+          this.socket.destroy();
+          return;
+        }
+        const resp = parsedResp.data;
+        const waiter = this.pending.get(resp.id);
+        if (waiter === undefined) {
+          continue;
+        }
+        this.pending.delete(resp.id);
+        if (resp.ok) {
+          waiter.resolve(resp.result);
+        } else {
+          waiter.reject(new SheepdogRpcError(resp.error.code, resp.error.message));
+        }
+      }
+    });
+
+    socket.on('error', (err: Error) => {
+      this.failAll(err);
+    });
+
+    socket.on('close', () => {
+      this.closed = true;
+      this.failAll(this.closeError ?? new Error('Unix socket connection closed'));
+      while (this.closedWaiters.length > 0) {
+        const resolve = this.closedWaiters.pop();
+        resolve?.();
+      }
+    });
+  }
+
+  private failAll(err: Error): void {
+    if (this.closeError === null) {
+      this.closeError = err;
+    }
+    for (const [id, waiter] of this.pending.entries()) {
+      this.pending.delete(id);
+      waiter.reject(err);
+    }
+  }
+
+  private nextId(): string {
+    const id = `req-${String(this.nextReqNum)}`;
+    this.nextReqNum += 1;
+    return id;
+  }
+
+  private sendRawLine(reqId: string, line: string): Promise<unknown> {
+    if (this.closed || this.socket.destroyed || this.socket.writableEnded) {
+      return Promise.reject(this.closeError ?? new Error('Connection is closed'));
+    }
+    return new Promise((resolve, reject) => {
+      this.pending.set(reqId, { resolve, reject });
+      this.socket.write(line, (writeErr) => {
+        if (writeErr !== undefined && writeErr !== null) {
+          const waiter = this.pending.get(reqId);
+          if (waiter !== undefined) {
+            this.pending.delete(reqId);
+            waiter.reject(writeErr);
+          }
+        }
+      });
+    });
+  }
+
+  private call(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const reqId = this.nextId();
+    const line = `${JSON.stringify({ id: reqId, method, params })}\n`;
+    return this.sendRawLine(reqId, line);
+  }
+
+  /** Sends an unauthenticated or raw line (useful for testing protocol validation). */
+  sendArbitraryLine(lineWithoutNewline: string): void {
+    this.socket.write(`${lineWithoutNewline}\n`);
+  }
+
+  async hello(token: string): Promise<{ readonly principal: string }> {
+    const raw = await this.call('hello', { token });
+    return HelloResultSchema.parse(raw);
+  }
+
+  async health(): Promise<HealthResult> {
+    const raw = await this.call('health', {});
+    return HealthResultSchema.parse(raw);
+  }
+
+  async submit(
+    commandOrRaw: SubmittedCommandInput | { readonly raw: string | Uint8Array },
+  ): Promise<SubmitResult> {
+    const prepared = prepareSubmittedCommand(commandOrRaw);
+    const reqId = this.nextId();
+    const line = `{"id":${JSON.stringify(reqId)},"method":"submit","params":{"command":${prepared.rawCommandText}}}\n`;
+    const raw = await this.sendRawLine(reqId, line);
+    return SubmitResultSchema.parse(raw);
+  }
+
+  async commandResult(id: string): Promise<SubmitResult> {
+    const raw = await this.call('command.result', { id });
+    return SubmitResultSchema.parse(raw);
+  }
+
+  async readEvents(
+    afterSeq: number,
+    limit: number,
+    waitMs?: number,
+  ): Promise<EventsReadResult> {
+    const params: Record<string, unknown> = { afterSeq, limit };
+    if (waitMs !== undefined) {
+      params.waitMs = waitMs;
+    }
+    const raw = await this.call('events.read', params);
+    return EventsReadResultSchema.parse(raw);
+  }
+
+  async queryItem(id: string): Promise<QueryItemResult> {
+    const raw = await this.call('query.item', { id });
+    return QueryItemResultSchema.parse(raw);
+  }
+
+  async queryObligation(id: string): Promise<QueryObligationResult> {
+    const raw = await this.call('query.obligation', { id });
+    return QueryObligationResultSchema.parse(raw);
+  }
+
+  async queryState(): Promise<QueryStateResult> {
+    const raw = await this.call('query.state', {});
+    return QueryStateResultSchema.parse(raw);
+  }
+
+  async signalIngest(
+    commandOrRaw: SubmittedCommandInput | { readonly raw: string | Uint8Array },
+    body?: string,
+  ): Promise<SubmitResult> {
+    const prepared = prepareSubmittedCommand(commandOrRaw);
+    const reqId = this.nextId();
+    const line =
+      body === undefined
+        ? `{"id":${JSON.stringify(reqId)},"method":"signal.ingest","params":{"command":${prepared.rawCommandText}}}\n`
+        : `{"id":${JSON.stringify(reqId)},"method":"signal.ingest","params":{"command":${prepared.rawCommandText},"body":${JSON.stringify(body)}}}\n`;
+    const raw = await this.sendRawLine(reqId, line);
+    return SubmitResultSchema.parse(raw);
+  }
+
+  async signalGet(signalId: string): Promise<SignalGetResult> {
+    const raw = await this.call('signal.get', { signalId });
+    return SignalGetResultSchema.parse(raw);
+  }
+
+  async signalBody(signalId: string, rev?: number): Promise<SignalBodyResult> {
+    const params: Record<string, unknown> = { signalId };
+    if (rev !== undefined) {
+      params.rev = rev;
+    }
+    const raw = await this.call('signal.body', params);
+    return SignalBodyResultSchema.parse(raw);
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.closedWaiters.push(resolve);
+      this.socket.end(() => {
+        if (!this.closed) {
+          this.socket.destroy();
+        }
+      });
+    });
+  }
+}
+
+export function connectSocket(dataDir: string): Promise<SheepdogConnection> {
+  if (typeof dataDir !== 'string' || dataDir.trim().length === 0) {
+    return Promise.reject(new Error('dataDir is required and has no default'));
+  }
+  const sockPath = join(resolve(dataDir), 'sock');
+  validateSocketPath(sockPath);
+
+  return new Promise((resolveConn, rejectConn) => {
+    const socket = createConnection(sockPath);
+    let settled = false;
+
+    const onError = (err: Error): void => {
+      if (!settled) {
+        settled = true;
+        socket.removeAllListeners();
+        socket.destroy();
+        rejectConn(err);
+      }
+    };
+
+    const onConnect = (): void => {
+      if (!settled) {
+        settled = true;
+        socket.removeAllListeners('error');
+        socket.removeAllListeners('connect');
+        resolveConn(new SheepdogConnection(socket));
+      }
+    };
+
+    socket.once('error', onError);
+    socket.once('connect', onConnect);
+  });
+}
+
+/** Opens a Unix socket connection and optionally runs `hello` authentication. */
+export async function connectDaemon(options: ConnectOptions): Promise<{
+  readonly connection: SheepdogConnection;
+  readonly principal: string | null;
+}> {
+  const connection = await connectSocket(options.dataDir);
+  if (options.token === undefined) {
+    return { connection, principal: null };
+  }
+  try {
+    const { principal } = await connection.hello(options.token);
+    return { connection, principal };
+  } catch (err) {
+    await connection.close().catch(() => undefined);
+    throw err;
+  }
+}
