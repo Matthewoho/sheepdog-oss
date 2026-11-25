@@ -187,12 +187,15 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
     profAData.grants = [
       { id: 'allow-wide', effect: 'allow', scope: { tags: ['prod_write'] } },
       { id: 'deny-old', effect: 'deny', scope: { tags: ['destructive'], resource: 'db-a' } },
+      { id: 'deny-crit-v1', effect: 'deny', scope: { tags: ['prod_write'], resource: 'db-critical' } },
     ];
 
     const profBData = cloneStarter();
     profBData.lexicon.parties.push({ id: 'worker', kind: 'seat', roles: [], displayName: 'Worker' });
     profBData.grants = [
+      { id: 'allow-wide', effect: 'allow', scope: { tags: ['prod_write'] } },
       { id: 'deny-new', effect: 'deny', scope: { tags: ['prod_write'], resource: 'db-prod' } },
+      { id: 'deny-crit-v2', effect: 'deny', scope: { tags: ['prod_write'], resource: 'db-critical' } },
       { id: 'allow-safe', effect: 'allow_report', scope: { tags: ['prod_write'], resource: 'db-stage' } },
     ];
 
@@ -241,6 +244,15 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
         resolution: 'parsed',
         tags: [{ tag: 'destructive', provenance: 'parsed' }],
         resource: { ref: 'db-a', provenance: 'parsed' },
+        enforcement: 'pre_hook',
+      },
+      {
+        intentId: 'pr-critical',
+        actor: 'worker',
+        kind: 'do',
+        resolution: 'parsed',
+        tags: [{ tag: 'prod_write', provenance: 'parsed' }],
+        resource: { ref: 'db-critical', provenance: 'parsed' },
         enforcement: 'pre_hook',
       },
     ];
