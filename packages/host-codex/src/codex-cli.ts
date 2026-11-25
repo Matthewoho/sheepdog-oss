@@ -231,6 +231,42 @@ export class CodexCliHost implements HostPlugin {
     this.clock = options.clock ?? (() => Date.now());
   }
 
+  private async verifyHooksViaAppServer(cwd?: string): Promise<void> {
+    if (this.expectedHooks.length === 0) {
+      throw new HostPluginError(
+        'hook_untrusted',
+        'Codex CLI requires non-empty expectedHooks for hook trust verification (fail-closed)',
+      );
+    }
+    const args = [
+      'app-server',
+      ...buildHookTrustInlineArg(this.expectedHooks),
+      ...this.extraArgs,
+    ];
+    const childEnv = buildCodexChildEnv(this.basePath, this.homeDir, this.extraEnv, {});
+    let pgid: number | undefined;
+    let client: CodexAppServerClient | undefined;
+    try {
+      const spawned = spawnInProcessGroup(this.codexBinary, args, {
+        ...(cwd !== undefined ? { cwd } : {}),
+        env: childEnv,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      pgid = spawned.pgid;
+      const transport = new StdioNdjsonTransport(spawned.child);
+      client = new CodexAppServerClient(transport, Math.min(this.rpcTimeoutMs, 10_000));
+      await client.initialize(this.clientInfo);
+      await client.verifyHookTrust(this.expectedHooks);
+    } finally {
+      if (client !== undefined) {
+        await client.close();
+      }
+      if (pgid !== undefined) {
+        await killProcessGroup(pgid, 500);
+      }
+    }
+  }
+
   async probe(): Promise<HostHealth> {
     const checkedAt = this.clock();
     try {
@@ -258,49 +294,15 @@ export class CodexCliHost implements HostPlugin {
 
     // P1-3 (fail-closed): Codex hookFailureMode is 'open', so hook trust verification is MANDATORY
     // for both `app-server` and `exec` modes. Never report healthy without verifying `hooks/list`!
-    if (this.expectedHooks.length === 0) {
+    try {
+      await this.verifyHooksViaAppServer();
+    } catch (err: unknown) {
       return {
         ok: false,
-        errorCode: 'hook_untrusted',
-        detail: 'Codex CLI requires non-empty expectedHooks for hook trust verification (fail-closed)',
+        errorCode: err instanceof HostPluginError ? err.code : 'unavailable',
+        detail: err instanceof Error ? err.message : String(err),
         checkedAt,
       };
-    }
-
-    {
-      const args = [
-        'app-server',
-        ...buildHookTrustInlineArg(this.expectedHooks),
-        ...this.extraArgs,
-      ];
-      const childEnv = buildCodexChildEnv(this.basePath, this.homeDir, this.extraEnv, {});
-      let pgid: number | undefined;
-      let client: CodexAppServerClient | undefined;
-      try {
-        const spawned = spawnInProcessGroup(this.codexBinary, args, {
-          env: childEnv,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
-        pgid = spawned.pgid;
-        const transport = new StdioNdjsonTransport(spawned.child);
-        client = new CodexAppServerClient(transport, Math.min(this.rpcTimeoutMs, 10_000));
-        await client.initialize(this.clientInfo);
-        await client.verifyHookTrust(this.expectedHooks);
-      } catch (err: unknown) {
-        return {
-          ok: false,
-          errorCode: err instanceof HostPluginError ? err.code : 'unavailable',
-          detail: err instanceof Error ? err.message : String(err),
-          checkedAt,
-        };
-      } finally {
-        if (client !== undefined) {
-          await client.close();
-        }
-        if (pgid !== undefined) {
-          await killProcessGroup(pgid, 500);
-        }
-      }
     }
 
     return {
@@ -312,7 +314,7 @@ export class CodexCliHost implements HostPlugin {
 
   async dispatch(req: DispatchRequest, signal: AbortSignal): Promise<Run> {
     if (this.cliMode === 'exec') {
-      return this.dispatchExec(req, signal);
+      return await this.dispatchExec(req, signal);
     }
     return await this.dispatchAppServer(req, signal);
   }
@@ -465,21 +467,21 @@ export class CodexCliHost implements HostPlugin {
    * CRITICAL (2026-11-16 live test §C): MUST pass `stdio: ['ignore', 'pipe', 'pipe']`
    * (equivalent to `</dev/null`), otherwise `codex exec` hangs waiting for additional stdin!
    */
-  private dispatchExec(req: DispatchRequest, signal: AbortSignal): Run {
+  private async dispatchExec(req: DispatchRequest, signal: AbortSignal): Promise<Run> {
     if (signal.aborted) {
       throw new HostPluginError('aborted', 'Codex CLI exec dispatch aborted before spawn');
     }
-    if (this.expectedHooks.length === 0) {
-      throw new HostPluginError(
-        'hook_untrusted',
-        'Codex CLI exec mode requires non-empty expectedHooks (fail-closed)',
-      );
+    // Fail-closed hook trust verification BEFORE launching `codex exec` (even on direct dispatch)
+    await this.verifyHooksViaAppServer(req.cwd);
+    if (signal.aborted) {
+      throw new HostPluginError('aborted', 'Codex CLI exec dispatch aborted after hook verification');
     }
 
+    const hookTrustArgs = buildHookTrustInlineArg(this.expectedHooks);
     const args =
       req.hostSessionRef !== undefined
-        ? ['exec', 'resume', '--json', '--skip-git-repo-check', ...this.extraArgs, req.hostSessionRef, req.prompt]
-        : ['exec', '--json', '--skip-git-repo-check', '-s', 'workspace-write', ...this.extraArgs, req.prompt];
+        ? ['exec', 'resume', ...hookTrustArgs, '--json', '--skip-git-repo-check', ...this.extraArgs, req.hostSessionRef, req.prompt]
+        : ['exec', ...hookTrustArgs, '--json', '--skip-git-repo-check', '-s', 'workspace-write', ...this.extraArgs, req.prompt];
 
     const childEnv = buildCodexChildEnv(this.basePath, this.homeDir, this.extraEnv, req.managedEnv);
     const { child, pgid } = spawnInProcessGroup(this.codexBinary, args, {

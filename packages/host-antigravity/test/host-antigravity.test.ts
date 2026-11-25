@@ -465,8 +465,40 @@ describe('@sheepdog/host-antigravity', () => {
     process.on('uncaughtException', onUncaught);
 
     try {
-      // P2-11: Default agentapi timeout is strictly 60,000ms
+      // P2-11 & P2-2: Default agentapi timeout is strictly 60,000ms AND wired into constructor!
       expect(DEFAULT_AGENTAPI_TIMEOUT_MS).toBe(60_000);
+      const defaultTimeoutHost = new AntigravityDesktopHost({ envCachePath: cachePath });
+      expect(defaultTimeoutHost.resolvedTimeoutMs).toBe(60_000);
+
+      // P2-1: JSON stdout with message `id` (`{"id":"msg-123"}`) on `send-message` MUST NOT overwrite req.hostSessionRef!
+      const jsonIdHost = new AntigravityDesktopHost({
+        envCachePath: cachePath,
+        appDataDir,
+        basePath: process.env.PATH ?? '/usr/bin:/bin',
+        homeDir: root,
+        extraArgs: ['--scenario', 'json_msg_id_send'],
+        discoverEnv: () =>
+          Promise.resolve({
+            ANTIGRAVITY_AGENTAPI_EXE: FAKE_AGENTAPI,
+            ANTIGRAVITY_LS_ADDRESS: ls.address,
+            ANTIGRAVITY_CSRF_TOKEN: 'live-json-id',
+            ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+          }),
+      });
+      const jsonIdRun = await jsonIdHost.dispatch(
+        {
+          deliveryId: 'del-json-id-1',
+          partyId: 'worker-a',
+          prompt: '[sd2:delivery=del-json-id-1]\njson msg id',
+          marker: '[sd2:delivery=del-json-id-1]',
+          hostSessionRef: 'conv-REAL',
+          mode: 'turn',
+          managedEnv: {},
+        },
+        new AbortController().signal,
+      );
+      expect((await jsonIdRun.accepted).hostSessionRef).toBe('conv-REAL');
+      expect((await jsonIdRun.finished).outcome).toBe('completed');
 
       // P2-8: verifyAntigravityMcpConfig rejects a missing expectedBinaryPath even if strings match
       const missingBin = join(root, 'does-not-exist-sd2-mcp.js');

@@ -295,6 +295,16 @@ function main() {
     execFileSync('pnpm', ['install', '--frozen-lockfile', '--silent'], { cwd: workDir, stdio: 'inherit' });
     runChecked('pnpm', ['build'], workDir);
 
+    // P2-4: Run unmutated baseline on every unique guarding test suite first so RED kills are trustworthy!
+    const seenBaseline = new Set();
+    for (const m of MUTATIONS) {
+      const key = m.testCmd.join(' ');
+      if (seenBaseline.has(key)) continue;
+      seenBaseline.add(key);
+      runChecked(m.testCmd[0], m.testCmd.slice(1), workDir);
+    }
+    console.log(`[BASELINE] ${String(seenBaseline.size)}/${String(seenBaseline.size)} unmutated suites GREEN`);
+
     for (const m of MUTATIONS) {
       const target = join(workDir, m.relFile);
       const orig = readFileSync(target, 'utf8');
@@ -311,16 +321,34 @@ function main() {
       const t0 = Date.now();
       try {
         writeFileSync(target, mutated, 'utf8');
+        let buildOk = true;
         for (const pkg of m.buildPkgs) {
-          runChecked('pnpm', ['--filter', pkg, 'build'], workDir);
+          const bRes = spawnSync('pnpm', ['--filter', pkg, 'build'], {
+            cwd: workDir,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          if (bRes.status !== 0) {
+            buildOk = false;
+            results.push({ id: m.id, desc: m.desc, status: 'BUILD_FAILED' });
+            console.log(`[${m.id}] BUILD_FAILED (${pkg}) - ${m.desc}\n${bRes.stderr}`);
+            break;
+          }
         }
+        if (!buildOk) continue;
+
         const testRes = spawnSync(m.testCmd[0], m.testCmd.slice(1), {
           cwd: workDir,
           encoding: 'utf8',
           timeout: 60_000,
         });
         const dt = ((Date.now() - t0) / 1000).toFixed(2);
-        const status = testRes.status !== 0 ? 'KILLED_RED' : 'SURVIVED_GREEN';
+        const timedOut = testRes.error && testRes.error.code === 'ETIMEDOUT';
+        const status = timedOut
+          ? 'TIMED_OUT'
+          : testRes.status !== 0
+            ? 'KILLED_RED'
+            : 'SURVIVED_GREEN';
         if (status === 'KILLED_RED') killed += 1;
         results.push({ id: m.id, desc: m.desc, status, exitCode: testRes.status, seconds: Number(dt) });
         console.log(`[${m.id}] ${status} (${dt}s) - ${m.desc}`);

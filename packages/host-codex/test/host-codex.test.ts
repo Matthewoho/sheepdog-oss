@@ -441,13 +441,14 @@ describe('@sheepdog/host-codex', () => {
     expect(isPidAlive(gcPid)).toBe(false);
     expect((await killRun.finished).outcome).toBe('interrupted');
 
-    // Mode 3b: `codex exec --json` MUST pass `stdio: ['ignore', ...]` (`</dev/null`) and NOT hang!
+    // Mode 3b: `codex exec --json` MUST pass `stdio: ['ignore', ...]` (`</dev/null`), pass `-c hooks.state={...}`, and NOT hang!
+    const execRecFile = join(root, 'exec-rec.json');
     const execHost = new CodexCliHost({
       codexBinary: FAKE_CODEX,
       cliMode: 'exec',
       sessionsDir,
       expectedHooks: [{ key: 'pre-tool-use-sd2', expectedHash: goodHash }],
-      extraArgs: ['--sessions-dir', sessionsDir, '--hook-hash', goodHash],
+      extraArgs: ['--sessions-dir', sessionsDir, '--hook-hash', goodHash, '--record-file', execRecFile],
     });
     expect((await execHost.probe()).ok).toBe(true);
     const execRun = await execHost.dispatch(
@@ -466,6 +467,40 @@ describe('@sheepdog/host-codex', () => {
     expect(execAcc.hostSessionRef).toContain('codex-exec-');
     expect((await execRun.finished).outcome).toBe('completed');
     expect(await execHost.verify(execAcc.hostSessionRef, '[sd2:delivery=del-exec-1]')).toBe('present');
+    // Assert `-c hooks.state={...}` was actually forwarded to `codex exec` argv!
+    const execRec = JSON.parse(readFileSync(execRecFile, 'utf8')) as { mode: string; argv: string[] };
+    expect(execRec.mode).toBe('exec');
+    expect(execRec.argv).toContain('-c');
+    expect(execRec.argv.some((a) => a.startsWith('hooks.state=') && a.includes(goodHash))).toBe(true);
+
+    // Direct `codex exec` dispatch with mismatched hook hash MUST fail closed with `hook_untrusted` & 0 exec spawned!
+    const badExecRec = join(root, 'bad-exec-rec.json');
+    const badExecHost = new CodexCliHost({
+      codexBinary: FAKE_CODEX,
+      cliMode: 'exec',
+      sessionsDir,
+      expectedHooks: [{ key: 'pre-tool-use-sd2', expectedHash: goodHash }],
+      extraArgs: ['--sessions-dir', sessionsDir, '--hook-hash', badHash, '--hook-status', 'modified', '--record-file', badExecRec],
+    });
+    await expect(
+      badExecHost.dispatch(
+        {
+          deliveryId: 'del-exec-bad-hook',
+          partyId: 'worker-a',
+          prompt: 'must not execute',
+          marker: '[sd2:delivery=del-exec-bad-hook]',
+          cwd: root,
+          mode: 'turn',
+          managedEnv: {},
+        },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: 'hook_untrusted' });
+    // Only the probe app-server ran (zero `mode: 'exec'` record written)!
+    if (existsSync(badExecRec)) {
+      const badRecData = JSON.parse(readFileSync(badExecRec, 'utf8')) as { mode?: string };
+      expect(badRecData.mode).not.toBe('exec');
+    }
 
     await cliHost.dispose();
     await killHost.dispose();
@@ -602,14 +637,15 @@ describe('@sheepdog/host-codex', () => {
       writeFileSync(badToml, `[mcp_servers.sheepdog]\ncommand = "${process.execPath}"\nargs = ["${missingBin}"]\n`);
       expect(verifyCodexMcpConfigFile({ configTomlPath: badToml, expectedBinaryPath: missingBin }).ok).toBe(false);
 
-      // P1-1: `codex exec` exiting before thread.started MUST NOT produce unhandledRejection!
-      const falseExec = new CodexCliHost({
-        codexBinary: '/usr/bin/false',
+      // P1-1: `codex exec` exiting before thread.started (even after hook trust passes) MUST NOT produce unhandledRejection!
+      const earlyExitExec = new CodexCliHost({
+        codexBinary: FAKE_CODEX,
         cliMode: 'exec',
         sessionsDir,
         expectedHooks: [{ key: 'pre-tool-use-sd2', expectedHash: goodHash }],
+        extraArgs: ['--sessions-dir', sessionsDir, '--hook-hash', goodHash, '--exec-exit-early'],
       });
-      const falseRun = await falseExec.dispatch(
+      const earlyRun = await earlyExitExec.dispatch(
         {
           deliveryId: 'del-false-exec',
           partyId: 'worker-a',
@@ -621,7 +657,31 @@ describe('@sheepdog/host-codex', () => {
         },
         new AbortController().signal,
       );
-      await expect(falseRun.accepted).rejects.toBeInstanceOf(HostPluginError);
+      await expect(earlyRun.accepted).rejects.toBeInstanceOf(HostPluginError);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(unhandledRejections.length).toBe(0);
+
+      // P1-1 also for `/usr/bin/false` failing right at pre-exec hook probe: rejects cleanly, 0 unhandledRejection
+      const falseExec = new CodexCliHost({
+        codexBinary: '/usr/bin/false',
+        cliMode: 'exec',
+        sessionsDir,
+        expectedHooks: [{ key: 'pre-tool-use-sd2', expectedHash: goodHash }],
+      });
+      await expect(
+        falseExec.dispatch(
+          {
+            deliveryId: 'del-false-exec-2',
+            partyId: 'worker-a',
+            prompt: 'fail fast',
+            marker: '[sd2:delivery=del-false-exec-2]',
+            cwd: root,
+            mode: 'turn',
+            managedEnv: {},
+          },
+          new AbortController().signal,
+        ),
+      ).rejects.toBeInstanceOf(HostPluginError);
       await new Promise((r) => setTimeout(r, 80));
       expect(unhandledRejections.length).toBe(0);
 

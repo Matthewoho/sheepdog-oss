@@ -104,8 +104,8 @@ export default tseslint.config(
         {
           patterns: [
             {
-              group: ['node:*', '@sheepdog/*'],
-              message: 'Kernel source must not import node:* modules or other workspace packages.',
+              group: ['node:*', '@sheepdog/*', 'ws'],
+              message: 'Kernel source must not import node:* modules, ws, or other workspace packages.',
             },
           ],
         },
@@ -154,8 +154,8 @@ export default tseslint.config(
         {
           patterns: [
             {
-              group: ['@sheepdog/*'],
-              message: '@sheepdog/store must not depend on any @sheepdog/* workspace package.',
+              group: ['@sheepdog/*', 'ws'],
+              message: '@sheepdog/store must not depend on any @sheepdog/* workspace package or ws.',
             },
           ],
         },
@@ -170,8 +170,8 @@ export default tseslint.config(
         {
           patterns: [
             {
-              group: ['@sheepdog/*'],
-              message: '@sheepdog/client must not depend on any @sheepdog/* workspace package.',
+              group: ['@sheepdog/*', 'ws'],
+              message: '@sheepdog/client must not depend on any @sheepdog/* workspace package or ws.',
             },
           ],
         },
@@ -189,6 +189,10 @@ export default tseslint.config(
               name: '@sheepdog/client',
               message: '@sheepdog/daemon may only import @sheepdog/client/protocol, not the client runtime.',
             },
+            {
+              name: 'ws',
+              message: "Only '@sheepdog/host-codex' is permitted to import 'ws' (Spec 005 §5.2).",
+            },
           ],
         },
       ],
@@ -202,8 +206,8 @@ export default tseslint.config(
         {
           patterns: [
             {
-              group: ['@sheepdog/store*', '@sheepdog/daemon*'],
-              message: '@sheepdog/intake must not depend on store or daemon.',
+              group: ['@sheepdog/store*', '@sheepdog/daemon*', 'ws'],
+              message: '@sheepdog/intake must not depend on store, daemon, or ws.',
             },
           ],
           paths: [
@@ -304,7 +308,7 @@ export default tseslint.config(
         {
           patterns: [
             {
-              group: ['node:*', '@sheepdog/*', 'zod', 'yaml'],
+              group: ['node:*', '@sheepdog/*', 'zod', 'yaml', 'ws'],
               message: '@sheepdog/shell must be zero-dependency pure TypeScript.',
             },
           ],
@@ -330,8 +334,9 @@ export default tseslint.config(
                 '@sheepdog/intake*',
                 '@sheepdog/policy*',
                 '@sheepdog/triage*',
+                'ws',
               ],
-              message: '@sheepdog/profile core must be pure (no node:*, yaml, or runtime deps).',
+              message: '@sheepdog/profile core must be pure (no node:*, yaml, ws, or runtime deps).',
             },
           ],
         },
@@ -353,8 +358,9 @@ export default tseslint.config(
                 '@sheepdog/intake*',
                 '@sheepdog/policy*',
                 '@sheepdog/triage*',
+                'ws',
               ],
-              message: '@sheepdog/profile/loader must not depend on runtime or higher-layer packages.',
+              message: '@sheepdog/profile/loader must not depend on runtime, ws, or higher-layer packages.',
             },
           ],
         },
@@ -378,8 +384,9 @@ export default tseslint.config(
                 '@sheepdog/client*',
                 '@sheepdog/intake*',
                 '@sheepdog/triage*',
+                'ws',
               ],
-              message: '@sheepdog/policy must be pure and cannot depend on triage, node:*, zod, or runtime packages.',
+              message: '@sheepdog/policy must be pure and cannot depend on triage, node:*, zod, ws, or runtime packages.',
             },
           ],
         },
@@ -404,8 +411,9 @@ export default tseslint.config(
                 '@sheepdog/intake*',
                 '@sheepdog/shell*',
                 '@sheepdog/policy*',
+                'ws',
               ],
-              message: '@sheepdog/triage must be pure and cannot depend on shell, policy, node:*, or runtime packages.',
+              message: '@sheepdog/triage must be pure and cannot depend on shell, policy, node:*, ws, or runtime packages.',
             },
           ],
         },
@@ -433,8 +441,9 @@ export default tseslint.config(
                 '@sheepdog/hooks*',
                 '@sheepdog/mcp*',
                 '@sheepdog/host-*',
+                'ws',
               ],
-              message: '@sheepdog/delivery pure root must not import node:*, zod, yaml, or runtime packages.',
+              message: '@sheepdog/delivery pure root must not import node:*, zod, yaml, ws, or runtime packages.',
             },
           ],
         },
@@ -470,8 +479,9 @@ export default tseslint.config(
                 '@sheepdog/daemon*',
                 '@sheepdog/gate*',
                 '@sheepdog/host-*',
+                'ws',
               ],
-              message: '@sheepdog/hooks and @sheepdog/mcp must not depend on store, daemon, gate, or host plugins.',
+              message: '@sheepdog/hooks and @sheepdog/mcp must not depend on store, daemon, gate, ws, or host plugins.',
             },
           ],
         },

@@ -88,6 +88,25 @@ if (scenario === 'plain_text_send') {
   process.exit(0);
 }
 
+if (scenario === 'json_msg_id_send') {
+  appendTranscript({
+    step_index: 0,
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    status: 'DONE',
+    content: message,
+  });
+  appendTranscript({
+    step_index: 1,
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    content: 'done',
+  });
+  process.stdout.write(`${JSON.stringify({ id: 'msg-123', turn_completed: true })}\n`);
+  process.exit(0);
+}
+
 if (scenario === 'timeout_after_write') {
   appendTranscript({
     step_index: 0,

@@ -35,6 +35,7 @@ const runRealHookBin = getFlag('--run-real-hook');
 const approvalCommand = getFlag('--approval-command') ?? 'kubectl delete pod prod-api --namespace prod';
 const approvalCallId = getFlag('--approval-call-id') ?? 'call-shared-1';
 const busyThreadId = getFlag('--busy-thread-id');
+const execExitEarly = hasFlag('--exec-exit-early');
 
 function appendRollout(threadId, entries) {
   const dir = join(sessionsDir, '2026', '11', '26');
@@ -327,6 +328,14 @@ if (argv[0] === 'app-server') {
     process.exit(0);
   });
 } else if (argv[0] === 'exec') {
+  if (recordFile) {
+    mkdirSync(dirname(recordFile), { recursive: true });
+    writeFileSync(recordFile, JSON.stringify({ mode: 'exec', argv }, null, 2), 'utf8');
+  }
+  if (execExitEarly) {
+    process.stderr.write('simulated early exec exit before thread.started\n');
+    process.exit(1);
+  }
   // Recorded 2026-11-16 §C behavior: if stdin is NOT closed (`</dev/null`), hang reading stdin!
   let stdinClosed = false;
   process.stdin.resume();

@@ -271,10 +271,17 @@ export class AntigravityCliHost implements HostPlugin {
       });
     };
 
+    let idleKillTimer: NodeJS.Timeout | undefined;
+
     const settleProcessClose = (errMessage: string): void => {
+      if (idleKillTimer !== undefined) {
+        clearTimeout(idleKillTimer);
+        idleKillTimer = undefined;
+      }
       if (closed) return;
       closed = true;
       this.activePgids.delete(pgid);
+      void killProcessGroup(pgid, Math.min(this.killGraceMs, 300));
       for (const [id, pending] of pendingRpcs) {
         clearTimeout(pending.timer);
         pendingRpcs.delete(id);
@@ -377,8 +384,12 @@ export class AntigravityCliHost implements HostPlugin {
         } catch {
           // ignore close error
         }
-        // P2-5: Clean up any lingering grandchildren in the process group on idle completion
-        void killProcessGroup(pgid, Math.min(this.killGraceMs, 500));
+        // P2-6: Give agy acp a brief graceful exit window after stdin EOF before sweeping `-pgid`
+        idleKillTimer = setTimeout(() => {
+          idleKillTimer = undefined;
+          void killProcessGroup(pgid, Math.min(this.killGraceMs, 500));
+        }, 250);
+        idleKillTimer.unref();
       }
     };
 

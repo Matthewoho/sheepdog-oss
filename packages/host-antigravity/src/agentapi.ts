@@ -319,15 +319,18 @@ function parseAgentApiStdout(
     try {
       const parsed: unknown = JSON.parse(line);
       if (isRecord(parsed)) {
-        const sessionRef =
-          readStrProp(parsed, 'conversation_id') ??
-          readStrProp(parsed, 'conversationId') ??
-          readStrProp(parsed, 'id') ??
-          fallbackSessionRef;
         const turnCompleted =
           parsed.turn_completed === true ||
           parsed.completed === true ||
           parsed.status === 'SUCCESS';
+        // P2-1: For `send-message` (fallbackSessionRef already known), NEVER let a JSON message `id`
+        // overwrite the caller's known conversation id! Only read conversation_id/id on `new-conversation`.
+        const sessionRef =
+          fallbackSessionRef !== undefined
+            ? fallbackSessionRef
+            : (readStrProp(parsed, 'conversation_id') ??
+              readStrProp(parsed, 'conversationId') ??
+              readStrProp(parsed, 'id'));
         return {
           ...(sessionRef !== undefined ? { sessionRef } : {}),
           turnCompleted,
@@ -401,7 +404,7 @@ export class AntigravityDesktopHost implements HostPlugin {
   private readonly explicitAppDataDir?: string;
   private readonly basePath: string;
   private readonly homeDir: string;
-  private readonly timeoutMs: number;
+  readonly resolvedTimeoutMs: number;
   private readonly tcpProbeTimeoutMs: number;
   private readonly mcpProbe?: AntigravityMcpProbeConfig;
   private readonly waitForTranscriptCompletion: boolean;
@@ -421,7 +424,7 @@ export class AntigravityDesktopHost implements HostPlugin {
     }
     this.basePath = options.basePath ?? '/usr/local/bin:/usr/bin:/bin';
     this.homeDir = options.homeDir ?? homedir();
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_AGENTAPI_TIMEOUT_MS;
+    this.resolvedTimeoutMs = options.timeoutMs ?? DEFAULT_AGENTAPI_TIMEOUT_MS;
     this.tcpProbeTimeoutMs = options.tcpProbeTimeoutMs ?? 1500;
     if (options.mcpProbe !== undefined) {
       this.mcpProbe = options.mcpProbe;
@@ -557,7 +560,7 @@ export class AntigravityDesktopHost implements HostPlugin {
         envObj.ANTIGRAVITY_AGENTAPI_EXE,
         args,
         childEnv,
-        this.timeoutMs,
+        this.resolvedTimeoutMs,
         signal,
       );
     };
@@ -582,7 +585,7 @@ export class AntigravityDesktopHost implements HostPlugin {
     if (result.timedOut) {
       throw new HostPluginError(
         'timeout_ambiguous',
-        `agentapi '${verb}' timed out after ${String(this.timeoutMs)}ms`,
+        `agentapi '${verb}' timed out after ${String(this.resolvedTimeoutMs)}ms`,
         req.hostSessionRef,
       );
     }
