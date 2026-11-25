@@ -1018,6 +1018,7 @@ export function evolve(state: State, event: Event): State {
             ...rest,
             rev: d.rev + 1,
             status: 'queued',
+            ...(p.revertAttempt === true && d.attempt > 0 ? { attempt: d.attempt - 1 } : {}),
             updatedAt: event.at,
           }),
         };

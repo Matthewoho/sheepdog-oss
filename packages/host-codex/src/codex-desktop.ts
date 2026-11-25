@@ -125,6 +125,15 @@ export class CodexDesktopHost implements HostPlugin {
       };
     }
 
+    if (this.expectedHooks.length === 0) {
+      return {
+        ok: false,
+        errorCode: 'hook_untrusted',
+        detail: 'codex-desktop requires non-empty expectedHooks for hook trust verification (fail-closed)',
+        checkedAt,
+      };
+    }
+
     if (this.mcpProbe !== undefined) {
       const mcpRes = verifyCodexMcpConfigFile(this.mcpProbe);
       if (!mcpRes.ok) {
@@ -238,7 +247,10 @@ export class CodexDesktopHost implements HostPlugin {
 
     const cancelRun = async (): Promise<void> => {
       if (activeThreadId !== undefined && activeTurnId !== undefined) {
-        await client.interruptTurn(activeThreadId, activeTurnId).catch(() => undefined);
+        await Promise.race([
+          client.interruptTurn(activeThreadId, activeTurnId).catch(() => undefined),
+          new Promise<void>((r) => setTimeout(r, 250)),
+        ]);
       }
       await closeClient(true);
     };
@@ -298,6 +310,7 @@ export class CodexDesktopHost implements HostPlugin {
         signal.removeEventListener('abort', onAbort);
         await closeClient();
       });
+      finished.catch(() => undefined);
 
       return {
         accepted: Promise.resolve(acceptedInfo),

@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   AntigravityCliHost,
   AntigravityDesktopHost,
+  DEFAULT_AGENTAPI_TIMEOUT_MS,
   buildAgentApiEnv,
   verifyAntigravityMcpConfig,
   verifyAntigravityTranscript,
@@ -441,5 +442,188 @@ describe('@sheepdog/host-antigravity', () => {
 
     await acpHost.dispose();
     await printHost.dispose();
+  });
+
+  it('guards against P1-1 early-exit unhandledRejection, P1-2 invalid cwd spawn error, P1-4 acp inbound request id collision + watchdog, P2-2 plain-text send-message, P2-8 missing MCP binary, and P2-11 60s default timeout', async () => {
+    const root = makeTempDir('sd2-host-agy-rt-');
+    const cliAppDir = join(root, 'cli-app-data');
+    const appDataDir = join(root, 'desk-app-data');
+    mkdirSync(cliAppDir, { recursive: true });
+    mkdirSync(appDataDir, { recursive: true });
+    const cachePath = join(root, 'antigravity_env.json');
+    const ls = await startLoopbackServer();
+
+    const unhandledRejections: unknown[] = [];
+    const uncaughtErrors: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandledRejections.push(reason);
+    };
+    const onUncaught = (err: unknown): void => {
+      uncaughtErrors.push(err);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    process.on('uncaughtException', onUncaught);
+
+    try {
+      // P2-11: Default agentapi timeout is strictly 60,000ms
+      expect(DEFAULT_AGENTAPI_TIMEOUT_MS).toBe(60_000);
+
+      // P2-8: verifyAntigravityMcpConfig rejects a missing expectedBinaryPath even if strings match
+      const missingBin = join(root, 'does-not-exist-sd2-mcp.js');
+      const cfgMissing = join(root, 'mcp_missing_bin.json');
+      writeFileSync(
+        cfgMissing,
+        JSON.stringify({ mcpServers: { sheepdog: { command: process.execPath, args: [missingBin] } } }),
+      );
+      expect(verifyAntigravityMcpConfig({ mcpConfigPath: cfgMissing, expectedBinaryPath: missingBin }).ok).toBe(
+        false,
+      );
+
+      // P2-2: Plain-text send-message stdout ("Message sent") MUST NOT overwrite req.hostSessionRef
+      const plainHost = new AntigravityDesktopHost({
+        envCachePath: cachePath,
+        appDataDir,
+        basePath: process.env.PATH ?? '/usr/bin:/bin',
+        homeDir: root,
+        extraArgs: ['--scenario', 'plain_text_send'],
+        discoverEnv: () =>
+          Promise.resolve({
+            ANTIGRAVITY_AGENTAPI_EXE: FAKE_AGENTAPI,
+            ANTIGRAVITY_LS_ADDRESS: ls.address,
+            ANTIGRAVITY_CSRF_TOKEN: 'live-plain',
+            ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+          }),
+      });
+      const plainRun = await plainHost.dispatch(
+        {
+          deliveryId: 'del-plain-1',
+          partyId: 'worker-a',
+          prompt: '[sd2:delivery=del-plain-1]\nplain',
+          marker: '[sd2:delivery=del-plain-1]',
+          hostSessionRef: 'conv-keep-me',
+          mode: 'turn',
+          managedEnv: {},
+        },
+        new AbortController().signal,
+      );
+      expect((await plainRun.accepted).hostSessionRef).toBe('conv-keep-me');
+      expect((await plainRun.finished).outcome).toBe('completed');
+
+      // P1-1: `agy -p` exiting before init MUST NOT leave an unhandledRejection on `run.finished`!
+      const falseHost = new AntigravityCliHost({
+        agyBinary: '/usr/bin/false',
+        cliMode: 'print',
+        cliAppDataDir: cliAppDir,
+      });
+      const falseRun = await falseHost.dispatch(
+        {
+          deliveryId: 'del-false-1',
+          partyId: 'worker-a',
+          prompt: 'fail fast',
+          marker: '[sd2:delivery=del-false-1]',
+          cwd: root,
+          mode: 'turn',
+          managedEnv: {},
+        },
+        new AbortController().signal,
+      );
+      await expect(falseRun.accepted).rejects.toBeInstanceOf(HostPluginError);
+      // Do NOT await falseRun.finished -> wait a tick and confirm ZERO unhandledRejection!
+      await new Promise((r) => setTimeout(r, 80));
+      expect(unhandledRejections.length).toBe(0);
+
+      // P1-2: Non-existent cwd MUST throw HostPluginError('unavailable') with ZERO uncaughtException!
+      const badCwdHost = new AntigravityCliHost({
+        agyBinary: FAKE_AGY,
+        cliMode: 'print',
+        cliAppDataDir: cliAppDir,
+      });
+      await expect(
+        badCwdHost.dispatch(
+          {
+            deliveryId: 'del-badcwd',
+            partyId: 'worker-a',
+            prompt: 'bad cwd',
+            marker: '[sd2:delivery=del-badcwd]',
+            cwd: '/nonexistent-sd2-dir-xyz-99999',
+            mode: 'turn',
+            managedEnv: {},
+          },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: 'unavailable' });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(uncaughtErrors.length).toBe(0);
+
+      // P1-4: `agy acp` inbound agent request reusing same numeric `id` MUST NOT prematurely finish turn!
+      const inboundRecFile = join(root, 'acp-inbound-rec.json');
+      const inboundHost = new AntigravityCliHost({
+        agyBinary: FAKE_AGY,
+        cliMode: 'acp',
+        cliAppDataDir: cliAppDir,
+        extraArgs: [
+          '--app-data-dir',
+          cliAppDir,
+          '--record-file',
+          inboundRecFile,
+          '--send-inbound-request',
+          '--hold-ms',
+          '320',
+        ],
+      });
+      const t0 = Date.now();
+      const inboundRun = await inboundHost.dispatch(
+        {
+          deliveryId: 'del-acp-inbound',
+          partyId: 'worker-a',
+          prompt: '[sd2:delivery=del-acp-inbound]\ninbound req test',
+          marker: '[sd2:delivery=del-acp-inbound]',
+          cwd: root,
+          mode: 'turn',
+          managedEnv: {},
+        },
+        new AbortController().signal,
+      );
+      await inboundRun.accepted;
+      const fin = await inboundRun.finished;
+      const elapsed = Date.now() - t0;
+      expect(fin.outcome).toBe('completed');
+      expect(elapsed).toBeGreaterThanOrEqual(250);
+      const inboundRec = JSON.parse(readFileSync(inboundRecFile, 'utf8')) as {
+        inboundReplies: Array<{ id: number; error?: { code: number } }>;
+      };
+      expect(inboundRec.inboundReplies.length).toBeGreaterThanOrEqual(1);
+      expect(inboundRec.inboundReplies[0]?.error?.code).toBe(-32601);
+
+      // P1-4 watchdog: `turnTimeoutMs` fires `timeout_ambiguous` on stuck prompt!
+      const watchdogHost = new AntigravityCliHost({
+        agyBinary: FAKE_AGY,
+        cliMode: 'acp',
+        cliAppDataDir: cliAppDir,
+        turnTimeoutMs: 120,
+        killGraceMs: 100,
+        extraArgs: ['--app-data-dir', cliAppDir, '--hold-ms', '10000'],
+      });
+      const stuckRun = await watchdogHost.dispatch(
+        {
+          deliveryId: 'del-acp-stuck',
+          partyId: 'worker-a',
+          prompt: '[sd2:delivery=del-acp-stuck]\nstuck',
+          marker: '[sd2:delivery=del-acp-stuck]',
+          cwd: root,
+          mode: 'turn',
+          managedEnv: {},
+        },
+        new AbortController().signal,
+      );
+      await stuckRun.accepted;
+      await expect(stuckRun.finished).rejects.toMatchObject({ code: 'timeout_ambiguous' });
+      await inboundHost.dispose();
+      await watchdogHost.dispose();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      process.off('uncaughtException', onUncaught);
+      await ls.close();
+    }
   });
 });

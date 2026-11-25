@@ -9,6 +9,7 @@ export default tseslint.config(
       '**/coverage/**',
       '**/.turbo/**',
       '**/test/fixtures/**/*.mjs',
+      'scripts/**/*.mjs',
     ],
   },
   js.configs.recommended,
@@ -494,6 +495,56 @@ export default tseslint.config(
                 '@sheepdog/mcp*',
               ],
               message: 'Host plugins must not depend on client, store, daemon, gate, hooks, or mcp.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/host-antigravity/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: 'ws',
+              message: "Only '@sheepdog/host-codex' is permitted to import 'ws' (Spec 005 §5.2).",
+            },
+          ],
+          patterns: [
+            {
+              group: [
+                '@sheepdog/client*',
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/gate*',
+                '@sheepdog/hooks*',
+                '@sheepdog/mcp*',
+              ],
+              message: 'Host plugins must not depend on client, store, daemon, gate, hooks, or mcp.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: [
+      'packages/gate/**/*.ts',
+      'packages/delivery/src/runner/**/*.ts',
+      'packages/*/test/**/*.ts',
+    ],
+    ignores: ['packages/host-codex/**/*.ts', 'packages/host-antigravity/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: 'ws',
+              message: "Only '@sheepdog/host-codex' is permitted to import 'ws' (Spec 005 §5.2).",
             },
           ],
         },

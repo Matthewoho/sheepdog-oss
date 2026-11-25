@@ -97,7 +97,14 @@ export function verifyAntigravityMcpConfig(
     };
   }
 
-  const expectedReal = safeRealpath(config.expectedBinaryPath);
+  const expectedAbs = resolve(config.expectedBinaryPath);
+  if (!existsSync(expectedAbs)) {
+    return {
+      ok: false,
+      detail: `Expected MCP binary does not exist at '${expectedAbs}'`,
+    };
+  }
+  const expectedReal = safeRealpath(expectedAbs);
   const candidates: string[] = [entry.command];
   if (Array.isArray(entry.args)) {
     for (const a of entry.args) {

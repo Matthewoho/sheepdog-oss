@@ -721,6 +721,7 @@ const BaseCommandSchema = z.discriminatedUnion('type', [
         result: z.enum(['present', 'absent']),
         hostSessionRef: NonEmptyStringSchema.optional(),
         hostTurnRef: NonEmptyStringSchema.optional(),
+        revertAttempt: z.boolean().optional(),
       })
       .strict(),
   ),
@@ -1331,6 +1332,7 @@ export const EventSchema = z.discriminatedUnion('type', [
         deliveryId: DeliveryIdSchema,
         result: z.enum(['present', 'absent']),
         hostSessionRef: NonEmptyStringSchema.optional(),
+        revertAttempt: z.boolean().optional(),
       })
       .strict(),
   ),

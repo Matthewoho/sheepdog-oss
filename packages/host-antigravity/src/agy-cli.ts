@@ -32,6 +32,7 @@ export interface AntigravityCliHostOptions {
   readonly extraArgs?: readonly string[];
   readonly mcpProbe?: AntigravityMcpProbeConfig;
   readonly rpcTimeoutMs?: number;
+  readonly turnTimeoutMs?: number;
   readonly killGraceMs?: number;
   readonly closeProcessOnIdle?: boolean;
   readonly clock?: () => number;
@@ -115,6 +116,7 @@ interface PendingPromptEntry {
   readonly id: number;
   readonly resolveFinished: (info: RunFinishedInfo) => void;
   readonly rejectFinished: (err: Error) => void;
+  readonly timer: NodeJS.Timeout;
 }
 
 export class AntigravityCliHost implements HostPlugin {
@@ -131,6 +133,7 @@ export class AntigravityCliHost implements HostPlugin {
   private readonly extraArgs: readonly string[];
   private readonly mcpProbe?: AntigravityMcpProbeConfig;
   private readonly rpcTimeoutMs: number;
+  private readonly turnTimeoutMs: number;
   private readonly killGraceMs: number;
   private readonly closeProcessOnIdle: boolean;
   private readonly clock: () => number;
@@ -155,6 +158,7 @@ export class AntigravityCliHost implements HostPlugin {
       this.mcpProbe = options.mcpProbe;
     }
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? 30_000;
+    this.turnTimeoutMs = options.turnTimeoutMs ?? 10 * 60_000;
     this.killGraceMs = options.killGraceMs ?? 1500;
     this.closeProcessOnIdle = options.closeProcessOnIdle ?? true;
     this.clock = options.clock ?? (() => Date.now());
@@ -192,11 +196,11 @@ export class AntigravityCliHost implements HostPlugin {
     });
   }
 
-  dispatch(req: DispatchRequest, signal: AbortSignal): Promise<Run> {
+  async dispatch(req: DispatchRequest, signal: AbortSignal): Promise<Run> {
     if (this.cliMode === 'print') {
-      return Promise.resolve(this.dispatchPrint(req, signal));
+      return this.dispatchPrint(req, signal);
     }
-    return this.dispatchAcp(req, signal);
+    return await this.dispatchAcp(req, signal);
   }
 
   verify(sessionRef: string, marker: string): Promise<VerifyResult> {
@@ -279,6 +283,7 @@ export class AntigravityCliHost implements HostPlugin {
       while (pendingPrompts.length > 0) {
         const entry = pendingPrompts.shift();
         if (entry !== undefined) {
+          clearTimeout(entry.timer);
           entry.rejectFinished(new HostPluginError('protocol_error', errMessage, sessionId));
         }
       }
@@ -293,8 +298,30 @@ export class AntigravityCliHost implements HostPlugin {
       }
       if (!isRecord(parsed)) return;
       const id = readNumProp(parsed, 'id');
+      const method = readStrProp(parsed, 'method');
+
+      // P1-4: Agent-initiated JSON-RPC messages (have `method`) MUST NEVER be matched against
+      // our outbound `pendingRpcs` / `pendingPrompts`! If it carries an `id`, reply immediately
+      // with JSON-RPC error/decline per `nativeApproval: false` so the agent does not hang.
+      if (method !== undefined) {
+        if (id !== undefined || typeof parsed.id === 'string') {
+          try {
+            sendFrame({
+              jsonrpc: '2.0',
+              id: parsed.id,
+              error: {
+                code: -32601,
+                message: `Host plugin does not support interactive agent request '${method}' (nativeApproval: false)`,
+              },
+            });
+          } catch {
+            // Ignore send failure if closing
+          }
+        }
+        return;
+      }
+
       if (id === undefined) {
-        // Notification (e.g. session/update)
         return;
       }
 
@@ -318,6 +345,7 @@ export class AntigravityCliHost implements HostPlugin {
       if (idx < 0) return;
       const [entry] = pendingPrompts.splice(idx, 1);
       if (entry === undefined) return;
+      clearTimeout(entry.timer);
 
       if (isRecord(parsed.error)) {
         const msg = readStrProp(parsed.error, 'message') ?? 'agy acp session/prompt error';
@@ -349,6 +377,8 @@ export class AntigravityCliHost implements HostPlugin {
         } catch {
           // ignore close error
         }
+        // P2-5: Clean up any lingering grandchildren in the process group on idle completion
+        void killProcessGroup(pgid, Math.min(this.killGraceMs, 500));
       }
     };
 
@@ -386,7 +416,10 @@ export class AntigravityCliHost implements HostPlugin {
         this.activePgids.delete(pgid);
         while (pendingPrompts.length > 0) {
           const entry = pendingPrompts.shift();
-          entry?.resolveFinished({ outcome: 'interrupted' });
+          if (entry !== undefined) {
+            clearTimeout(entry.timer);
+            entry.resolveFinished({ outcome: 'interrupted' });
+          }
         }
         await killProcessGroup(pgid, this.killGraceMs);
       }
@@ -435,8 +468,25 @@ export class AntigravityCliHost implements HostPlugin {
         resolveFinished = res;
         rejectFinished = rej;
       });
+      finished.catch(() => undefined);
 
-      pendingPrompts.push({ id: promptId, resolveFinished, rejectFinished });
+      const timer = setTimeout(() => {
+        const pIdx = pendingPrompts.findIndex((p) => p.id === promptId);
+        if (pIdx >= 0) {
+          pendingPrompts.splice(pIdx, 1);
+          rejectFinished(
+            new HostPluginError(
+              'timeout_ambiguous',
+              `agy acp session/prompt timed out after ${String(this.turnTimeoutMs)}ms`,
+              activeSessionId,
+            ),
+          );
+          void cancelAll({ hard: true });
+        }
+      }, this.turnTimeoutMs);
+      timer.unref();
+
+      pendingPrompts.push({ id: promptId, resolveFinished, rejectFinished, timer });
       try {
         sendFrame({
           jsonrpc: '2.0',
@@ -448,6 +498,7 @@ export class AntigravityCliHost implements HostPlugin {
           },
         });
       } catch (err: unknown) {
+        clearTimeout(timer);
         const idx = pendingPrompts.findIndex((p) => p.id === promptId);
         if (idx >= 0) pendingPrompts.splice(idx, 1);
         rejectFinished(err instanceof Error ? err : new Error(String(err)));
@@ -517,6 +568,8 @@ export class AntigravityCliHost implements HostPlugin {
       resolveFinished = res;
       rejectFinished = rej;
     });
+    // P1-1: Attach passive rejection sentinel so failing before `accepted` never causes unhandledRejection!
+    finished.catch(() => undefined);
 
     const acceptOnce = (sessionRef: string): void => {
       if (acceptedSettled) return;
@@ -628,6 +681,8 @@ export class AntigravityCliHost implements HostPlugin {
     child.once('close', (code) => {
       signal.removeEventListener('abort', onAbort);
       this.activePgids.delete(pgid);
+      // P2-5: Ensure any orphaned background grandchildren in `-pgid` cannot outlive `agy -p` exit
+      void killProcessGroup(pgid, Math.min(this.killGraceMs, 300));
       if (buf.trim().length > 0) {
         handleLine(buf.trim());
         buf = '';

@@ -400,6 +400,10 @@ export class DeliveryRunner {
       return this.handlePostDispatchError(delivery, hostKind, options.hostSessionRef, err);
     }
 
+    // P1-1: Attach a passive sentinel on `run.finished` BEFORE awaiting `run.accepted` so an
+    // early exit rejecting both promises can NEVER escape as an unhandledRejection!
+    run.finished.catch(() => undefined);
+
     // 3. Wait for `run.accepted`
     let accepted;
     try {
@@ -576,6 +580,7 @@ export class DeliveryRunner {
           {
             deliveryId: delivery.id,
             result: 'absent',
+            revertAttempt: true,
           },
         );
       }

@@ -22,6 +22,7 @@ const recordFile = getFlag('--record-file');
 const spawnGrandchildPidFile = getFlag('--spawn-grandchild');
 const steerDelayMs = Number.parseInt(getFlag('--steer-delay-ms') ?? '0', 10) || 0;
 const holdMs = Number.parseInt(getFlag('--hold-ms') ?? '0', 10) || 0;
+const sendInboundRequest = argv.includes('--send-inbound-request');
 
 function writeTranscriptUser(convId, text) {
   const logDir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');
@@ -47,7 +48,7 @@ if (argv[0] === 'acp') {
   const rl = createInterface({ input: process.stdin });
   let currentSessionId = 'acp-sess-1';
   let activePrompt = null; // { id, timer }
-  const recorded = { mcpServers: null, prompts: [], cancelled: false };
+  const recorded = { mcpServers: null, prompts: [], inboundReplies: [], cancelled: false };
 
   const send = (obj) => {
     process.stdout.write(`${JSON.stringify(obj)}\n`);
@@ -64,6 +65,13 @@ if (argv[0] === 'acp') {
     if (!trimmed) return;
     const msg = JSON.parse(trimmed);
     const { id, method, params } = msg;
+
+    // Record client's JSON-RPC reply to our agent-initiated inbound request (P1-4 test)
+    if (method === undefined && id !== undefined) {
+      recorded.inboundReplies.push(msg);
+      flushRecord();
+      return;
+    }
 
     if (method === 'initialize') {
       send({
@@ -115,6 +123,16 @@ if (argv[0] === 'acp') {
         const prev = activePrompt;
         activePrompt = null;
         send({ jsonrpc: '2.0', id: prev.id, result: { stopReason: 'end_turn' } });
+      }
+
+      if (sendInboundRequest) {
+        // Deliberately reuse the SAME numeric `id` as the in-flight prompt to test P1-4!
+        send({
+          jsonrpc: '2.0',
+          id,
+          method: 'session/request_permission',
+          params: { sessionId: currentSessionId, tool: 'shell' },
+        });
       }
 
       const delay = steerDelayMs > 0 ? steerDelayMs : holdMs > 0 ? holdMs : 20;

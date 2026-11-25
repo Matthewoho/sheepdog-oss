@@ -104,7 +104,14 @@ export function verifyCodexMcpConfigFile(config: CodexMcpProbeConfig): {
     return { ok: false, detail: `Codex config.toml not found at '${absPath}'` };
   }
   const text = readFileSync(absPath, 'utf8');
-  const expectedReal = safeRealpath(config.expectedBinaryPath);
+  const expectedAbs = resolve(config.expectedBinaryPath);
+  if (!existsSync(expectedAbs)) {
+    return {
+      ok: false,
+      detail: `Expected MCP binary does not exist at '${expectedAbs}'`,
+    };
+  }
+  const expectedReal = safeRealpath(expectedAbs);
   const sectionRe = new RegExp(
     `\\[mcp_servers\\.${serverName}\\]([\\s\\S]*?)(?=\\n\\[|$)`,
   );
@@ -249,20 +256,34 @@ export class CodexCliHost implements HostPlugin {
       }
     }
 
-    if (this.cliMode === 'app-server' && this.expectedHooks.length > 0) {
+    // P1-3 (fail-closed): Codex hookFailureMode is 'open', so hook trust verification is MANDATORY
+    // for both `app-server` and `exec` modes. Never report healthy without verifying `hooks/list`!
+    if (this.expectedHooks.length === 0) {
+      return {
+        ok: false,
+        errorCode: 'hook_untrusted',
+        detail: 'Codex CLI requires non-empty expectedHooks for hook trust verification (fail-closed)',
+        checkedAt,
+      };
+    }
+
+    {
       const args = [
         'app-server',
         ...buildHookTrustInlineArg(this.expectedHooks),
         ...this.extraArgs,
       ];
       const childEnv = buildCodexChildEnv(this.basePath, this.homeDir, this.extraEnv, {});
-      const { child, pgid } = spawnInProcessGroup(this.codexBinary, args, {
-        env: childEnv,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      const transport = new StdioNdjsonTransport(child);
-      const client = new CodexAppServerClient(transport, Math.min(this.rpcTimeoutMs, 10_000));
+      let pgid: number | undefined;
+      let client: CodexAppServerClient | undefined;
       try {
+        const spawned = spawnInProcessGroup(this.codexBinary, args, {
+          env: childEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        pgid = spawned.pgid;
+        const transport = new StdioNdjsonTransport(spawned.child);
+        client = new CodexAppServerClient(transport, Math.min(this.rpcTimeoutMs, 10_000));
         await client.initialize(this.clientInfo);
         await client.verifyHookTrust(this.expectedHooks);
       } catch (err: unknown) {
@@ -273,8 +294,12 @@ export class CodexCliHost implements HostPlugin {
           checkedAt,
         };
       } finally {
-        await client.close();
-        await killProcessGroup(pgid, 500);
+        if (client !== undefined) {
+          await client.close();
+        }
+        if (pgid !== undefined) {
+          await killProcessGroup(pgid, 500);
+        }
       }
     }
 
@@ -285,11 +310,11 @@ export class CodexCliHost implements HostPlugin {
     };
   }
 
-  dispatch(req: DispatchRequest, signal: AbortSignal): Promise<Run> {
+  async dispatch(req: DispatchRequest, signal: AbortSignal): Promise<Run> {
     if (this.cliMode === 'exec') {
-      return Promise.resolve(this.dispatchExec(req, signal));
+      return this.dispatchExec(req, signal);
     }
-    return this.dispatchAppServer(req, signal);
+    return await this.dispatchAppServer(req, signal);
   }
 
   verify(sessionRef: string, marker: string): Promise<VerifyResult> {
@@ -341,7 +366,13 @@ export class CodexCliHost implements HostPlugin {
 
     const cancelRun = async (opts: { readonly hard: boolean }): Promise<void> => {
       if (activeThreadId !== undefined && activeTurnId !== undefined) {
-        await client.interruptTurn(activeThreadId, activeTurnId).catch(() => undefined);
+        const interruptPromise = client.interruptTurn(activeThreadId, activeTurnId).catch(() => undefined);
+        if (opts.hard) {
+          // P2-3: Never let a wedged app-server delay hard process-group kill for 30s
+          await Promise.race([interruptPromise, new Promise<void>((r) => setTimeout(r, 250))]);
+        } else {
+          await interruptPromise;
+        }
       }
       if (opts.hard) {
         await cleanupProcess(true);
@@ -394,6 +425,7 @@ export class CodexCliHost implements HostPlugin {
           await killProcessGroup(pgid, Math.min(this.killGraceMs, 500));
         }
       });
+      finished.catch(() => undefined);
 
       const resolvedThreadId = activeThreadId;
       const resolvedTurnId = activeTurnId;
@@ -437,6 +469,12 @@ export class CodexCliHost implements HostPlugin {
     if (signal.aborted) {
       throw new HostPluginError('aborted', 'Codex CLI exec dispatch aborted before spawn');
     }
+    if (this.expectedHooks.length === 0) {
+      throw new HostPluginError(
+        'hook_untrusted',
+        'Codex CLI exec mode requires non-empty expectedHooks (fail-closed)',
+      );
+    }
 
     const args =
       req.hostSessionRef !== undefined
@@ -471,6 +509,8 @@ export class CodexCliHost implements HostPlugin {
       resolveFinished = res;
       rejectFinished = rej;
     });
+    // P1-1: Attach passive rejection sentinel so failing before `accepted` never causes unhandledRejection!
+    finished.catch(() => undefined);
 
     const acceptOnce = (threadId: string): void => {
       if (acceptedSettled) return;
@@ -572,6 +612,7 @@ export class CodexCliHost implements HostPlugin {
     child.once('close', (code) => {
       signal.removeEventListener('abort', onAbort);
       this.activePgids.delete(pgid);
+      void killProcessGroup(pgid, Math.min(this.killGraceMs, 300));
       if (buf.trim().length > 0) {
         handleLine(buf.trim());
         buf = '';

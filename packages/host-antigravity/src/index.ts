@@ -1,6 +1,7 @@
 export {
   ANTIGRAVITY_DESKTOP_CAPABILITIES,
   AntigravityDesktopHost,
+  DEFAULT_AGENTAPI_TIMEOUT_MS,
   buildAgentApiEnv,
   probeTcpAddress,
   readAgentApiEnvCache,

@@ -45,6 +45,12 @@ interface TurnWaiter {
   readonly reject: (err: Error) => void;
 }
 
+type EarlyTurnSettlement =
+  | { readonly ok: true; readonly info: RunFinishedInfo }
+  | { readonly ok: false; readonly error: Error };
+
+const MAX_EARLY_TURN_COMPLETIONS = 256;
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
@@ -104,7 +110,7 @@ export class CodexAppServerClient {
   private nextId = 1;
   private readonly pendingRpcs = new Map<string | number, PendingRpc>();
   private readonly turnWaiters = new Map<string, TurnWaiter>();
-  private readonly earlyTurnCompletions = new Map<string, RunFinishedInfo>();
+  private readonly earlyTurnCompletions = new Map<string, EarlyTurnSettlement>();
   private approvalHandler?: (req: ApprovalRequest) => Promise<ApprovalResponse>;
   private closed = false;
 
@@ -173,11 +179,23 @@ export class CodexAppServerClient {
       if (turnId === undefined) return;
 
       const waiter = this.turnWaiters.get(turnId);
+      const recordEarly = (settlement: EarlyTurnSettlement): void => {
+        if (this.earlyTurnCompletions.size >= MAX_EARLY_TURN_COMPLETIONS) {
+          const oldest = this.earlyTurnCompletions.keys().next().value;
+          if (oldest !== undefined) {
+            this.earlyTurnCompletions.delete(oldest);
+          }
+        }
+        this.earlyTurnCompletions.set(turnId, settlement);
+      };
       if (status === 'failed' || status === 'error') {
         const errMsg = readStrProp(turnObj, 'error') ?? 'Codex turn failed';
+        const err = new HostPluginError('host_refused', errMsg);
         if (waiter !== undefined) {
           this.turnWaiters.delete(turnId);
-          waiter.reject(new HostPluginError('host_refused', errMsg));
+          waiter.reject(err);
+        } else {
+          recordEarly({ ok: false, error: err });
         }
         return;
       }
@@ -188,7 +206,7 @@ export class CodexAppServerClient {
         this.turnWaiters.delete(turnId);
         waiter.resolve(finInfo);
       } else {
-        this.earlyTurnCompletions.set(turnId, finInfo);
+        recordEarly({ ok: true, info: finInfo });
       }
     }
   }
@@ -347,7 +365,12 @@ export class CodexAppServerClient {
    * Throws `HostPluginError('hook_untrusted', ...)` on any mismatch.
    */
   async verifyHookTrust(expectedHooks: readonly ExpectedCodexHook[]): Promise<void> {
-    if (expectedHooks.length === 0) return;
+    if (expectedHooks.length === 0) {
+      throw new HostPluginError(
+        'hook_untrusted',
+        'Codex hook trust verification requires at least one expected hook hash (fail-closed; refusing silent bypass)',
+      );
+    }
     const liveHooks = await this.listHooks();
     for (const expected of expectedHooks) {
       const matched = liveHooks.find(
@@ -447,11 +470,17 @@ export class CodexAppServerClient {
     const early = this.earlyTurnCompletions.get(turnId);
     if (early !== undefined) {
       this.earlyTurnCompletions.delete(turnId);
-      return { turnId, finished: Promise.resolve(early) };
+      if (early.ok) {
+        return { turnId, finished: Promise.resolve(early.info) };
+      }
+      const rejected = Promise.reject(early.error);
+      rejected.catch(() => undefined);
+      return { turnId, finished: rejected };
     }
     const finished = new Promise<RunFinishedInfo>((resolveFin, rejectFin) => {
       this.turnWaiters.set(turnId, { resolve: resolveFin, reject: rejectFin });
     });
+    finished.catch(() => undefined);
     return { turnId, finished };
   }
 

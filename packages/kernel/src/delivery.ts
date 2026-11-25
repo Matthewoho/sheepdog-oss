@@ -441,9 +441,14 @@ export function handleDeliveryVerify(
         payload: {
           deliveryId: delivery.id,
           result: 'absent',
+          ...(p.revertAttempt === true ? { revertAttempt: true } : {}),
         },
       },
     ]);
+  }
+
+  if (p.revertAttempt === true) {
+    return reject('invalid_payload', "delivery.verify 'revertAttempt' is only valid when result is 'absent'");
   }
 
   const sessionRef = p.hostSessionRef ?? delivery.hostSessionRef;

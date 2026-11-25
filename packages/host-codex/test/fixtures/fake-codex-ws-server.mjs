@@ -20,6 +20,7 @@ if (!sockPath) {
 const hookHash = getFlag('--hook-hash') ?? 'a'.repeat(64);
 const hookStatus = getFlag('--hook-status') ?? 'trusted';
 const busyThreads = new Set((getFlag('--busy-threads') ?? '').split(',').filter(Boolean));
+const busyOnTurnThreads = new Set((getFlag('--busy-on-turn-threads') ?? '').split(',').filter(Boolean));
 const holdTurnMs = Number.parseInt(getFlag('--hold-turn-ms') ?? '40', 10) || 40;
 const statsFile = getFlag('--stats-file');
 
@@ -87,9 +88,18 @@ wss.on('connection', (ws) => {
     } else if (method === 'thread/items/list') {
       send({ id, result: { data: threadItems.get(String(params.threadId ?? '')) ?? [] } });
     } else if (method === 'turn/start') {
+      const tid = String(params.threadId ?? '');
+      if (busyOnTurnThreads.has(tid)) {
+        stats.busyRejections += 1;
+        flushStats();
+        send({
+          id,
+          error: { code: -32600, message: `thread ${tid} already has an active writer` },
+        });
+        return;
+      }
       stats.turnStarts += 1;
       turnSeq += 1;
-      const tid = String(params.threadId ?? '');
       const turnId = `ws-turn-${turnSeq}`;
       const text = params.input?.[0]?.text ?? '';
       const list = threadItems.get(tid) ?? [];

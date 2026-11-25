@@ -376,9 +376,12 @@ describe('@sheepdog/host-codex', () => {
       codexBinary: FAKE_CODEX,
       cliMode: 'app-server',
       sessionsDir,
+      expectedHooks: [{ key: 'pre-tool-use-sd2', expectedHash: goodHash }],
       extraArgs: [
         '--sessions-dir',
         sessionsDir,
+        '--hook-hash',
+        goodHash,
         '--assistant-only-marker',
         '[sd2:delivery=del-m8-fake]',
       ],
@@ -405,10 +408,13 @@ describe('@sheepdog/host-codex', () => {
       codexBinary: FAKE_CODEX,
       cliMode: 'app-server',
       sessionsDir,
+      expectedHooks: [{ key: 'pre-tool-use-sd2', expectedHash: goodHash }],
       killGraceMs: 200,
       extraArgs: [
         '--sessions-dir',
         sessionsDir,
+        '--hook-hash',
+        goodHash,
         '--spawn-grandchild',
         gcPidFile,
         '--hold-ms',
@@ -440,8 +446,10 @@ describe('@sheepdog/host-codex', () => {
       codexBinary: FAKE_CODEX,
       cliMode: 'exec',
       sessionsDir,
-      extraArgs: ['--sessions-dir', sessionsDir],
+      expectedHooks: [{ key: 'pre-tool-use-sd2', expectedHash: goodHash }],
+      extraArgs: ['--sessions-dir', sessionsDir, '--hook-hash', goodHash],
     });
+    expect((await execHost.probe()).ok).toBe(true);
     const execRun = await execHost.dispatch(
       {
         deliveryId: 'del-exec-1',
@@ -536,6 +544,115 @@ describe('@sheepdog/host-codex', () => {
       await deskHost.dispose();
     } finally {
       await proxy.close();
+    }
+  });
+
+  it('guards against P1-1 codex exec early-exit unhandledRejection, P1-2 invalid cwd spawn error, P1-3 empty expectedHooks fail-open, and P2-8 missing MCP binary', async () => {
+    const root = makeTempDir('sd2-host-codex-rt-');
+    const sessionsDir = join(root, 'sessions');
+    mkdirSync(sessionsDir, { recursive: true });
+    const goodHash = 'f'.repeat(64);
+
+    const unhandledRejections: unknown[] = [];
+    const uncaughtErrors: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandledRejections.push(reason);
+    };
+    const onUncaught = (err: unknown): void => {
+      uncaughtErrors.push(err);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    process.on('uncaughtException', onUncaught);
+
+    try {
+      // P1-3: Omitting expectedHooks MUST fail-closed with `hook_untrusted` on ALL Codex modes!
+      for (const cliMode of ['app-server', 'exec'] as const) {
+        const noHooksCli = new CodexCliHost({ codexBinary: '/bin/echo', cliMode, sessionsDir });
+        const pRes = await noHooksCli.probe();
+        expect(pRes.ok, cliMode).toBe(false);
+        expect(pRes.errorCode, cliMode).toBe('hook_untrusted');
+      }
+      const noHooksExecDispatch = new CodexCliHost({ codexBinary: FAKE_CODEX, cliMode: 'exec', sessionsDir });
+      await expect(
+        noHooksExecDispatch.dispatch(
+          {
+            deliveryId: 'del-nohook-exec',
+            partyId: 'worker-a',
+            prompt: 'blocked',
+            marker: '[sd2:delivery=del-nohook-exec]',
+            cwd: root,
+            mode: 'turn',
+            managedEnv: {},
+          },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: 'hook_untrusted' });
+
+      const noHooksDesk = new CodexDesktopHost({
+        sockPath: join(root, 'unused.sock'),
+        allowUnverifiedHost: true,
+      });
+      const deskProbe = await noHooksDesk.probe();
+      expect(deskProbe.ok).toBe(false);
+      expect(deskProbe.errorCode).toBe('hook_untrusted');
+
+      // P2-8: verifyCodexMcpConfigFile rejects missing binary even if TOML string matches
+      const missingBin = join(root, 'missing-sd2-mcp.js');
+      const badToml = join(root, 'bad-config.toml');
+      writeFileSync(badToml, `[mcp_servers.sheepdog]\ncommand = "${process.execPath}"\nargs = ["${missingBin}"]\n`);
+      expect(verifyCodexMcpConfigFile({ configTomlPath: badToml, expectedBinaryPath: missingBin }).ok).toBe(false);
+
+      // P1-1: `codex exec` exiting before thread.started MUST NOT produce unhandledRejection!
+      const falseExec = new CodexCliHost({
+        codexBinary: '/usr/bin/false',
+        cliMode: 'exec',
+        sessionsDir,
+        expectedHooks: [{ key: 'pre-tool-use-sd2', expectedHash: goodHash }],
+      });
+      const falseRun = await falseExec.dispatch(
+        {
+          deliveryId: 'del-false-exec',
+          partyId: 'worker-a',
+          prompt: 'fail fast',
+          marker: '[sd2:delivery=del-false-exec]',
+          cwd: root,
+          mode: 'turn',
+          managedEnv: {},
+        },
+        new AbortController().signal,
+      );
+      await expect(falseRun.accepted).rejects.toBeInstanceOf(HostPluginError);
+      await new Promise((r) => setTimeout(r, 80));
+      expect(unhandledRejections.length).toBe(0);
+
+      // P1-2: Invalid cwd MUST reject with HostPluginError('unavailable') and ZERO uncaughtException!
+      const badCwdExec = new CodexCliHost({
+        codexBinary: FAKE_CODEX,
+        cliMode: 'exec',
+        sessionsDir,
+        expectedHooks: [{ key: 'pre-tool-use-sd2', expectedHash: goodHash }],
+      });
+      await expect(
+        Promise.resolve().then(() =>
+          badCwdExec.dispatch(
+            {
+              deliveryId: 'del-badcwd-codex',
+              partyId: 'worker-a',
+              prompt: 'bad cwd',
+              marker: '[sd2:delivery=del-badcwd-codex]',
+              cwd: '/nonexistent-sd2-codex-dir-99999',
+              mode: 'turn',
+              managedEnv: {},
+            },
+            new AbortController().signal,
+          ),
+        ),
+      ).rejects.toMatchObject({ code: 'unavailable' });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(uncaughtErrors.length).toBe(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      process.off('uncaughtException', onUncaught);
     }
   });
 });

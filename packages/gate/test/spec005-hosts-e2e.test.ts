@@ -40,10 +40,12 @@ const FAKE_AGENTAPI = resolve(TEST_DIR, '../../host-antigravity/test/fixtures/fa
 const FAKE_AGY = resolve(TEST_DIR, '../../host-antigravity/test/fixtures/fake-agy.mjs');
 const FAKE_CODEX = resolve(TEST_DIR, '../../host-codex/test/fixtures/fake-codex.mjs');
 const FAKE_CODEX_WS = resolve(TEST_DIR, '../../host-codex/test/fixtures/fake-codex-ws-server.mjs');
+const E2_RUNNER_WORKER = resolve(TEST_DIR, 'fixtures/e2-runner-worker.mjs');
 chmodSync(FAKE_AGENTAPI, 0o755);
 chmodSync(FAKE_AGY, 0o755);
 chmodSync(FAKE_CODEX, 0o755);
 chmodSync(FAKE_CODEX_WS, 0o755);
+chmodSync(E2_RUNNER_WORKER, 0o755);
 
 const cleanupDirs: string[] = [];
 
@@ -90,6 +92,7 @@ async function startFakeCodexDesktopProxy(opts: {
   readonly sockPath: string;
   readonly hookHash: string;
   readonly busyThreads?: ReadonlySet<string>;
+  readonly busyOnTurnThreads?: ReadonlySet<string>;
   readonly holdTurnMs?: number;
   readonly statsFile: string;
 }): Promise<{
@@ -109,6 +112,9 @@ async function startFakeCodexDesktopProxy(opts: {
   ];
   if (opts.busyThreads && opts.busyThreads.size > 0) {
     args.push('--busy-threads', Array.from(opts.busyThreads).join(','));
+  }
+  if (opts.busyOnTurnThreads && opts.busyOnTurnThreads.size > 0) {
+    args.push('--busy-on-turn-threads', Array.from(opts.busyOnTurnThreads).join(','));
   }
 
   const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -241,7 +247,9 @@ async function setupEnv() {
   const sysTok = addToken(dataDir, 'system:runner').token;
   const ownerTok = addToken(dataDir, 'party:owner').token;
   const workerTok = addToken(dataDir, 'party:worker-a').token;
+  const sysTokFile = join(dataDir, 'system-runner.tok');
   const workerTokFile = join(dataDir, 'worker-a.tok');
+  writeFileSync(sysTokFile, `${sysTok}\n`, { encoding: 'utf8', mode: 0o600 });
   writeFileSync(workerTokFile, `${workerTok}\n`, { encoding: 'utf8', mode: 0o600 });
 
   const daemon = await startGatedDaemon({
@@ -269,7 +277,7 @@ async function setupEnv() {
     expect('outcome' in r && r.outcome === 'accepted', cmd.id).toBe(true);
   }
 
-  return { dataDir, daemon, sysClient, ownerClient, workerTokFile };
+  return { dataDir, daemon, sysClient, ownerClient, sysTokFile, workerTokFile };
 }
 
 afterEach(() => {
@@ -506,7 +514,9 @@ describe('Spec 005 Wave 2: Full 4-Host Real-Process E2E (E1, E2, E3, E4, E7, E8,
       });
       expect('outcome' in finE3 && finE3.outcome === 'accepted').toBe(true);
 
-      // E2: Simulate runner killed mid-dispatch after host already wrote USER_INPUT -> fresh runner reconciles via verify(present)!
+      // E2 (P1-6): Real standalone runner child process dispatches to real fake-agentapi,
+      // fake-agentapi writes USER_INPUT to transcript_full.jsonl and hangs, we send REAL SIGKILL
+      // to the runner child process mid-dispatch, then a fresh runner reconciles via verify(present)!
       const planE2 = await env.sysClient.submit({
         id: 'plan-e2',
         type: 'delivery.plan',
@@ -514,41 +524,91 @@ describe('Spec 005 Wave 2: Full 4-Host Real-Process E2E (E1, E2, E3, E4, E7, E8,
         payload: { deliveryId: 'del-e2', targetParty: 'worker-a', itemId: 'item-1', priority: 'normal', receiptRequired: false },
       });
       expect('outcome' in planE2 && planE2.outcome === 'accepted').toBe(true);
-      const dispE2 = await env.sysClient.submit({
-        id: 'disp-e2',
-        type: 'delivery.dispatch',
-        actor: 'system',
-        payload: {
-          deliveryId: 'del-e2',
-          attempt: 1,
-          payloadHash: 'a'.repeat(64),
-          payloadBytes: 40,
-          mode: 'turn',
-          hostSessionRef: 'conv-e2',
-        },
-      });
-      expect('outcome' in dispE2 && dispE2.outcome === 'accepted').toBe(true);
-      const logDir = join(appDataDir, 'brain', 'conv-e2', '.system_generated', 'logs');
-      mkdirSync(logDir, { recursive: true });
-      const transcriptPath = join(logDir, 'transcript_full.jsonl');
-      writeFileSync(
-        transcriptPath,
-        `${JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: `${formatDeliveryMarker('del-e2')}\naccepted before crash` })}\n`,
+
+      const e2CountFile = join(workDir, 'e2-agentapi-count.txt');
+      const e2EnvCache = join(workDir, 'e2-antigravity-env.json');
+      const runnerChild = spawn(
+        process.execPath,
+        [
+          E2_RUNNER_WORKER,
+          '--data-dir',
+          env.dataDir,
+          '--token-file',
+          env.sysTokFile,
+          '--app-data-dir',
+          appDataDir,
+          '--env-cache',
+          e2EnvCache,
+          '--ls-address',
+          ls.address,
+          '--count-file',
+          e2CountFile,
+          '--delivery-id',
+          'del-e2',
+          '--session-ref',
+          'conv-e2',
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
       );
 
-      // Restarted fresh runner recovers `dispatched` delivery WITHOUT resending!
+      await new Promise<void>((res, rej) => {
+        let outBuf = '';
+        const errBuf: Buffer[] = [];
+        const timer = setTimeout(
+          () => rej(new Error(`e2-runner-worker timed out: ${Buffer.concat(errBuf).toString('utf8')}`)),
+          5000,
+        );
+        runnerChild.stderr.on('data', (c: Buffer) => errBuf.push(c));
+        runnerChild.stdout.on('data', (c: Buffer) => {
+          outBuf += c.toString('utf8');
+          if (outBuf.includes('"readyToKill":true')) {
+            clearTimeout(timer);
+            res();
+          }
+        });
+        runnerChild.once('exit', (code) => {
+          clearTimeout(timer);
+          rej(new Error(`e2-runner-worker exited early (${String(code)}): ${Buffer.concat(errBuf).toString('utf8')}`));
+        });
+      });
+
+      // REAL SIGKILL of the live runner subprocess AFTER fake-agentapi wrote USER_INPUT!
+      expect(runnerChild.pid).toBeGreaterThan(1);
+      process.kill(runnerChild.pid!, 'SIGKILL');
+      await new Promise((r) => runnerChild.once('exit', r));
+
+      const stMidCrash = StateSchema.parse((await env.sysClient.queryState()).state);
+      expect(getDelivery(stMidCrash, 'del-e2')?.status).toBe('dispatched');
+      expect(getDelivery(stMidCrash, 'del-e2')?.attempt).toBe(1);
+
+      // Restarted fresh runner recovers `dispatched` delivery via `verify(present)` WITHOUT resending!
+      const recoveryHost = new AntigravityDesktopHost({
+        envCachePath: e2EnvCache,
+        appDataDir,
+        basePath: process.env.PATH ?? '/usr/bin:/bin',
+        homeDir: workDir,
+        extraArgs: ['--scenario', 'normal', '--count-file', e2CountFile],
+        discoverEnv: () => Promise.resolve(envCfg),
+      });
       const runnerRestarted = new DeliveryRunner({
         client: env.sysClient,
         dataDir: env.dataDir,
-        hosts: new Map<HostKind, HostPlugin>([['antigravity-desktop', timeoutHost]]),
+        hosts: new Map<HostKind, HostPlugin>([['antigravity-desktop', recoveryHost]]),
       });
       const recovered = await runnerRestarted.recoverDispatchedDeliveries(() => 'antigravity-desktop');
       expect(recovered).toEqual([{ deliveryId: 'del-e2', outcome: 'present' }]);
 
       const stE2 = StateSchema.parse((await env.sysClient.queryState()).state);
       expect(getDelivery(stE2, 'del-e2')?.status).toBe('started');
-      const lines = readFileSync(transcriptPath, 'utf8').trim().split('\n');
-      expect(lines.length).toBe(1);
+      const transcriptPath = join(appDataDir, 'brain', 'conv-e2', '.system_generated', 'logs', 'transcript_full.jsonl');
+      const userEntries = readFileSync(transcriptPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { type?: string; content?: string })
+        .filter((e) => e.type === 'USER_INPUT' && (e.content ?? '').includes(formatDeliveryMarker('del-e2')));
+      // Real fake-agentapi wrote EXACTLY 1 user entry and was NEVER invoked a second time!
+      expect(userEntries.length).toBe(1);
+      expect(Number.parseInt(readFileSync(e2CountFile, 'utf8').trim(), 10)).toBe(1);
     } finally {
       await ls.close();
       await env.daemon.stop();
@@ -570,6 +630,7 @@ describe('Spec 005 Wave 2: Full 4-Host Real-Process E2E (E1, E2, E3, E4, E7, E8,
       sockPath: wsSock,
       hookHash: goodHash,
       busyThreads: new Set(['thr-already-busy']),
+      busyOnTurnThreads: new Set(['thr-busy-on-turn']),
       statsFile: join(workDir, 'e12-ws-stats.json'),
     });
 
@@ -673,6 +734,57 @@ describe('Spec 005 Wave 2: Full 4-Host Real-Process E2E (E1, E2, E3, E4, E7, E8,
       expect(getDelivery(stE12, 'del-e12')?.status).toBe('queued');
       expect(getDelivery(stE12, 'del-e12')?.attempt).toBe(0);
       expect(wsProxy.readStats().threadStarts).toBe(0);
+
+      // P1-5: Even when `already has an active writer` returns later on `turn/start` (AFTER delivery.dispatch),
+      // runner rolls back attempt via `delivery.verify(absent, revertAttempt: true)` so Delivery stays `queued` with attempt === 0!
+      const e12TurnOut = await runnerE12.dispatchDelivery({
+        hostKind: 'codex-desktop',
+        hostSessionRef: 'thr-busy-on-turn',
+        promptInput: {
+          deliveryId: 'del-e12',
+          targetParty: 'worker-a',
+          itemId: 'item-1',
+          priority: 'normal',
+          receiptRequired: false,
+          instruction: 'turn/start returns busy',
+          signals: [],
+        },
+      });
+      expect(e12TurnOut.status).toBe('queued_wait_idle');
+      const stE12Turn = StateSchema.parse((await env.sysClient.queryState()).state);
+      expect(getDelivery(stE12Turn, 'del-e12')?.status).toBe('queued');
+      expect(getDelivery(stE12Turn, 'del-e12')?.attempt).toBe(0);
+      expect(wsProxy.readStats().threadStarts).toBe(0);
+
+      // P2-10 (E10 lamb risky shell command via real sd2-hook): managed env + unknown sessionId MUST be denied!
+      const lambHookRes = await new Promise<{ code: number; json: Record<string, unknown> }>((res, rej) => {
+        const hc = spawn(process.execPath, [HOOK_BIN, 'pre-tool-use', '--host', 'codex'], {
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            HOME: workDir,
+            SD2_DATA_DIR: env.dataDir,
+            SD2_PARTY: 'worker-a',
+            SD2_TOKEN_FILE: env.workerTokFile,
+          },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        const out: Buffer[] = [];
+        hc.stdout.on('data', (c: Buffer) => out.push(c));
+        hc.once('error', rej);
+        hc.once('close', (code) => {
+          const text = Buffer.concat(out).toString('utf8').trim();
+          res({ code: code ?? 1, json: text.length > 0 ? (JSON.parse(text) as Record<string, unknown>) : {} });
+        });
+        hc.stdin.end(
+          JSON.stringify({
+            session_id: 'unknown-subagent-session-xyz',
+            tool_name: 'Bash',
+            tool_input: { command: 'kubectl delete pod prod-api -n prod' },
+          }),
+        );
+      });
+      expect(lambHookRes.code).toBe(0);
+      expect((lambHookRes.json.hookSpecificOutput as { permissionDecision?: string } | undefined)?.permissionDecision).toBe('deny');
 
       // --- E8: Codex `hooks/list` hash mismatch -> quarantined, 0 `turn/start` issued! ---
       const runnerE8 = new DeliveryRunner({

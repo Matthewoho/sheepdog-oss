@@ -61,6 +61,8 @@ export interface AntigravityDesktopHostOptions {
   readonly clock?: () => number;
 }
 
+export const DEFAULT_AGENTAPI_TIMEOUT_MS = 60_000;
+
 export const ANTIGRAVITY_DESKTOP_CAPABILITIES: HostCapabilities = {
   steer: false,
   interrupt: 'none',
@@ -335,13 +337,14 @@ function parseAgentApiStdout(
       // Fallback to raw trimmed conversation id
     }
   }
+  // P2-2: For `send-message`, NEVER let plain non-JSON stdout (e.g. "Message sent") overwrite
+  // the known `fallbackSessionRef`. Only fall back to raw last line for `new-conversation`.
+  if (fallbackSessionRef !== undefined) {
+    return { sessionRef: fallbackSessionRef };
+  }
   const lastLine = lines[lines.length - 1]?.trim();
   return {
-    ...(lastLine !== undefined && lastLine.length > 0
-      ? { sessionRef: lastLine }
-      : fallbackSessionRef !== undefined
-        ? { sessionRef: fallbackSessionRef }
-        : {}),
+    ...(lastLine !== undefined && lastLine.length > 0 ? { sessionRef: lastLine } : {}),
   };
 }
 
@@ -418,12 +421,12 @@ export class AntigravityDesktopHost implements HostPlugin {
     }
     this.basePath = options.basePath ?? '/usr/local/bin:/usr/bin:/bin';
     this.homeDir = options.homeDir ?? homedir();
-    this.timeoutMs = options.timeoutMs ?? 60_000;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_AGENTAPI_TIMEOUT_MS;
     this.tcpProbeTimeoutMs = options.tcpProbeTimeoutMs ?? 1500;
     if (options.mcpProbe !== undefined) {
       this.mcpProbe = options.mcpProbe;
     }
-    this.waitForTranscriptCompletion = options.waitForTranscriptCompletion ?? false;
+    this.waitForTranscriptCompletion = options.waitForTranscriptCompletion ?? true;
     this.transcriptPollIntervalMs = options.transcriptPollIntervalMs ?? 50;
     this.extraArgs = options.extraArgs ?? [];
     this.clock = options.clock ?? (() => Date.now());
@@ -646,6 +649,7 @@ export class AntigravityDesktopHost implements HostPlugin {
     const finished = new Promise<RunFinishedInfo>((res) => {
       resolveFinished = res;
     });
+    finished.catch(() => undefined);
 
     if (!this.waitForTranscriptCompletion || parsed.turnCompleted === true) {
       finishOnce({ outcome: 'completed' });

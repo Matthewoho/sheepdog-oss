@@ -137,7 +137,8 @@ export class UnixWebSocketTransport implements CodexTransport {
       }
     });
 
-    this.ws.once('error', (err) => {
+    // P2-4: Use `.on('error')` (not `.once`) so a second WebSocket error can never throw uncaught!
+    this.ws.on('error', (err) => {
       this.emitClose(err);
     });
 

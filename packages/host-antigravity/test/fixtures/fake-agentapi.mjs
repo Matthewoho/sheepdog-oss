@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Recorded behavior fixture modeled on 2026-11-16 Antigravity Desktop `agentapi` live behavior.
 // NEVER connects to any real host or touches real user directories.
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const argv = process.argv.slice(2);
@@ -10,6 +10,13 @@ const verb = argv[0] ?? '';
 function getFlag(name) {
   const idx = argv.indexOf(name);
   return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : undefined;
+}
+
+const countFile = getFlag('--count-file');
+if (countFile) {
+  mkdirSync(dirname(countFile), { recursive: true });
+  const prev = existsSync(countFile) ? Number.parseInt(readFileSync(countFile, 'utf8').trim(), 10) || 0 : 0;
+  writeFileSync(countFile, String(prev + 1), 'utf8');
 }
 
 const dumpEnvPath = getFlag('--dump-env');
@@ -58,7 +65,26 @@ if (scenario === 'assistant_only_marker') {
     status: 'DONE',
     content: `Assistant quoting marker: ${message}`,
   });
-  process.stdout.write(`${JSON.stringify({ conversation_id: convId })}\n`);
+  process.stdout.write(`${JSON.stringify({ conversation_id: convId, turn_completed: true })}\n`);
+  process.exit(0);
+}
+
+if (scenario === 'plain_text_send') {
+  appendTranscript({
+    step_index: 0,
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    status: 'DONE',
+    content: message,
+  });
+  appendTranscript({
+    step_index: 1,
+    source: 'MODEL',
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    content: 'done',
+  });
+  process.stdout.write('Message sent\n');
   process.exit(0);
 }
 

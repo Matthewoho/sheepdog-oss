@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { HostPluginError } from '../host-contract.js';
 
 export interface RunPidRecord {
   readonly deliveryId: string;
@@ -29,9 +30,12 @@ export function spawnInProcessGroup(
     ...options,
     detached: true,
   });
+  // P1-2: Always attach a passive error sentinel before inspecting child.pid so a failed
+  // spawn (e.g. non-existent cwd / ENOENT) can NEVER crash Node with `Unhandled 'error' event`.
+  child.on('error', () => undefined);
   const pid = child.pid;
   if (pid === undefined) {
-    throw new Error(`Failed to obtain PID when spawning '${command}'`);
+    throw new HostPluginError('unavailable', `Failed to obtain PID when spawning '${command}'`);
   }
   return { child, pid, pgid: pid };
 }
