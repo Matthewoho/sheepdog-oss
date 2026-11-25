@@ -483,9 +483,25 @@ export function evolve(state: State, event: Event): State {
         ...state,
         parties: setById(state.parties, event.payload.partyId, {
           id: event.payload.partyId,
+          rev: 1,
           kind: event.payload.kind,
           roles: [...event.payload.roles],
           registeredAt: event.at,
+        }),
+      };
+    }
+
+    case 'party.rolesUpdated': {
+      const party = getById(state.parties, event.payload.partyId);
+      if (party === undefined) {
+        throw new Error(`Cannot evolve ${event.type}: missing party '${event.payload.partyId}'`);
+      }
+      return {
+        ...state,
+        parties: setById(state.parties, party.id, {
+          ...party,
+          rev: party.rev + 1,
+          roles: [...event.payload.roles],
         }),
       };
     }
@@ -854,6 +870,21 @@ export function evolve(state: State, event: Event): State {
       return {
         ...state,
         bodiesExpiredBefore: event.payload.before,
+      };
+    }
+
+    case 'signal.triaged': {
+      const p = event.payload;
+      const sig = getById(state.signals, p.signalId);
+      if (sig === undefined) {
+        throw new Error(`Cannot evolve ${event.type}: missing signal '${p.signalId}'`);
+      }
+      return {
+        ...state,
+        signals: setById(state.signals, p.signalId, {
+          ...sig,
+          triagedAtRev: p.signalRev,
+        }),
       };
     }
 

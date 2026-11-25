@@ -19,6 +19,7 @@ import type {
   Effect,
   Event,
   Grant,
+  Intent,
   PerTagDecisionEntry,
   PerTagDecisions,
   PolicyState,
@@ -26,6 +27,27 @@ import type {
   State,
   UncertainField,
 } from './schemas.js';
+
+function cloneIntent(intent: Intent): Intent {
+  return {
+    intentId: intent.intentId,
+    actor: intent.actor,
+    ...(intent.itemId !== undefined ? { itemId: intent.itemId } : {}),
+    ...(intent.itemIdProvenance !== undefined
+      ? { itemIdProvenance: intent.itemIdProvenance }
+      : {}),
+    kind: intent.kind,
+    resolution: intent.resolution,
+    tags: intent.tags.map((t) => ({ tag: t.tag, provenance: t.provenance })),
+    ...(intent.resource !== undefined
+      ? { resource: { ref: intent.resource.ref, provenance: intent.resource.provenance } }
+      : {}),
+    ...(intent.requester !== undefined
+      ? { requester: { party: intent.requester.party, provenance: intent.requester.provenance } }
+      : {}),
+    enforcement: intent.enforcement,
+  };
+}
 
 function setPerTagEntry(
   perTag: PerTagDecisions,
@@ -783,61 +805,30 @@ function buildScenarioEvaluator(
   return { eligible, evaluateRank, collectCandidates };
 }
 
-export function handleIntentJudge(
-  state: State,
-  policy: PolicyState,
-  cmd: Extract<Command, { type: 'intent.judge' }>,
-): Decision {
-  const actorMissing = checkActorExists(state, cmd.actor);
-  if (actorMissing !== null) {
-    return { ok: false, rejection: actorMissing };
-  }
+interface SingleIntentEvaluation {
+  readonly decision: Effect;
+  readonly perTag: PerTagDecisions;
+  readonly appliedGrants: readonly string[];
+  readonly uncertain: readonly UncertainField[];
+  readonly assumed: AssumedValues;
+  readonly candidateConsumedOneOffs: readonly string[];
+}
 
-  const intent = cmd.payload.intent;
-
-  const intentActorMissing = checkPartyExists(state, intent.actor, 'intent.actor');
-  if (intentActorMissing !== null) {
-    return { ok: false, rejection: intentActorMissing };
-  }
-
-  if (intent.requester !== undefined) {
-    const reqMissing = checkPartyExists(state, intent.requester.party, 'intent.requester');
-    if (reqMissing !== null) {
-      return { ok: false, rejection: reqMissing };
-    }
-  }
-
-  if (intent.itemId !== undefined && !hasId(state.items, intent.itemId)) {
-    return reject('not_found', `Intent item '${intent.itemId}' does not exist`, {
-      itemId: intent.itemId,
-    });
-  }
-
-  if (cmd.actor !== 'system') {
-    return reject('forbidden', "Only 'system' may judge intents");
-  }
-
+function evaluateSingleIntent(
+  allGrantValues: readonly Grant[],
+  at: number,
+  intent: Intent,
+): SingleIntentEvaluation {
   const effectiveTags = collectEffectiveTags(intent);
   if (effectiveTags.length === 0) {
-    return ok([
-      {
-        type: 'intent.judged',
-        v: 1,
-        at: cmd.at,
-        causedBy: cmd.id,
-        actor: cmd.actor,
-        payload: {
-          intentId: intent.intentId,
-          decision: 'allow',
-          perTag: {},
-          appliedGrants: [],
-          uncertain: [],
-          assumed: {},
-          consumedGrants: [],
-          policyVersion: policy.version,
-        },
-      },
-    ]);
+    return {
+      decision: 'allow',
+      perTag: {},
+      appliedGrants: [],
+      uncertain: [],
+      assumed: {},
+      candidateConsumedOneOffs: [],
+    };
   }
 
   const resourceCertain =
@@ -867,7 +858,6 @@ export function handleIntentJudge(
     uncertain.push('itemId');
   }
 
-  const allGrantValues = valuesOf(state.grants);
   const s0: Scenario = {
     resource: resourceCertain ?? null,
     requester: requesterCertain ?? null,
@@ -877,7 +867,7 @@ export function handleIntentJudge(
   const evaluator = buildScenarioEvaluator(
     allGrantValues,
     effectiveTags,
-    cmd.at,
+    at,
     intent,
     resourceCertain,
     requesterCertain,
@@ -908,7 +898,7 @@ export function handleIntentJudge(
     const oneOffList: Grant[] = [];
     const standingList: Grant[] = [];
     for (const ig of evaluator.eligible) {
-      if (!doesGrantMatchScenario(ig.grant, tag, cmd.at, intent.actor, bestScenario)) {
+      if (!doesGrantMatchScenario(ig.grant, tag, at, intent.actor, bestScenario)) {
         continue;
       }
       if (ig.grant.kind === 'one_off') {
@@ -971,16 +961,69 @@ export function handleIntentJudge(
     throw new Error('Unexpected missing overallDecision');
   }
 
-  const shouldConsume = overallDecision === 'allow' || overallDecision === 'allow_report';
-  const consumedGrants = shouldConsume
-    ? Array.from(candidateConsumedOneOffs).sort(compareIds)
-    : [];
-
   const assumed: AssumedValues = {
     ...(resourceCertain === undefined ? { resource: bestScenario.resource } : {}),
     ...(requesterCertain === undefined ? { requester: bestScenario.requester } : {}),
     ...(itemCertain === undefined ? { itemId: bestScenario.itemId } : {}),
   };
+
+  return {
+    decision: overallDecision,
+    perTag,
+    appliedGrants: uniqueSortedStrings(allReliedGrantIds),
+    uncertain,
+    assumed,
+    candidateConsumedOneOffs: Array.from(candidateConsumedOneOffs).sort(compareIds),
+  };
+}
+
+function validateIntentReferences(state: State, intent: Intent): Decision | null {
+  const intentActorMissing = checkPartyExists(state, intent.actor, 'intent.actor');
+  if (intentActorMissing !== null) {
+    return { ok: false, rejection: intentActorMissing };
+  }
+
+  if (intent.requester !== undefined) {
+    const reqMissing = checkPartyExists(state, intent.requester.party, 'intent.requester');
+    if (reqMissing !== null) {
+      return { ok: false, rejection: reqMissing };
+    }
+  }
+
+  if (intent.itemId !== undefined && !hasId(state.items, intent.itemId)) {
+    return reject('not_found', `Intent item '${intent.itemId}' does not exist`, {
+      itemId: intent.itemId,
+    });
+  }
+
+  return null;
+}
+
+export function handleIntentJudge(
+  state: State,
+  policy: PolicyState,
+  cmd: Extract<Command, { type: 'intent.judge' }>,
+): Decision {
+  const actorMissing = checkActorExists(state, cmd.actor);
+  if (actorMissing !== null) {
+    return { ok: false, rejection: actorMissing };
+  }
+
+  const intent = cmd.payload.intent;
+  const refRejection = validateIntentReferences(state, intent);
+  if (refRejection !== null) {
+    return refRejection;
+  }
+
+  if (cmd.actor !== 'system') {
+    return reject('forbidden', "Only 'system' may judge intents");
+  }
+
+  const allGrantValues = valuesOf(state.grants);
+  const evalResult = evaluateSingleIntent(allGrantValues, cmd.at, intent);
+  const shouldConsume =
+    evalResult.decision === 'allow' || evalResult.decision === 'allow_report';
+  const consumedGrants = shouldConsume ? [...evalResult.candidateConsumedOneOffs] : [];
 
   const events: Event[] = [
     {
@@ -991,11 +1034,12 @@ export function handleIntentJudge(
       actor: cmd.actor,
       payload: {
         intentId: intent.intentId,
-        decision: overallDecision,
-        perTag,
-        appliedGrants: uniqueSortedStrings(allReliedGrantIds),
-        uncertain,
-        assumed,
+        intent: cloneIntent(intent),
+        decision: evalResult.decision,
+        perTag: evalResult.perTag,
+        appliedGrants: [...evalResult.appliedGrants],
+        uncertain: [...evalResult.uncertain],
+        assumed: evalResult.assumed,
         consumedGrants,
         policyVersion: policy.version,
       },
@@ -1016,6 +1060,108 @@ export function handleIntentJudge(
       payload: {
         grantId,
         intentId: intent.intentId,
+        usesLeft: grant.usesLeft - 1,
+      },
+    });
+  }
+
+  return ok(events);
+}
+
+export function handleIntentJudgeBatch(
+  state: State,
+  policy: PolicyState,
+  cmd: Extract<Command, { type: 'intent.judgeBatch' }>,
+): Decision {
+  const actorMissing = checkActorExists(state, cmd.actor);
+  if (actorMissing !== null) {
+    return { ok: false, rejection: actorMissing };
+  }
+
+  const { batchId, intents } = cmd.payload;
+  const first = intents[0];
+  if (first === undefined) {
+    return reject('invalid_payload', 'Batch must contain at least 1 intent');
+  }
+
+  const refRejection = validateIntentReferences(state, first);
+  if (refRejection !== null) {
+    return refRejection;
+  }
+
+  if (cmd.actor !== 'system') {
+    return reject('forbidden', "Only 'system' may judge intents");
+  }
+
+  const allGrantValues = valuesOf(state.grants);
+  const evaluations: SingleIntentEvaluation[] = [];
+  let aggregateDecision: Effect = 'allow';
+  for (const intent of intents) {
+    const evalResult = evaluateSingleIntent(allGrantValues, cmd.at, intent);
+    evaluations.push(evalResult);
+    aggregateDecision = strictestEffect(aggregateDecision, evalResult.decision);
+  }
+
+  const shouldConsume = aggregateDecision === 'allow' || aggregateDecision === 'allow_report';
+  const batchConsumedGrantToFirstIntent = new Map<string, string>();
+  const events: Event[] = [];
+
+  for (let i = 0; i < intents.length; i += 1) {
+    const intent = intents[i];
+    const evalResult = evaluations[i];
+    if (intent === undefined || evalResult === undefined) {
+      continue;
+    }
+    const intentConsumedGrants = shouldConsume ? [...evalResult.candidateConsumedOneOffs] : [];
+    if (shouldConsume) {
+      for (const grantId of intentConsumedGrants) {
+        if (!batchConsumedGrantToFirstIntent.has(grantId)) {
+          batchConsumedGrantToFirstIntent.set(grantId, intent.intentId);
+        }
+      }
+    }
+    events.push({
+      type: 'intent.judged',
+      v: 1,
+      at: cmd.at,
+      causedBy: cmd.id,
+      actor: cmd.actor,
+      payload: {
+        intentId: intent.intentId,
+        intent: cloneIntent(intent),
+        batch: {
+          id: batchId,
+          index: i,
+          size: intents.length,
+          aggregate: aggregateDecision,
+        },
+        decision: evalResult.decision,
+        perTag: evalResult.perTag,
+        appliedGrants: [...evalResult.appliedGrants],
+        uncertain: [...evalResult.uncertain],
+        assumed: evalResult.assumed,
+        consumedGrants: intentConsumedGrants,
+        policyVersion: policy.version,
+      },
+    });
+  }
+
+  const sortedBatchGrantIds = Array.from(batchConsumedGrantToFirstIntent.keys()).sort(compareIds);
+  for (const grantId of sortedBatchGrantIds) {
+    const grant = getById(state.grants, grantId);
+    const firstIntentId = batchConsumedGrantToFirstIntent.get(grantId);
+    if (grant === undefined || grant.usesLeft === undefined || firstIntentId === undefined) {
+      throw new Error(`Missing usesLeft on consumed one-off grant '${grantId}'`);
+    }
+    events.push({
+      type: 'grant.used',
+      v: 1,
+      at: cmd.at,
+      causedBy: cmd.id,
+      actor: cmd.actor,
+      payload: {
+        grantId,
+        intentId: firstIntentId,
         usesLeft: grant.usesLeft - 1,
       },
     });

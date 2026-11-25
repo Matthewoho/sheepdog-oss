@@ -884,6 +884,84 @@ function synthesizeCommand(
         payload: { before },
       };
     }
+
+    case 'party.setRoles': {
+      const targetId = pick(nonExternals, seed.a) ?? pick(partyIds, seed.a);
+      if (targetId === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'party.register' }, stepIndex, usedCommandIds);
+      }
+      const target = getParty(state, targetId)!;
+      const newRoles: Role[] = seed.flag ? ['owner'] : ['triage'];
+      return {
+        id,
+        type: 'party.setRoles',
+        actor: 'system',
+        expectedRev: badRev(target.rev),
+        at: baseAt,
+        payload: { partyId: targetId, roles: newRoles },
+      };
+    }
+
+    case 'intent.judgeBatch': {
+      const targetActor = pick(partyIds, seed.a);
+      if (targetActor === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'party.register' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'intent.judgeBatch',
+        actor: isAdversarial ? targetActor : 'system',
+        at: baseAt,
+        payload: {
+          batchId: `batch-${String(stepIndex)}`,
+          intents: [
+            {
+              intentId: `bi-${String(stepIndex)}-0`,
+              actor: targetActor,
+              kind: 'do',
+              resolution: 'parsed',
+              tags: [{ tag: 'prod_write', provenance: 'parsed' }],
+              resource: { ref: 'res-a', provenance: 'parsed' },
+              enforcement: 'pre_hook',
+            },
+            {
+              intentId: `bi-${String(stepIndex)}-1`,
+              actor: targetActor,
+              kind: 'do',
+              resolution: 'parsed',
+              tags: [{ tag: 'prod_write', provenance: 'parsed' }],
+              resource: { ref: 'res-b', provenance: 'parsed' },
+              enforcement: 'pre_hook',
+            },
+          ],
+        },
+      };
+    }
+
+    case 'signal.triage': {
+      const sigIds = listSignalIds(state);
+      const targetId = pick(sigIds, seed.a);
+      if (targetId === undefined || state.policy === null) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'signal.record' }, stepIndex, usedCommandIds);
+      }
+      const sig = getSignal(state, targetId)!;
+      return {
+        id,
+        type: 'signal.triage',
+        actor: 'system',
+        at: baseAt,
+        payload: {
+          signalId: targetId,
+          signalRev: isAdversarial ? sig.rev + 1 : sig.rev,
+          profileVersion: state.policy.version,
+          disposition: 'inbox',
+          action: 'inbox',
+          ruleId: 'prop:inbox',
+          items: [],
+          facts: { tickets: [], guards: [] },
+        },
+      };
+    }
   }
 }
 
@@ -2089,8 +2167,10 @@ function judgeV5(
   if (judged === undefined) {
     throw new Error('missing intent.judged');
   }
+  expect(judged.payload.intent).toEqual(intent);
+  const { intent: _recordedIntent, ...decisionFields } = judged.payload;
   const used = findEvents(res.events, 'grant.used').map((e) => e.payload);
-  return { judged: judged.payload, used };
+  return { judged: decisionFields, used };
 }
 
 function makeFreshSeed(salt: number): number {

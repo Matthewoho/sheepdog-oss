@@ -1,4 +1,4 @@
-export const KERNEL_VERSION = '0.2.0';
+export const KERNEL_VERSION = '0.3.0';
 export const EVENT_FORMAT_VERSION = 1;
 
 export { decide } from './decide.js';
@@ -15,6 +15,7 @@ export {
 export {
   ActorSchema,
   AssumedValuesSchema,
+  BoundedStringSchema,
   CommandSchema,
   CompletionBasisSchema,
   DecisionSchema,
@@ -30,6 +31,7 @@ export {
   GrantOriginSchema,
   GrantSchema,
   GrantScopeSchema,
+  IntentBatchMetaSchema,
   IntentIdSchema,
   IntentRequesterSchema,
   IntentResourceSchema,
@@ -71,8 +73,11 @@ export {
   SignalSenderSchema,
   SignalSkeletonSchema,
   SignalStateSchema,
+  SignalTriagePayloadSchema,
   StateSchema,
   TimestampSchema,
+  TriageDispositionSchema,
+  TriageFactsSchema,
   UncertainFieldSchema,
   type Actor,
   type AssumedValues,
@@ -88,7 +93,11 @@ export {
   type GrantId,
   type GrantScope,
   type Intent,
+  type IntentBatchMeta,
   type IntentId,
+  type IntentRequester,
+  type IntentResource,
+  type IntentTag,
   type Item,
   type ItemId,
   type ItemProgress,
@@ -118,6 +127,9 @@ export {
   type SignalSenderKind,
   type SignalSkeleton,
   type SignalState,
+  type SignalTriagePayload,
+  type TriageDisposition,
+  type TriageFacts,
   type State,
   type UncertainField,
 } from './schemas.js';

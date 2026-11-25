@@ -233,4 +233,120 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    files: ['packages/shell/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['node:*', '@sheepdog/*', 'zod', 'yaml'],
+              message: '@sheepdog/shell must be zero-dependency pure TypeScript.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/profile/src/**/*.ts'],
+    ignores: ['packages/profile/src/loader/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                'node:*',
+                'yaml',
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/client*',
+                '@sheepdog/intake*',
+                '@sheepdog/policy*',
+                '@sheepdog/triage*',
+              ],
+              message: '@sheepdog/profile core must be pure (no node:*, yaml, or runtime deps).',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/profile/src/loader/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/client*',
+                '@sheepdog/intake*',
+                '@sheepdog/policy*',
+                '@sheepdog/triage*',
+              ],
+              message: '@sheepdog/profile/loader must not depend on runtime or higher-layer packages.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/policy/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                'node:*',
+                'zod',
+                'yaml',
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/client*',
+                '@sheepdog/intake*',
+                '@sheepdog/triage*',
+              ],
+              message: '@sheepdog/policy must be pure and cannot depend on triage, node:*, zod, or runtime packages.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/triage/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                'node:*',
+                'zod',
+                'yaml',
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/client*',
+                '@sheepdog/intake*',
+                '@sheepdog/shell*',
+                '@sheepdog/policy*',
+              ],
+              message: '@sheepdog/triage must be pure and cannot depend on shell, policy, node:*, or runtime packages.',
+            },
+          ],
+        },
+      ],
+    },
+  },
 );

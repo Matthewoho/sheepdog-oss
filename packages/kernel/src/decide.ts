@@ -1,5 +1,10 @@
 import { handleClockTick } from './clock.js';
-import { handleGrantIssue, handleGrantRevoke, handleIntentJudge } from './grant-intent.js';
+import {
+  handleGrantIssue,
+  handleGrantRevoke,
+  handleIntentJudge,
+  handleIntentJudgeBatch,
+} from './grant-intent.js';
 import { assertNever, reject } from './helpers.js';
 import {
   handleItemAttachSignal,
@@ -23,12 +28,17 @@ import {
   handleObligationTerminate,
   handleObligationWithdraw,
 } from './obligation.js';
-import { handlePartyRegister, handlePolicyApply } from './party-policy.js';
+import {
+  handlePartyRegister,
+  handlePartySetRoles,
+  handlePolicyApply,
+} from './party-policy.js';
 import {
   handleSignalExpireBodies,
   handleSignalRecord,
   handleSignalRedact,
   handleSignalRevise,
+  handleSignalTriage,
 } from './signal.js';
 import { CommandSchema, type Command, type Decision, type State } from './schemas.js';
 
@@ -47,6 +57,9 @@ export function decide(state: State, command: Command): Decision {
   }
   if (cmd.type === 'party.register') {
     return handlePartyRegister(state, cmd);
+  }
+  if (cmd.type === 'party.setRoles') {
+    return handlePartySetRoles(state, cmd);
   }
   if (cmd.type === 'signal.record') {
     return handleSignalRecord(state, cmd);
@@ -135,6 +148,12 @@ export function decide(state: State, command: Command): Decision {
 
     case 'intent.judge':
       return handleIntentJudge(state, policy, cmd);
+
+    case 'intent.judgeBatch':
+      return handleIntentJudgeBatch(state, policy, cmd);
+
+    case 'signal.triage':
+      return handleSignalTriage(state, policy, cmd);
 
     default:
       return assertNever(cmd);

@@ -228,9 +228,73 @@ export const SignalContentTypeSchema = z.enum([
   'card',
   'media',
   'file',
+  'click',
+  'reaction',
   'other',
 ]);
 export const SignalRedactReasonSchema = z.enum(['recalled_at_source', 'owner_request']);
+
+export const BoundedStringSchema = z
+  .string()
+  .min(1, 'Must be non-empty')
+  .max(128, 'Must be at most 128 characters')
+  .refine((s) => s.trim().length > 0, 'Must not be blank');
+
+function uniqueBoundedArray<T extends z.ZodTypeAny>(itemSchema: T, maxItems: number) {
+  return z
+    .array(itemSchema)
+    .max(maxItems, `At most ${String(maxItems)} entries`)
+    .refine((arr) => new Set(arr).size === arr.length, 'Duplicate entries are not allowed');
+}
+
+export const TriageDispositionSchema = z.enum(['ignored', 'inbox', 'attached', 'handled']);
+
+export const TriageFactsSchema = z
+  .object({
+    tickets: uniqueBoundedArray(BoundedStringSchema, 64),
+    guards: uniqueBoundedArray(BoundedStringSchema, 64),
+    refCollision: z.boolean().optional(),
+  })
+  .strict();
+
+export const SignalTriagePayloadSchema = z
+  .object({
+    signalId: SignalIdSchema,
+    signalRev: PosIntSchema,
+    profileVersion: BoundedStringSchema,
+    disposition: TriageDispositionSchema,
+    action: BoundedStringSchema,
+    ruleId: BoundedStringSchema,
+    items: uniqueBoundedArray(ItemIdSchema, 64),
+    answersObligationIds: uniqueBoundedArray(ObligationIdSchema, 64).optional(),
+    facts: TriageFactsSchema,
+  })
+  .strict()
+  .superRefine((p, ctx) => {
+    if (p.disposition === 'attached' && p.items.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "disposition 'attached' requires at least one item",
+        path: ['items'],
+      });
+    }
+    if (p.disposition !== 'attached' && p.items.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `disposition '${p.disposition}' must not attach items`,
+        path: ['items'],
+      });
+    }
+  });
+
+export const IntentBatchMetaSchema = z
+  .object({
+    id: BoundedStringSchema,
+    index: NonNegIntSchema,
+    size: PosIntSchema.refine((n) => n <= 32, 'Batch size must be at most 32'),
+    aggregate: EffectSchema,
+  })
+  .strict();
 
 export const SignalChannelSchema = z
   .object({
@@ -358,6 +422,15 @@ const BaseCommandSchema = z.discriminatedUnion('type', [
       .object({
         partyId: PartyIdSchema,
         kind: PartyKindSchema,
+        roles: uniqueArray(RoleSchema),
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'party.setRoles',
+    z
+      .object({
+        partyId: PartyIdSchema,
         roles: uniqueArray(RoleSchema),
       })
       .strict(),
@@ -502,6 +575,18 @@ const BaseCommandSchema = z.discriminatedUnion('type', [
   ),
   cmdEnvelope('grant.revoke', z.object({ grantId: GrantIdSchema }).strict()),
   cmdEnvelope('intent.judge', z.object({ intent: IntentSchema }).strict()),
+  cmdEnvelope(
+    'intent.judgeBatch',
+    z
+      .object({
+        batchId: BoundedStringSchema,
+        intents: z
+          .array(IntentSchema)
+          .min(1, 'Batch must contain at least 1 intent')
+          .max(32, 'Batch must contain at most 32 intents'),
+      })
+      .strict(),
+  ),
   cmdEnvelope('signal.record', z.object({ skeleton: SignalSkeletonSchema }).strict()),
   cmdEnvelope('signal.revise', SignalRevisePayloadSchema),
   cmdEnvelope(
@@ -514,6 +599,7 @@ const BaseCommandSchema = z.discriminatedUnion('type', [
       .strict(),
   ),
   cmdEnvelope('signal.expireBodies', z.object({ before: TimestampSchema }).strict()),
+  cmdEnvelope('signal.triage', SignalTriagePayloadSchema),
 ]);
 
 const CREATE_OR_NON_ENTITY_COMMANDS = new Set([
@@ -524,8 +610,10 @@ const CREATE_OR_NON_ENTITY_COMMANDS = new Set([
   'obligation.create',
   'grant.issue',
   'intent.judge',
+  'intent.judgeBatch',
   'signal.record',
   'signal.expireBodies',
+  'signal.triage',
 ]);
 
 export const CommandSchema = BaseCommandSchema.superRefine((cmd, ctx) => {
@@ -626,6 +714,68 @@ export const CommandSchema = BaseCommandSchema.superRefine((cmd, ctx) => {
       }
       break;
     }
+    case 'intent.judgeBatch': {
+      const seenIds = new Set<string>();
+      const first = cmd.payload.intents[0];
+      for (let i = 0; i < cmd.payload.intents.length; i += 1) {
+        const entry = cmd.payload.intents[i];
+        if (entry === undefined) {
+          continue;
+        }
+        if (seenIds.has(entry.intentId)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `Duplicate intentId '${entry.intentId}' in batch`,
+            path: ['payload', 'intents', i, 'intentId'],
+          });
+        }
+        seenIds.add(entry.intentId);
+        if (first !== undefined && i > 0) {
+          if (entry.actor !== first.actor) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'All intents in a batch must share the same actor',
+              path: ['payload', 'intents', i, 'actor'],
+            });
+          }
+          if (entry.kind !== first.kind) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'All intents in a batch must share the same kind',
+              path: ['payload', 'intents', i, 'kind'],
+            });
+          }
+          if (entry.enforcement !== first.enforcement) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'All intents in a batch must share the same enforcement',
+              path: ['payload', 'intents', i, 'enforcement'],
+            });
+          }
+          if (
+            entry.itemId !== first.itemId ||
+            entry.itemIdProvenance !== first.itemIdProvenance
+          ) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'All intents in a batch must share the same itemId and itemIdProvenance',
+              path: ['payload', 'intents', i, 'itemId'],
+            });
+          }
+          if (
+            entry.requester?.party !== first.requester?.party ||
+            entry.requester?.provenance !== first.requester?.provenance
+          ) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'All intents in a batch must share the same requester',
+              path: ['payload', 'intents', i, 'requester'],
+            });
+          }
+        }
+      }
+      break;
+    }
     default:
       break;
   }
@@ -701,6 +851,15 @@ export const EventSchema = z.discriminatedUnion('type', [
       .object({
         partyId: PartyIdSchema,
         kind: PartyKindSchema,
+        roles: z.array(RoleSchema),
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'party.rolesUpdated',
+    z
+      .object({
+        partyId: PartyIdSchema,
         roles: z.array(RoleSchema),
       })
       .strict(),
@@ -865,6 +1024,8 @@ export const EventSchema = z.discriminatedUnion('type', [
     z
       .object({
         intentId: IntentIdSchema,
+        intent: IntentSchema.optional(),
+        batch: IntentBatchMetaSchema.optional(),
         decision: EffectSchema,
         perTag: PerTagDecisionsSchema,
         appliedGrants: z.array(GrantIdSchema),
@@ -912,11 +1073,13 @@ export const EventSchema = z.discriminatedUnion('type', [
       .strict(),
   ),
   eventEnvelope('signal.bodiesExpired', z.object({ before: TimestampSchema }).strict()),
+  eventEnvelope('signal.triaged', SignalTriagePayloadSchema),
 ]);
 
 export const PartySchema = z
   .object({
     id: PartyIdSchema,
+    rev: PosIntSchema,
     kind: PartyKindSchema,
     roles: z.array(RoleSchema),
     registeredAt: TimestampSchema,
@@ -997,6 +1160,7 @@ export const SignalStateSchema = z
     redacted: z.boolean(),
     sentAt: TimestampSchema,
     bodyHash: Sha256HexSchema,
+    triagedAtRev: PosIntSchema.optional(),
   })
   .strict();
 
@@ -1056,6 +1220,10 @@ export type SignalSender = z.infer<typeof SignalSenderSchema>;
 export type SignalRefs = z.infer<typeof SignalRefsSchema>;
 export type SignalSkeleton = z.infer<typeof SignalSkeletonSchema>;
 export type SignalState = z.infer<typeof SignalStateSchema>;
+export type TriageDisposition = z.infer<typeof TriageDispositionSchema>;
+export type TriageFacts = z.infer<typeof TriageFactsSchema>;
+export type SignalTriagePayload = z.infer<typeof SignalTriagePayloadSchema>;
+export type IntentBatchMeta = z.infer<typeof IntentBatchMetaSchema>;
 export type Role = z.infer<typeof RoleSchema>;
 export type PartyKind = z.infer<typeof PartyKindSchema>;
 export type Owes = z.infer<typeof OwesSchema>;
@@ -1067,6 +1235,9 @@ export type RiskTag = z.infer<typeof RiskTagSchema>;
 export type Effect = z.infer<typeof EffectSchema>;
 export type Provenance = z.infer<typeof ProvenanceSchema>;
 export type GrantScope = z.infer<typeof GrantScopeSchema>;
+export type IntentTag = z.infer<typeof IntentTagSchema>;
+export type IntentResource = z.infer<typeof IntentResourceSchema>;
+export type IntentRequester = z.infer<typeof IntentRequesterSchema>;
 export type Intent = z.infer<typeof IntentSchema>;
 export type PolicyParams = z.infer<typeof PolicyParamsSchema>;
 export type PolicyState = z.infer<typeof PolicyStateSchema>;

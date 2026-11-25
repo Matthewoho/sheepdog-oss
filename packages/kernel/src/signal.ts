@@ -1,6 +1,13 @@
 import { checkActorExists, checkExpectedRev, ok, reject } from './helpers.js';
 import { getById, hasId } from './records.js';
-import type { Command, Decision, SignalId, SignalSkeleton, State } from './schemas.js';
+import type {
+  Command,
+  Decision,
+  PolicyState,
+  SignalId,
+  SignalSkeleton,
+  State,
+} from './schemas.js';
 
 function cloneSkeleton(s: SignalSkeleton): SignalSkeleton {
   return {
@@ -174,6 +181,101 @@ export function handleSignalExpireBodies(
       causedBy: cmd.id,
       actor: cmd.actor,
       payload: { before },
+    },
+  ]);
+}
+
+export function handleSignalTriage(
+  state: State,
+  policy: PolicyState,
+  cmd: Extract<Command, { type: 'signal.triage' }>,
+): Decision {
+  const actorMissing = checkActorExists(state, cmd.actor);
+  if (actorMissing !== null) {
+    return { ok: false, rejection: actorMissing };
+  }
+  if (cmd.actor !== 'system') {
+    return reject('forbidden', "Only 'system' may record triage verdicts");
+  }
+  const p = cmd.payload;
+  if (p.profileVersion !== policy.version) {
+    return reject(
+      'stale',
+      `Triage profileVersion '${p.profileVersion}' does not match current policy version '${policy.version}'`,
+      { profileVersion: p.profileVersion, currentPolicyVersion: policy.version },
+    );
+  }
+  const sig = getById(state.signals, p.signalId);
+  if (sig === undefined) {
+    return reject('not_found', `Signal '${p.signalId}' does not exist`, {
+      signalId: p.signalId,
+    });
+  }
+  if (p.signalRev !== sig.rev) {
+    return reject(
+      'stale',
+      `Signal '${p.signalId}' rev mismatch: expected ${String(p.signalRev)}, actual ${String(sig.rev)}`,
+      { signalId: p.signalId, expectedRev: p.signalRev, actualRev: sig.rev },
+    );
+  }
+  if (sig.triagedAtRev === p.signalRev) {
+    return reject(
+      'already_exists',
+      `Signal '${p.signalId}' at rev ${String(p.signalRev)} has already been triaged`,
+      { signalId: p.signalId, signalRev: p.signalRev },
+    );
+  }
+  if (sig.redacted && p.facts.tickets.length > 0) {
+    return reject(
+      'invalid_state',
+      `Redacted signal '${p.signalId}' cannot record body-derived tickets in triage facts`,
+      { signalId: p.signalId },
+    );
+  }
+  for (const itemId of p.items) {
+    const item = getById(state.items, itemId);
+    if (item === undefined) {
+      return reject('not_found', `Triaged item '${itemId}' does not exist`, { itemId });
+    }
+    if (!item.signals.includes(p.signalId)) {
+      return reject(
+        'invalid_state',
+        `Triaged item '${itemId}' does not have signal '${p.signalId}' attached`,
+        { itemId, signalId: p.signalId },
+      );
+    }
+  }
+  for (const obId of p.answersObligationIds ?? []) {
+    if (!hasId(state.obligations, obId)) {
+      return reject('not_found', `Answered obligation '${obId}' does not exist`, {
+        obligationId: obId,
+      });
+    }
+  }
+  return ok([
+    {
+      type: 'signal.triaged',
+      v: 1,
+      at: cmd.at,
+      causedBy: cmd.id,
+      actor: cmd.actor,
+      payload: {
+        signalId: p.signalId,
+        signalRev: p.signalRev,
+        profileVersion: p.profileVersion,
+        disposition: p.disposition,
+        action: p.action,
+        ruleId: p.ruleId,
+        items: [...p.items],
+        ...(p.answersObligationIds !== undefined
+          ? { answersObligationIds: [...p.answersObligationIds] }
+          : {}),
+        facts: {
+          tickets: [...p.facts.tickets],
+          guards: [...p.facts.guards],
+          ...(p.facts.refCollision !== undefined ? { refCollision: p.facts.refCollision } : {}),
+        },
+      },
     },
   ]);
 }

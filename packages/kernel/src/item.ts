@@ -262,8 +262,8 @@ export function handleItemPin(
   if (item === undefined) {
     return reject('not_found', `Item '${cmd.payload.itemId}' does not exist`);
   }
-  if (cmd.actor !== item.responsible && !hasRole(state, cmd.actor, 'owner')) {
-    return reject('forbidden', 'Only current responsible party or owner may pin an item');
+  if (cmd.actor !== 'system' && cmd.actor !== item.responsible && !hasRole(state, cmd.actor, 'owner')) {
+    return reject('forbidden', 'Only current responsible party, owner, or system may pin an item');
   }
   const stale = checkExpectedRev(cmd.expectedRev, item.rev, `Item '${item.id}'`);
   if (stale !== null) {
@@ -300,8 +300,8 @@ export function handleItemUnpin(
   if (item === undefined) {
     return reject('not_found', `Item '${cmd.payload.itemId}' does not exist`);
   }
-  if (cmd.actor !== item.responsible && !hasRole(state, cmd.actor, 'owner')) {
-    return reject('forbidden', 'Only current responsible party or owner may unpin an item');
+  if (cmd.actor !== 'system' && cmd.actor !== item.responsible && !hasRole(state, cmd.actor, 'owner')) {
+    return reject('forbidden', 'Only current responsible party, owner, or system may unpin an item');
   }
   const stale = checkExpectedRev(cmd.expectedRev, item.rev, `Item '${item.id}'`);
   if (stale !== null) {

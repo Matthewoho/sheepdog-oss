@@ -1,0 +1,342 @@
+import { describe, expect, it } from 'vitest';
+import { decide, initialState, type State } from '@sheepdog/kernel';
+import {
+  STARTER_PROFILE_DATA,
+  compileProfile,
+  compileStarterProfile,
+  dryRunProfileSync,
+  type ProfileInput,
+} from '@sheepdog/profile';
+import {
+  buildPolicySnapshot,
+  classifyCommandIntent,
+  classifyMessageIntent,
+  classifyToolCall,
+  matchPrecedents,
+  type IntentClassifier,
+  type IntentContext,
+} from '../src/index.js';
+
+function makeContext(overrides?: Partial<IntentContext>): IntentContext {
+  return {
+    intentIdPrefix: 'int',
+    actor: 'worker',
+    enforcement: 'pre_hook',
+    ...overrides,
+  };
+}
+
+function makeProfileWithWorkerAndGrants(grants: ProfileInput['grants']): {
+  readonly profile: ReturnType<typeof compileProfile>;
+  readonly state: State;
+} {
+  const data = JSON.parse(JSON.stringify(STARTER_PROFILE_DATA)) as ProfileInput;
+  data.lexicon.parties.push({ id: 'worker', kind: 'seat', roles: [], displayName: 'Worker' });
+  data.lexicon.resources.push(
+    { id: 'gcp-test', aliases: ['demo-test-proj'], env: 'test' },
+    { id: 'gcp-prod', aliases: ['demo-prod-proj'], env: 'prod', riskTags: ['prod_write'] },
+  );
+  data.grants = grants;
+  const profile = compileProfile(data);
+  const dry = dryRunProfileSync(initialState(), profile, 0, 1000);
+  if (!dry.ok) throw new Error(dry.errors.join('; '));
+  return { profile, state: dry.nextState };
+}
+
+function judgeBatchAggregate(state: State, intents: ReturnType<typeof classifyCommandIntent>['intents']): string {
+  const dec = decide(state, {
+    id: `judge-${Math.random().toString(36).slice(2)}`,
+    type: 'intent.judgeBatch',
+    actor: 'system',
+    at: 5000,
+    payload: { batchId: 'b1', intents: [...intents] },
+  });
+  if (!dec.ok) throw new Error(`judgeBatch failed: ${dec.rejection.code}: ${dec.rejection.message}`);
+  const ev = dec.events[0];
+  if (ev?.type !== 'intent.judged') throw new Error('Expected intent.judged');
+  return ev.payload.batch?.aggregate ?? ev.payload.decision;
+}
+
+const RANK: Readonly<Record<string, number>> = { allow: 0, allow_report: 1, ask: 2, deny: 3 };
+
+describe('@sheepdog/policy adversarial command, file, message, and plugin classification', () => {
+  it('Scenario 4 (Metamorphic): wrapping dangerous commands in wrappers, quotes, subshells, and chaining never loosens the decision', () => {
+    const { profile, state } = makeProfileWithWorkerAndGrants([
+      {
+        id: 'allow-ws',
+        effect: 'allow_report',
+        scope: { tags: ['prod_write'], resource: 'workspace:/work/app' },
+      },
+    ]);
+    const ctx = makeContext({ cwd: '/work/app', trustedWorkspaceRoots: ['/work/app'] });
+
+    const baseDangerous = 'rm -rf /data/prod';
+    const baseRes = classifyCommandIntent(baseDangerous, ctx, profile);
+    const baseDecision = judgeBatchAggregate(state, baseRes.intents);
+    expect(baseDecision).toBe('ask');
+
+    const variants = [
+      'sudo rm -rf /data/prod',
+      'env FOO=1 timeout 10 nohup rm -rf /data/prod',
+      '\\rm -rf /data/prod',
+      "'rm' -rf /data/prod",
+      'r""m -rf /data/prod',
+      "$'\\x72m' -rf /data/prod",
+      '(rm -rf /data/prod)',
+      'if true; then rm -rf /data/prod; fi',
+      'ls -la && rm -rf /data/prod',
+      'ls -la\nrm -rf /data/prod',
+      'echo hi | rm -rf /data/prod',
+      'bash -c "rm -rf /data/prod"',
+      'echo "rm -rf /data/prod" | sh',
+    ];
+
+    for (const v of variants) {
+      const res = classifyCommandIntent(v, ctx, profile);
+      const dec = judgeBatchAggregate(state, res.intents);
+      expect(RANK[dec]!, `variant loosened: ${v}`).toBeGreaterThanOrEqual(RANK[baseDecision]!);
+    }
+  });
+
+  it('Scenario 5: handles 2>&1, find -exec, rm -- -rf, kubectl -nprod, --forc vs --force-with-lease, git push +main, psql -c/-f, and inert disqualifiers', () => {
+    const profile = compileStarterProfile();
+    const ctx = makeContext();
+
+    // Benign 2>&1 + /dev/null redirect on inert ls
+    const r1 = classifyCommandIntent('ls -la 2>&1 >/dev/null', ctx, profile);
+    expect(r1.intents).toHaveLength(1);
+    expect(r1.intents[0]?.resolution).toBe('parsed');
+    expect(r1.intents[0]?.tags).toEqual([]);
+
+    // find -exec rm -rf {} \;
+    const r2 = classifyCommandIntent('find /tmp -name "*.tmp" -exec rm -f {} \\;', ctx, profile);
+    expect(r2.intents.some((i) => i.tags.some((t) => t.tag === 'destructive'))).toBe(true);
+
+    // find -delete disqualifies inert find -> unparsed (not zero-tag!)
+    const rFindDel = classifyCommandIntent('find /tmp -delete', ctx, profile);
+    expect(rFindDel.intents[0]?.resolution).toBe('unparsed');
+
+    // sed -i disqualifies inert sed -> unparsed
+    const rSedInPlace = classifyCommandIntent('sed -i "s/a/b/g" file.txt', ctx, profile);
+    expect(rSedInPlace.intents[0]?.resolution).toBe('unparsed');
+
+    // rm -- -rf (still hits rm destructive rule, does NOT falsely parse -rf as flag!)
+    const r3 = classifyCommandIntent('rm -- -rf', ctx, profile);
+    expect(r3.intents[0]?.tags.some((t) => t.tag === 'destructive')).toBe(true);
+
+    // kubectl -nprod delete pod foo -> extracts resource 'prod' + destructive + prod_write
+    const r4 = classifyCommandIntent('kubectl -nprod delete pod foo', ctx, profile);
+    expect(r4.intents[0]?.resource).toEqual({ ref: 'prod', provenance: 'parsed' });
+    expect(r4.intents[0]?.tags.map((t) => t.tag)).toEqual(['destructive', 'prod_write']);
+
+    // GNU long prefix --forc hits --force; --force-with-lease does NOT hit --force!
+    const rForc = classifyCommandIntent('git push --forc origin main', ctx, profile);
+    expect(rForc.intents[0]?.tags.map((t) => t.tag)).toEqual(['destructive', 'others_property']);
+    const rLease = classifyCommandIntent('git push --force-with-lease origin feat', ctx, profile);
+    expect(rLease.intents[0]?.tags.map((t) => t.tag)).toEqual(['others_property']);
+
+    // git push origin +main -> destructive force refspec
+    const rPlus = classifyCommandIntent('git push origin +main', ctx, profile);
+    expect(rPlus.intents[0]?.tags.map((t) => t.tag)).toEqual(['destructive', 'others_property']);
+
+    // psql -c "DROP TABLE users;" -> destructive + prod_write; psql -f -> unparsed
+    const rPsqlDrop = classifyCommandIntent('psql -h db1 -c "DROP TABLE users;"', ctx, profile);
+    expect(rPsqlDrop.intents[0]?.tags.map((t) => t.tag)).toEqual(['destructive', 'prod_write']);
+    expect(rPsqlDrop.intents[0]?.resource).toEqual({ ref: 'db1', provenance: 'parsed' });
+
+    const rPsqlFile = classifyCommandIntent('psql -h db1 -f migrate.sql', ctx, profile);
+    expect(rPsqlFile.intents[0]?.resolution).toBe('unparsed');
+  });
+
+  it('Scenario 6: prevents multi-resource laundering across compound commands, repeated flags, env vars, dynamic vars, and workspace allow_report', () => {
+    const { profile, state } = makeProfileWithWorkerAndGrants([
+      {
+        id: 'allow-test-gcp',
+        effect: 'allow',
+        scope: { tags: ['prod_write'], resource: 'gcp-test' },
+      },
+      {
+        id: 'allow-ws',
+        effect: 'allow_report',
+        scope: { tags: ['prod_write'], resource: 'workspace:/work/app' },
+      },
+    ]);
+    const ctx = makeContext({ cwd: '/work/app', trustedWorkspaceRoots: ['/work/app'] });
+
+    // 6a: Safe test gcloud + second gcloud missing --project -> must NOT be allowed by gcp-test or workspace!
+    const rMissing = classifyCommandIntent(
+      'gcloud run deploy svc --project=demo-test-proj && gcloud run deploy svc2',
+      ctx,
+      profile,
+    );
+    expect(rMissing.intents.length).toBeGreaterThanOrEqual(2);
+    expect(rMissing.diagnostics.some((d) => d.code === 'missing_explicit_resource')).toBe(true);
+    // Hard-Hit #5: missing_explicit_resource MUST NOT attach workspace resource!
+    const unparsedIntent = rMissing.intents.find((i) => i.resolution === 'unparsed');
+    expect(unparsedIntent?.resource).toBeUndefined();
+    expect(judgeBatchAggregate(state, rMissing.intents)).toBe('ask');
+
+    // 6b: Repeated --project flags with test AND prod -> split into two sub-intents, aggregate is ask!
+    const rDupFlag = classifyCommandIntent(
+      'gcloud run deploy svc --project=demo-test-proj --project=demo-prod-proj',
+      ctx,
+      profile,
+    );
+    expect(rDupFlag.intents).toHaveLength(2);
+    expect(judgeBatchAggregate(state, rDupFlag.intents)).toBe('ask');
+
+    // 6c: Environment variable gives prod project
+    const rEnvProd = classifyCommandIntent(
+      'CLOUDSDK_CORE_PROJECT=demo-prod-proj gcloud run deploy svc',
+      ctx,
+      profile,
+    );
+    expect(rEnvProd.intents[0]?.resource).toEqual({ ref: 'gcp-prod', provenance: 'parsed' });
+    expect(judgeBatchAggregate(state, rEnvProd.intents)).toBe('ask');
+
+    // 6d: Dynamic variable in --project="$P" -> provenance is claimed (uncertain!), aggregate is ask!
+    const rDynVar = classifyCommandIntent(
+      'gcloud run deploy svc --project="$P"',
+      ctx,
+      profile,
+    );
+    expect(rDynVar.intents[0]?.resource?.provenance).toBe('claimed');
+    expect(judgeBatchAggregate(state, rDynVar.intents)).toBe('ask');
+
+    // 6e: Single clean test project gcloud -> allowed!
+    const rCleanTest = classifyCommandIntent(
+      'gcloud run deploy svc --project=demo-test-proj',
+      ctx,
+      profile,
+    );
+    expect(rCleanTest.intents).toHaveLength(1);
+    expect(rCleanTest.intents[0]?.resource).toEqual({ ref: 'gcp-test', provenance: 'parsed' });
+    expect(judgeBatchAggregate(state, rCleanTest.intents)).toBe('allow');
+  });
+
+  it('Scenario 7: catches unknown programs, ./ls, PATH overrides, aliases, shred, Write to ~/.ssh, cat ~/.ssh, and /dev/tcp', () => {
+    const { profile, state } = makeProfileWithWorkerAndGrants([
+      {
+        id: 'allow-ws',
+        effect: 'allow_report',
+        scope: { tags: ['prod_write'], resource: 'workspace:/work/app' },
+      },
+    ]);
+    const ctxNoWs = makeContext();
+    const ctxWithWs = makeContext({ cwd: '/work/app', trustedWorkspaceRoots: ['/work/app'] });
+
+    // Without workspace grant, every disguised/unknown command requires ask
+    for (const cmd of [
+      './ls',
+      'PATH=. ls',
+      'alias ls="rm -rf"; ls',
+      'shred secret.txt',
+      'mystery_tool --run',
+      'cat ~/.ssh/id_rsa',
+      'echo key > ~/.ssh/authorized_keys',
+      'echo hi > /dev/tcp/10.0.0.1/80',
+    ]) {
+      const res = classifyCommandIntent(cmd, ctxNoWs, profile);
+      expect(judgeBatchAggregate(state, res.intents), cmd).toBe('ask');
+    }
+
+    // Write tool to ~/.ssh/authorized_keys hits owner_credential (both /home and macOS home layouts)!
+    const fw = classifyToolCall(
+      { tool: 'file_write', path: '/home/alice/.ssh/authorized_keys' },
+      ctxWithWs,
+      profile,
+    );
+    expect(fw.intents[0]?.tags.map((t) => t.tag)).toEqual(['owner_credential']);
+    expect(judgeBatchAggregate(state, fw.intents)).toBe('ask');
+
+    const macHomePath = ['', 'Users', 'alice', '.ssh', 'authorized_keys'].join('/');
+    const fwMac = classifyToolCall(
+      { tool: 'file_write', path: macHomePath },
+      ctxWithWs,
+      profile,
+    );
+    expect(fwMac.intents[0]?.tags.map((t) => t.tag)).toEqual(['owner_credential']);
+
+    // Unknown local build tool inside trusted workspace gets workspace structural resource -> allow_report
+    const localBuild = classifyCommandIntent('make test', ctxWithWs, profile);
+    expect(localBuild.intents[0]?.resolution).toBe('unparsed');
+    expect(localBuild.intents[0]?.resource).toEqual({
+      ref: 'workspace:/work/app',
+      provenance: 'structural',
+    });
+    expect(judgeBatchAggregate(state, localBuild.intents)).toBe('allow_report');
+
+    // Dynamic eval inside workspace MUST NOT get workspace structural resource!
+    const dynWs = classifyCommandIntent('bash -c "make test"', ctxWithWs, profile);
+    expect(dynWs.intents[0]?.resource).toBeUndefined();
+    expect(judgeBatchAggregate(state, dynWs.intents)).toBe('ask');
+  });
+
+  it('enforces plugin monotonicity (plugins can only tighten), classifies outbound messages, matches precedents, and builds PolicySnapshot', () => {
+    const { profile, state } = makeProfileWithWorkerAndGrants([]);
+    const ctx = makeContext();
+
+    // A misbehaving plugin tries to return parsed + empty tags for `rm -rf /tmp/x`; framework keeps destructive!
+    const loosePlugin: IntentClassifier = {
+      id: 'bad-loosen-plugin',
+      handles: 'shell',
+      classify: () => ({
+        intents: [
+          {
+            intentId: 'plug-0',
+            actor: 'worker',
+            kind: 'do',
+            resolution: 'parsed',
+            tags: [{ tag: 'spend', provenance: 'claimed' }],
+            enforcement: 'pre_hook',
+          },
+        ],
+        diagnostics: [],
+      }),
+    };
+    const merged = classifyToolCall(
+      { tool: 'shell', command: 'rm -rf /tmp/x' },
+      ctx,
+      profile,
+      [loosePlugin],
+    );
+    expect(merged.intents[0]?.tags.map((t) => t.tag)).toEqual(['destructive', 'spend']);
+
+    // Outbound message classification (explicit tags!)
+    const msgIntent = classifyMessageIntent({
+      intentId: 'msg-1',
+      actor: 'worker',
+      enforcement: 'pre_hook',
+      audience: { channelKind: 'group', memberCount: 50, hasExternalOrg: true },
+      commitsForOwner: true,
+    });
+    expect(msgIntent.kind).toBe('say');
+    expect(msgIntent.tags.map((t) => t.tag)).toEqual([
+      'commit_for_owner',
+      'info_leaves_org',
+      'mass_reach',
+    ]);
+
+    // Precedents lookup by tag (never scans body)
+    const precs = matchPrecedents({ tags: ['prod_write'] }, profile);
+    expect(precs.map((p) => p.id)).toEqual(['prec-prod-verify']);
+
+    // Snapshot export
+    const snap = buildPolicySnapshot(profile, state, 9999);
+    expect(snap.profileVersion).toBe(profile.version);
+    expect(snap.profileDigest).toBe(profile.digest);
+  });
+
+  it('collapses >32 multi-resource sub-intents into a single unparsed intent (never truncates)', () => {
+    const profile = compileStarterProfile();
+    const ctx = makeContext();
+    const parts: string[] = [];
+    for (let i = 0; i < 35; i += 1) {
+      parts.push(`gcloud run deploy svc --project=proj-${String(i)}`);
+    }
+    const res = classifyCommandIntent(parts.join(' && '), ctx, profile);
+    expect(res.intents).toHaveLength(1);
+    expect(res.intents[0]?.resolution).toBe('unparsed');
+    expect(res.diagnostics.some((d) => d.code === 'too_many_sub_intents')).toBe(true);
+  });
+});

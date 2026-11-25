@@ -31,7 +31,7 @@ importers:
         version: 8.73.0(eslint@9.39.5)(typescript@5.9.3)
       vitest:
         specifier: ^4.1.0
-        version: 4.1.12(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6))
+        version: 4.1.12(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6)(yaml@2.9.1))
 
   packages/client:
     dependencies:
@@ -72,11 +72,46 @@ importers:
         specifier: ^3.24.0
         version: 3.25.76
 
+  packages/policy:
+    dependencies:
+      '@sheepdog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@sheepdog/profile':
+        specifier: workspace:*
+        version: link:../profile
+      '@sheepdog/shell':
+        specifier: workspace:*
+        version: link:../shell
+
+  packages/profile:
+    dependencies:
+      '@sheepdog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      yaml:
+        specifier: ^2.9.1
+        version: 2.9.1
+      zod:
+        specifier: ^3.24.0
+        version: 3.25.76
+
+  packages/shell: {}
+
   packages/store:
     dependencies:
       zod:
         specifier: ^3.24.0
         version: 3.25.76
+
+  packages/triage:
+    dependencies:
+      '@sheepdog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@sheepdog/profile':
+        specifier: workspace:*
+        version: link:../profile
 
 packages:
 
@@ -1001,6 +1036,11 @@ packages:
     resolution: {integrity: sha512-BN22B5eaMMI9UMtjrGd5g5eCYPpCPDUy0FJXbYsaT5zYxjFOckS53SQDE3pWkVoWpHXVb3BrYcEN4Twa55B5cA==}
     engines: {node: '>=0.10.0'}
 
+  yaml@2.9.1:
+    resolution: {integrity: sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw==}
+    engines: {node: '>= 14.6'}
+    hasBin: true
+
   yocto-queue@0.1.0:
     resolution: {integrity: sha512-rVksvsnNCdJ/ohGc6xgPwyN8eheCxsiLM8mxuE/t/mOVqJewPuO1miLpTHQiRgTKCLexL4MeAFVagts7HmNZ2Q==}
     engines: {node: '>=10'}
@@ -1299,13 +1339,13 @@ snapshots:
       chai: 6.3.0
       tinyrainbow: 3.2.0
 
-  '@vitest/mocker@4.1.12(vite@8.3.8(@types/node@26.6.6))':
+  '@vitest/mocker@4.1.12(vite@8.3.8(@types/node@26.6.6)(yaml@2.9.1))':
     dependencies:
       '@vitest/spy': 4.1.12
       estree-walker: 3.0.3
       magic-string: 0.30.21
     optionalDependencies:
-      vite: 8.3.8(@types/node@26.6.6)
+      vite: 8.3.8(@types/node@26.6.6)(yaml@2.9.1)
 
   '@vitest/pretty-format@4.1.12':
     dependencies:
@@ -1771,7 +1811,7 @@ snapshots:
     dependencies:
       punycode: 2.3.1
 
-  vite@8.3.8(@types/node@26.6.6):
+  vite@8.3.8(@types/node@26.6.6)(yaml@2.9.1):
     dependencies:
       lightningcss: 1.33.0
       picomatch: 4.0.7
@@ -1781,11 +1821,12 @@ snapshots:
     optionalDependencies:
       '@types/node': 26.6.6
       fsevents: 2.3.3
+      yaml: 2.9.1
 
-  vitest@4.1.12(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6)):
+  vitest@4.1.12(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6)(yaml@2.9.1)):
     dependencies:
       '@vitest/expect': 4.1.12
-      '@vitest/mocker': 4.1.12(vite@8.3.8(@types/node@26.6.6))
+      '@vitest/mocker': 4.1.12(vite@8.3.8(@types/node@26.6.6)(yaml@2.9.1))
       '@vitest/pretty-format': 4.1.12
       '@vitest/runner': 4.1.12
       '@vitest/snapshot': 4.1.12
@@ -1802,7 +1843,7 @@ snapshots:
       tinyexec: 1.3.1
       tinyglobby: 0.2.17
       tinyrainbow: 3.2.0
-      vite: 8.3.8(@types/node@26.6.6)
+      vite: 8.3.8(@types/node@26.6.6)(yaml@2.9.1)
       why-is-node-running: 2.3.0
     optionalDependencies:
       '@types/node': 26.6.6
@@ -1819,6 +1860,8 @@ snapshots:
       stackback: 0.0.2
 
   word-wrap@1.2.5: {}
+
+  yaml@2.9.1: {}
 
   yocto-queue@0.1.0: {}
 

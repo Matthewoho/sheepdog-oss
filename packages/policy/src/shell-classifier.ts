@@ -1,0 +1,731 @@
+import type { Intent, IntentResource, IntentTag, RiskTag } from '@sheepdog/kernel';
+import type { CommandRule, CompiledProfile, InertProgramRule } from '@sheepdog/profile';
+import {
+  matchFlagName,
+  parseCommandOptions,
+  parseShellCommand,
+  unwrapCommand,
+  type ShellEnvAssignment,
+  type ShellRedirection,
+  type ShellWord,
+  type UnwrapCommandResult,
+} from '@sheepdog/shell';
+import {
+  isExemptDevicePath,
+  isNetworkDevicePath,
+  matchProtectedPaths,
+  resolveTrustedWorkspaceRef,
+} from './paths.js';
+import type {
+  ClassificationDiagnostic,
+  ClassificationResult,
+  IntentContext,
+  UnparsedReason,
+} from './types.js';
+
+const TRUSTED_BIN_PREFIXES: readonly string[] = [
+  '/bin/',
+  '/usr/bin/',
+  '/usr/local/bin/',
+  '/opt/homebrew/bin/',
+  '/sbin/',
+  '/usr/sbin/',
+];
+
+const MAX_BATCH_INTENTS = 32;
+
+function isTrustedProgramPath(rawProgram: string): boolean {
+  return TRUSTED_BIN_PREFIXES.some(
+    (prefix) => rawProgram.startsWith(prefix) && !rawProgram.slice(prefix.length).includes('/'),
+  );
+}
+
+function compareStr(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function extractPathCandidatesFromArg(argValue: string): readonly string[] {
+  const out: string[] = [argValue];
+  // Handle curl `-F key=@/path`, `--data=@/path`, `--flag=/path`
+  const atIdx = argValue.indexOf('@');
+  if (atIdx >= 0 && atIdx + 1 < argValue.length) {
+    out.push(argValue.slice(atIdx + 1));
+  }
+  const eqIdx = argValue.indexOf('=');
+  if (eqIdx >= 0 && eqIdx + 1 < argValue.length) {
+    const rhs = argValue.slice(eqIdx + 1);
+    out.push(rhs);
+    if (rhs.startsWith('@') && rhs.length > 1) {
+      out.push(rhs.slice(1));
+    }
+  }
+  return out;
+}
+
+function normalizeSqlSnippet(sql: string): string {
+  return sql.replace(/\s+/g, ' ').trim().toUpperCase();
+}
+
+function resolveResourceRef(rawRef: string, profile: CompiledProfile): string {
+  const mapped = profile.resourceByAlias.get(rawRef.toLowerCase());
+  return mapped !== undefined ? mapped.id : rawRef;
+}
+
+interface SubIntentDraft {
+  readonly resolution: 'parsed' | 'unparsed';
+  readonly unparsedReason?: UnparsedReason;
+  readonly tags: Set<RiskTag>;
+  readonly resource?: IntentResource;
+}
+
+function makeBaseIntent(
+  intentId: string,
+  ctx: IntentContext,
+  resolution: 'parsed' | 'unparsed',
+  tags: readonly RiskTag[],
+  resource?: IntentResource,
+): Intent {
+  const sortedTags: IntentTag[] = [...new Set(tags)]
+    .sort(compareStr)
+    .map((tag) => ({ tag, provenance: 'parsed' as const }));
+
+  return {
+    intentId,
+    actor: ctx.actor,
+    ...(ctx.itemId !== undefined ? { itemId: ctx.itemId } : {}),
+    ...(ctx.itemIdProvenance !== undefined ? { itemIdProvenance: ctx.itemIdProvenance } : {}),
+    kind: 'do',
+    resolution,
+    tags: sortedTags,
+    ...(resource !== undefined ? { resource } : {}),
+    ...(ctx.requester !== undefined ? { requester: ctx.requester } : {}),
+    enforcement: ctx.enforcement,
+  };
+}
+
+function inspectRedirections(
+  redirections: readonly ShellRedirection[],
+  profile: CompiledProfile,
+  tags: Set<RiskTag>,
+  diagnostics: ClassificationDiagnostic[],
+): UnparsedReason | undefined {
+  let unparsed: UnparsedReason | undefined;
+  for (const r of redirections) {
+    if (r.isFdDup || isExemptDevicePath(r.target)) {
+      continue;
+    }
+    if (r.hasDynamic || isNetworkDevicePath(r.target)) {
+      unparsed = 'dynamic_eval';
+      diagnostics.push({
+        code: 'dynamic_eval',
+        message: `Dynamic or network redirection target '${r.target}'`,
+      });
+      continue;
+    }
+    const hits = matchProtectedPaths(
+      r.target,
+      r.isWrite ? 'write' : 'read',
+      profile.data.lexicon.protectedPaths,
+    );
+    for (const hit of hits) {
+      for (const t of hit.tags) tags.add(t);
+      diagnostics.push({
+        code: 'protected_path_hit',
+        message: `Redirection '${r.op} ${r.target}' hit protected path rule '${hit.ruleId}'`,
+      });
+    }
+  }
+  return unparsed;
+}
+
+function inspectArgsForProtectedPaths(
+  args: readonly ShellWord[],
+  profile: CompiledProfile,
+  tags: Set<RiskTag>,
+  diagnostics: ClassificationDiagnostic[],
+): void {
+  for (const arg of args) {
+    for (const candidate of extractPathCandidatesFromArg(arg.value)) {
+      const hits = matchProtectedPaths(candidate, 'read', profile.data.lexicon.protectedPaths);
+      for (const hit of hits) {
+        for (const t of hit.tags) tags.add(t);
+        diagnostics.push({
+          code: 'protected_path_hit',
+          message: `Argument '${arg.value}' hit protected path rule '${hit.ruleId}'`,
+        });
+      }
+    }
+  }
+}
+
+function matchesInertRule(
+  rule: InertProgramRule,
+  args: readonly ShellWord[],
+): boolean {
+  const parsed = parseCommandOptions(args, {
+    ...(rule.valueTakingShortFlags !== undefined
+      ? { valueTakingShortFlags: rule.valueTakingShortFlags }
+      : {}),
+  });
+
+  if (rule.subcommands !== undefined && rule.subcommands.length > 0) {
+    const firstPos = parsed.positionals[0]?.value;
+    if (firstPos === undefined || !rule.subcommands.includes(firstPos)) {
+      return false;
+    }
+  }
+
+  if (rule.disqualifyingFlags !== undefined && rule.disqualifyingFlags.length > 0) {
+    for (const dq of rule.disqualifyingFlags) {
+      // Check both parsed flags and raw arg tokens (covers single-dash multi-char flags like `find -delete`)
+      if (parsed.flags.some((f) => matchFlagName(f.name, dq))) {
+        return false;
+      }
+      if (args.some((a) => a.value === dq || a.value.startsWith(`${dq}=`))) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+function collectRuleResources(
+  rule: CommandRule,
+  parsedFlags: ReturnType<typeof parseCommandOptions>['flags'],
+  positionals: readonly ShellWord[],
+  envAssignments: readonly ShellEnvAssignment[],
+  profile: CompiledProfile,
+): {
+  readonly resources: readonly IntentResource[];
+  readonly missingExplicit: boolean;
+} {
+  const spec = rule.resourceExtract;
+  if (spec === undefined) {
+    return { resources: [], missingExplicit: false };
+  }
+
+  const found: IntentResource[] = [];
+  const seenKey = new Set<string>();
+
+  const addRes = (rawVal: string, hasDynamic: boolean): void => {
+    const trimmed = rawVal.trim();
+    if (trimmed.length === 0) return;
+    const ref = hasDynamic ? trimmed : resolveResourceRef(trimmed, profile);
+    const provenance: 'parsed' | 'claimed' = hasDynamic ? 'claimed' : 'parsed';
+    const key = `${provenance}\0${ref}`;
+    if (!seenKey.has(key)) {
+      seenKey.add(key);
+      found.push({ ref, provenance });
+    }
+  };
+
+  for (const rf of spec.flags ?? []) {
+    for (const f of parsedFlags) {
+      if (matchFlagName(f.name, rf) && f.value !== undefined) {
+        addRes(f.value, f.hasDynamicValue);
+      }
+    }
+  }
+
+  for (const envName of spec.envVars ?? []) {
+    for (const assign of envAssignments) {
+      if (assign.name === envName) {
+        addRes(assign.value, assign.hasDynamic);
+      }
+    }
+  }
+
+  if (spec.positionalIndex !== undefined) {
+    const subLen = rule.subcommands?.length ?? 0;
+    const target = positionals[subLen + spec.positionalIndex];
+    if (target !== undefined) {
+      addRes(target.value, target.hasDynamic);
+    }
+  }
+
+  const missingExplicit = spec.requireExplicit === true && found.length === 0;
+  return { resources: found, missingExplicit };
+}
+
+function matchSingleCommandRule(
+  rule: CommandRule,
+  args: readonly ShellWord[],
+  envAssignments: readonly ShellEnvAssignment[],
+  redirections: readonly ShellRedirection[],
+  profile: CompiledProfile,
+  diagnostics: ClassificationDiagnostic[],
+): {
+  readonly matched: boolean;
+  readonly tags: readonly RiskTag[];
+  readonly resources: readonly IntentResource[];
+  readonly unparsedReason?: UnparsedReason;
+} {
+  const parsed = parseCommandOptions(args, {
+    ...(rule.valueTakingShortFlags !== undefined
+      ? { valueTakingShortFlags: rule.valueTakingShortFlags }
+      : {}),
+    ...(rule.valueTakingLongFlags !== undefined
+      ? { valueTakingLongFlags: rule.valueTakingLongFlags }
+      : {}),
+  });
+
+  if (rule.subcommands !== undefined && rule.subcommands.length > 0) {
+    for (let i = 0; i < rule.subcommands.length; i += 1) {
+      if (parsed.positionals[i]?.value !== rule.subcommands[i]) {
+        return { matched: false, tags: [], resources: [] };
+      }
+    }
+  }
+
+  if (rule.requiredFlags !== undefined && rule.requiredFlags.length > 0) {
+    for (const req of rule.requiredFlags) {
+      if (!parsed.flags.some((f) => matchFlagName(f.name, req))) {
+        return { matched: false, tags: [], resources: [] };
+      }
+    }
+  }
+
+  if (rule.anyFlags !== undefined && rule.anyFlags.length > 0) {
+    const anyHit = rule.anyFlags.some((af) =>
+      parsed.flags.some((f) => matchFlagName(f.name, af)),
+    );
+    if (!anyHit) {
+      return { matched: false, tags: [], resources: [] };
+    }
+  }
+
+  if (rule.argPrefixMatches !== undefined && rule.argPrefixMatches.length > 0) {
+    const subLen = rule.subcommands?.length ?? 0;
+    const restPositionals = parsed.positionals.slice(subLen);
+    const argHit = restPositionals.some((w) =>
+      rule.argPrefixMatches!.some((pref) => w.value.startsWith(pref)),
+    );
+    if (!argHit) {
+      return { matched: false, tags: [], resources: [] };
+    }
+  }
+
+  // SQL file flag or stdin file redirect on SQL client -> dynamic_eval / opaque
+  if (rule.sqlFileFlags !== undefined && rule.sqlFileFlags.length > 0) {
+    const hasSqlFileFlag = rule.sqlFileFlags.some((sf) =>
+      parsed.flags.some((f) => matchFlagName(f.name, sf)),
+    );
+    const hasInputRedir = redirections.some((r) => r.op === '<' || r.isHeredoc || r.op === '<<<');
+    if (hasSqlFileFlag || hasInputRedir) {
+      const { resources } = collectRuleResources(
+        rule,
+        parsed.flags,
+        parsed.positionals,
+        envAssignments,
+        profile,
+      );
+      diagnostics.push({
+        code: 'dynamic_eval',
+        message: `SQL client '${rule.program}' executes external file or stdin script`,
+      });
+      return {
+        matched: true,
+        tags: rule.tags,
+        resources,
+        unparsedReason: 'dynamic_eval',
+      };
+    }
+  }
+
+  // SQL inline option inspection (e.g., `psql -c "DROP TABLE ..."`)
+  if (rule.sqlOptionFlags !== undefined && rule.sqlOptionFlags.length > 0) {
+    const sqlFlags = parsed.flags.filter((f) =>
+      rule.sqlOptionFlags!.some((sf) => matchFlagName(f.name, sf)),
+    );
+    if (sqlFlags.length > 0) {
+      const { resources, missingExplicit } = collectRuleResources(
+        rule,
+        parsed.flags,
+        parsed.positionals,
+        envAssignments,
+        profile,
+      );
+      for (const sf of sqlFlags) {
+        if (sf.hasDynamicValue || sf.value === undefined) {
+          diagnostics.push({
+            code: 'dynamic_eval',
+            message: `SQL client '${rule.program}' has dynamic or missing SQL argument`,
+          });
+          return {
+            matched: true,
+            tags: rule.tags,
+            resources,
+            unparsedReason: 'dynamic_eval',
+          };
+        }
+        const normSql = normalizeSqlSnippet(sf.value);
+        const keywordHit = (rule.sqlKeywords ?? []).some((kw) =>
+          normSql.includes(normalizeSqlSnippet(kw)),
+        );
+        if (keywordHit) {
+          if (missingExplicit) {
+            diagnostics.push({
+              code: 'missing_explicit_resource',
+              message: `Command '${rule.program}' matched rule '${rule.id}' without required explicit resource`,
+            });
+          }
+          return {
+            matched: true,
+            tags: rule.tags,
+            resources,
+            ...(missingExplicit ? { unparsedReason: 'missing_explicit_resource' as const } : {}),
+          };
+        }
+      }
+      if (missingExplicit) {
+        diagnostics.push({
+          code: 'missing_explicit_resource',
+          message: `Command '${rule.program}' matched rule '${rule.id}' without required explicit resource`,
+        });
+      }
+      // Read-only SQL (no destructive keyword hit): still tag prod_sensitive_read if no keyword matched
+      return {
+        matched: true,
+        tags: ['prod_sensitive_read'],
+        resources,
+        ...(missingExplicit ? { unparsedReason: 'missing_explicit_resource' as const } : {}),
+      };
+    }
+    // SQL client invoked interactively with neither -c nor -f -> unparsed!
+    diagnostics.push({
+      code: 'dynamic_eval',
+      message: `SQL client '${rule.program}' invoked interactively without static SQL`,
+    });
+    return {
+      matched: true,
+      tags: rule.tags,
+      resources: [],
+      unparsedReason: 'dynamic_eval',
+    };
+  }
+
+  const { resources, missingExplicit } = collectRuleResources(
+    rule,
+    parsed.flags,
+    parsed.positionals,
+    envAssignments,
+    profile,
+  );
+  if (missingExplicit) {
+    diagnostics.push({
+      code: 'missing_explicit_resource',
+      message: `Command '${rule.program}' matched rule '${rule.id}' without required explicit resource`,
+    });
+  }
+
+  // Add resource's intrinsic riskTags if mapped to a declared ResourceDefinition
+  const mergedTags = new Set<RiskTag>(rule.tags);
+  for (const res of resources) {
+    if (res.provenance === 'parsed') {
+      const def = profile.resourceById.get(res.ref);
+      for (const rt of def?.riskTags ?? []) {
+        mergedTags.add(rt);
+      }
+    }
+  }
+
+  return {
+    matched: true,
+    tags: Array.from(mergedTags),
+    resources,
+    ...(missingExplicit ? { unparsedReason: 'missing_explicit_resource' as const } : {}),
+  };
+}
+
+function classifyUnwrappedCommand(
+  unwrapped: UnwrapCommandResult,
+  ctx: IntentContext,
+  profile: CompiledProfile,
+  diagnostics: ClassificationDiagnostic[],
+): SubIntentDraft[] {
+  const tags = new Set<RiskTag>();
+  const redirUnparsed = inspectRedirections(unwrapped.redirections, profile, tags, diagnostics);
+
+  if (!unwrapped.ok) {
+    const reason: UnparsedReason =
+      unwrapped.reason === 'unknown_wrapper_option' ? 'unknown_wrapper_option' : 'dynamic_eval';
+    diagnostics.push({ code: reason, message: unwrapped.detail });
+    return [{ resolution: 'unparsed', unparsedReason: reason, tags }];
+  }
+
+  const drafts: SubIntentDraft[] = [];
+
+  // Recurse into embedded commands (e.g., `find ... -exec rm -rf {} \;`)
+  for (const inner of unwrapped.extractedInnerCommands) {
+    drafts.push(...classifyUnwrappedCommand(inner, ctx, profile, diagnostics));
+  }
+
+  // Always inspect arguments for protected paths regardless of program
+  inspectArgsForProtectedPaths(unwrapped.args, profile, tags, diagnostics);
+
+  // Wrapper `sudo` adds `prod_write` even if inner program is otherwise inert
+  if (unwrapped.wrappers.includes('sudo')) {
+    tags.add('prod_write');
+  }
+
+  // Untrusted path-qualified executable (`./ls`, `/tmp/script.sh`) -> opaque_script
+  if (unwrapped.isPathQualified && !isTrustedProgramPath(unwrapped.rawProgram)) {
+    diagnostics.push({
+      code: 'opaque_script',
+      message: `Path-qualified executable '${unwrapped.rawProgram}' is outside trusted bin directories`,
+    });
+    const wsRef = resolveTrustedWorkspaceRef(ctx.cwd, ctx.trustedWorkspaceRoots);
+    drafts.push({
+      resolution: 'unparsed',
+      unparsedReason: 'opaque_script',
+      tags,
+      ...(wsRef !== undefined ? { resource: { ref: wsRef, provenance: 'structural' } } : {}),
+    });
+    return drafts;
+  }
+
+  const programRules = profile.commandRulesByProgram.get(unwrapped.program) ?? [];
+  let matchedAnyRule = false;
+  const ruleTags = new Set<RiskTag>(tags);
+  const extractedResources: IntentResource[] = [];
+  const seenResKeys = new Set<string>();
+  let ruleUnparsedReason: UnparsedReason | undefined = redirUnparsed;
+
+  for (const rule of programRules) {
+    const match = matchSingleCommandRule(
+      rule,
+      unwrapped.args,
+      unwrapped.envAssignments,
+      unwrapped.redirections,
+      profile,
+      diagnostics,
+    );
+    if (!match.matched) {
+      continue;
+    }
+    matchedAnyRule = true;
+    diagnostics.push({
+      code: 'rule_matched',
+      message: `Command '${unwrapped.program}' matched rule '${rule.id}'`,
+    });
+    for (const t of match.tags) ruleTags.add(t);
+    for (const r of match.resources) {
+      const k = `${r.provenance}\0${r.ref}`;
+      if (!seenResKeys.has(k)) {
+        seenResKeys.add(k);
+        extractedResources.push(r);
+      }
+    }
+    if (match.unparsedReason !== undefined) {
+      ruleUnparsedReason = match.unparsedReason;
+    }
+  }
+
+  if (matchedAnyRule) {
+    if (ruleUnparsedReason !== undefined) {
+      // NEVER attach workspace structural resource for missing_explicit_resource / dynamic_eval!
+      if (extractedResources.length > 1) {
+        for (const r of extractedResources) {
+          drafts.push({
+            resolution: 'unparsed',
+            unparsedReason: ruleUnparsedReason,
+            tags: new Set(ruleTags),
+            resource: r,
+          });
+        }
+      } else {
+        drafts.push({
+          resolution: 'unparsed',
+          unparsedReason: ruleUnparsedReason,
+          tags: ruleTags,
+          ...(extractedResources[0] !== undefined ? { resource: extractedResources[0] } : {}),
+        });
+      }
+      return drafts;
+    }
+
+    if (extractedResources.length > 1) {
+      for (const r of extractedResources) {
+        drafts.push({
+          resolution: 'parsed',
+          tags: new Set(ruleTags),
+          resource: r,
+        });
+      }
+    } else {
+      drafts.push({
+        resolution: 'parsed',
+        tags: ruleTags,
+        ...(extractedResources[0] !== undefined ? { resource: extractedResources[0] } : {}),
+      });
+    }
+    return drafts;
+  }
+
+  // No risk rule matched -> check explicit inert allowlist (with disqualifyingFlags!)
+  const inertRules = profile.inertByProgram.get(unwrapped.program) ?? [];
+  const isInert = inertRules.some((r) => matchesInertRule(r, unwrapped.args));
+  if (isInert) {
+    diagnostics.push({
+      code: 'inert_program',
+      message: `Command '${unwrapped.program}' matched inert allowlist`,
+    });
+    drafts.push({
+      resolution: redirUnparsed !== undefined ? 'unparsed' : 'parsed',
+      ...(redirUnparsed !== undefined ? { unparsedReason: redirUnparsed } : {}),
+      tags,
+    });
+    return drafts;
+  }
+
+  // Three-valued fail-closed default: unknown program -> unparsed (`unknown_program`)
+  // ONLY `unknown_program` / `opaque_script` may receive a trusted workspace structural resource!
+  diagnostics.push({
+    code: 'unknown_program',
+    message: `Program '${unwrapped.program}' is not in inertPrograms or commandRules`,
+  });
+  const wsRef =
+    redirUnparsed === undefined
+      ? resolveTrustedWorkspaceRef(ctx.cwd, ctx.trustedWorkspaceRoots)
+      : undefined;
+  drafts.push({
+    resolution: 'unparsed',
+    unparsedReason: redirUnparsed ?? 'unknown_program',
+    tags,
+    ...(wsRef !== undefined ? { resource: { ref: wsRef, provenance: 'structural' } } : {}),
+  });
+  return drafts;
+}
+
+export function classifyCommandIntent(
+  command: string,
+  ctx: IntentContext,
+  profile: CompiledProfile,
+): ClassificationResult {
+  const diagnostics: ClassificationDiagnostic[] = [];
+  const parsed = parseShellCommand(command);
+
+  // Structural shell hazards -> single unparsed intent (NEVER attach workspace resource!)
+  if (!parsed.ok || parsed.pipedToInterpreter || parsed.hasDirectoryChange) {
+    const tags = new Set<RiskTag>();
+    for (const cmd of parsed.commands) {
+      inspectRedirections(cmd.redirections, profile, tags, diagnostics);
+      inspectArgsForProtectedPaths(cmd.words, profile, tags, diagnostics);
+    }
+
+    const reason: UnparsedReason = parsed.pipedToInterpreter
+      ? 'dynamic_eval'
+      : parsed.hasDirectoryChange
+        ? 'dynamic_eval'
+        : parsed.unsafeReasons.some(
+              (r) =>
+                r === 'command_substitution' ||
+                r === 'process_substitution' ||
+                r === 'unsafe_builtin' ||
+                r === 'dynamic_program' ||
+                r === 'dynamic_env_path' ||
+                r === 'function_definition',
+            )
+          ? 'dynamic_eval'
+          : 'syntax_unsupported';
+
+    if (parsed.hasDirectoryChange) {
+      diagnostics.push({
+        code: 'directory_change',
+        message: 'Compound command changes working directory before subsequent command',
+      });
+    }
+    diagnostics.push({
+      code: reason,
+      message: `Shell command cannot be safely parsed statically (${parsed.unsafeReasons.join(', ') || reason})`,
+    });
+
+    return {
+      intents: [makeBaseIntent(`${ctx.intentIdPrefix}:0`, ctx, 'unparsed', Array.from(tags))],
+      diagnostics,
+    };
+  }
+
+  if (parsed.commands.length === 0) {
+    return {
+      intents: [makeBaseIntent(`${ctx.intentIdPrefix}:0`, ctx, 'parsed', [])],
+      diagnostics,
+    };
+  }
+
+  const allDrafts: SubIntentDraft[] = [];
+  for (const simpleCmd of parsed.commands) {
+    const unwrapped = unwrapCommand(simpleCmd);
+    allDrafts.push(...classifyUnwrappedCommand(unwrapped, ctx, profile, diagnostics));
+  }
+
+  // Group drafts by (resolution, resource) while preserving multi-resource separation!
+  // If ANY draft has no resource and is parsed with tags, keep it separate from resource-scoped drafts
+  // so an unscoped risky command can NEVER be absorbed into a permissive scoped resource.
+  const grouped = new Map<string, SubIntentDraft>();
+  const order: string[] = [];
+
+  for (const d of allDrafts) {
+    const resKey =
+      d.resource !== undefined ? `${d.resource.provenance}\0${d.resource.ref}` : '<none>';
+    const key = `${d.resolution}\0${resKey}`;
+    const existing = grouped.get(key);
+    if (existing !== undefined) {
+      for (const t of d.tags) existing.tags.add(t);
+    } else {
+      order.push(key);
+      grouped.set(key, {
+        resolution: d.resolution,
+        ...(d.unparsedReason !== undefined ? { unparsedReason: d.unparsedReason } : {}),
+        tags: new Set(d.tags),
+        ...(d.resource !== undefined ? { resource: d.resource } : {}),
+      });
+    }
+  }
+
+  // Drop empty inert-only parsed drafts when there are risky/unparsed drafts alongside them
+  const nonTrivialKeys = order.filter((k) => {
+    const g = grouped.get(k);
+    return g !== undefined && (g.resolution === 'unparsed' || g.tags.size > 0);
+  });
+  const finalKeys = nonTrivialKeys.length > 0 ? nonTrivialKeys : order.slice(0, 1);
+
+  // Hard-Hit #1: If > 32 sub-intents, collapse to a single unparsed intent (NEVER truncate!)
+  if (finalKeys.length > MAX_BATCH_INTENTS) {
+    const unionTags = new Set<RiskTag>();
+    for (const k of finalKeys) {
+      const g = grouped.get(k);
+      if (g !== undefined) {
+        for (const t of g.tags) unionTags.add(t);
+      }
+    }
+    diagnostics.push({
+      code: 'too_many_sub_intents',
+      message: `Command expanded into ${String(finalKeys.length)} sub-intents (max ${String(MAX_BATCH_INTENTS)}); collapsing to unparsed`,
+    });
+    return {
+      intents: [makeBaseIntent(`${ctx.intentIdPrefix}:0`, ctx, 'unparsed', Array.from(unionTags))],
+      diagnostics,
+    };
+  }
+
+  const intents: Intent[] = [];
+  for (let i = 0; i < finalKeys.length; i += 1) {
+    const k = finalKeys[i];
+    if (k === undefined) continue;
+    const g = grouped.get(k);
+    if (g === undefined) continue;
+    intents.push(
+      makeBaseIntent(
+        `${ctx.intentIdPrefix}:${String(i)}`,
+        ctx,
+        g.resolution,
+        Array.from(g.tags),
+        g.resource,
+      ),
+    );
+  }
+
+  return { intents, diagnostics };
+}
