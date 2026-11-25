@@ -145,7 +145,16 @@ const SQL_SAFE_READONLY_FUNCTIONS = new Set([
  * and ONLY allowlisted pure aggregate/scalar functions (rejects arbitrary/side-effecting calls like `pg_terminate_backend` or `nextval`).
  */
 function isStrictlyReadOnlySql(sql: string): boolean {
-  if (sql.includes('/*') || sql.includes('--') || sql.includes('\\')) {
+  // Reject comments, psql meta-commands (\!), quoted/backtick/unicode identifiers (", `, U&), and dollar-quoting ($)
+  if (
+    sql.includes('/*') ||
+    sql.includes('--') ||
+    sql.includes('\\') ||
+    sql.includes('"') ||
+    sql.includes('`') ||
+    sql.includes('$') ||
+    /U&/i.test(sql)
+  ) {
     return false;
   }
   const trimmed = sql.trim();

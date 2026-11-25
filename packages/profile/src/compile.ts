@@ -156,12 +156,14 @@ function mergeCommandRulesMonotonic(
       order.push(item.id);
       byId.set(item.id, item);
     } else {
-      // Pack overrides on an existing commandRule cannot retarget or narrow its matcher to avoid hits;
-      // keep the base matcher intact and only allow adding tags / resource extraction / note.
+      // Pack overrides on an existing commandRule cannot retarget, narrow its matcher, or strip resourceExtract;
+      // keep the base matcher & existing resourceExtract intact and only allow adding tags / note.
       byId.set(item.id, {
         ...prev,
         tags: Array.from(new Set([...prev.tags, ...item.tags])),
-        ...(item.resourceExtract !== undefined ? { resourceExtract: item.resourceExtract } : {}),
+        ...(prev.resourceExtract === undefined && item.resourceExtract !== undefined
+          ? { resourceExtract: item.resourceExtract }
+          : {}),
         ...(item.note !== undefined ? { note: item.note } : {}),
       });
     }
