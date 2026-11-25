@@ -374,6 +374,256 @@ export const SignalBodyResultSchema = z
   .strict();
 export type SignalBodyResult = z.infer<typeof SignalBodyResultSchema>;
 
+// --- Spec 005 Gate / MCP RPC schemas (incrementally additive) ---
+
+export const GateToolCallShapeSchema = z.discriminatedUnion('tool', [
+  z.object({ tool: z.literal('shell'), command: z.string() }).strict(),
+  z.object({ tool: z.literal('file_write'), path: NonEmptyStringSchema }).strict(),
+  z.object({ tool: z.literal('file_read'), path: NonEmptyStringSchema }).strict(),
+  z
+    .object({
+      tool: z.literal('http'),
+      method: NonEmptyStringSchema,
+      url: NonEmptyStringSchema,
+    })
+    .strict(),
+  z
+    .object({
+      tool: z.literal('custom'),
+      name: NonEmptyStringSchema,
+      server: NonEmptyStringSchema.optional(),
+      args: z.unknown(),
+    })
+    .strict(),
+]);
+export type GateToolCallShape = z.infer<typeof GateToolCallShapeSchema>;
+
+export const GateToolCallParamsSchema = z
+  .object({
+    partyId: NonEmptyStringSchema.optional(),
+    sessionId: NonEmptyStringSchema.optional(),
+    deliveryId: NonEmptyStringSchema.optional(),
+    turnId: NonEmptyStringSchema.optional(),
+    callId: NonEmptyStringSchema.optional(),
+    channel: z.enum(['hook', 'approval']),
+    hostDialect: z.enum(['antigravity', 'codex']),
+    toolCall: GateToolCallShapeSchema,
+    cwd: NonEmptyStringSchema.optional(),
+    realPaths: z.array(NonEmptyStringSchema).optional(),
+    mcpServerName: NonEmptyStringSchema.optional(),
+  })
+  .strict();
+export type GateToolCallParams = z.infer<typeof GateToolCallParamsSchema>;
+
+export const GateToolCallResultSchema = z
+  .object({
+    decision: z.enum(['allow', 'allow_report', 'ask', 'deny']),
+    reason: z.string(),
+    denyReason: NonEmptyStringSchema.optional(),
+    askRef: NonEmptyStringSchema.optional(),
+    commandId: NonEmptyStringSchema.optional(),
+    cached: z.boolean(),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type GateToolCallResult = z.infer<typeof GateToolCallResultSchema>;
+
+export const GateStopParamsSchema = z
+  .object({
+    sessionId: NonEmptyStringSchema.optional(),
+    deliveryId: NonEmptyStringSchema.optional(),
+    turnId: NonEmptyStringSchema.optional(),
+    hostDialect: z.enum(['antigravity', 'codex']),
+    normalCompletion: z.boolean(),
+    executionNum: NonNegIntSchema.optional(),
+    stopHookActive: z.boolean().optional(),
+    lastUserMessageContainsMarker: z.boolean().optional(),
+  })
+  .strict();
+export type GateStopParams = z.infer<typeof GateStopParamsSchema>;
+
+export const GateStopResultSchema = z
+  .object({
+    action: z.enum(['allow', 'block']),
+    reason: z.string(),
+    blockCount: NonNegIntSchema,
+    deliveryId: NonEmptyStringSchema.optional(),
+  })
+  .strict();
+export type GateStopResult = z.infer<typeof GateStopResultSchema>;
+
+export const GateReceiptParamsSchema = z
+  .object({
+    deliveryId: NonEmptyStringSchema,
+    outcome: z.enum(['done', 'blocked', 'nothing_to_do']),
+    obligationIds: z.array(NonEmptyStringSchema).optional(),
+    signalIds: z.array(NonEmptyStringSchema).optional(),
+    note: z.string(),
+  })
+  .strict();
+export type GateReceiptParams = z.infer<typeof GateReceiptParamsSchema>;
+
+export const GateReceiptResultSchema = z
+  .object({
+    ok: z.literal(true),
+    deliveryId: NonEmptyStringSchema,
+    noteHash: z.string().regex(/^[0-9a-f]{64}$/),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type GateReceiptResult = z.infer<typeof GateReceiptResultSchema>;
+
+export const SaySubmitOptionSchema = z
+  .object({
+    id: NonEmptyStringSchema,
+    label: NonEmptyStringSchema,
+    isRejectOnly: z.boolean().optional(),
+  })
+  .strict();
+
+export const SaySubmitAudienceSchema = z
+  .object({
+    channelKind: z.enum(['dm', 'group', 'topic_group', 'internal', 'other']),
+    channelId: NonEmptyStringSchema.optional(),
+    memberCount: NonNegIntSchema.optional(),
+    hasExternalOrg: z.boolean().optional(),
+    massReachThreshold: PosIntSchema.optional(),
+  })
+  .strict();
+
+export const SaySubmitParamsSchema = z
+  .object({
+    requestId: NonEmptyStringSchema,
+    sessionId: NonEmptyStringSchema.optional(),
+    deliveryId: NonEmptyStringSchema.optional(),
+    kind: z.enum(['ask', 'report', 'reply']),
+    summary: z.string().optional(),
+    body: NonEmptyStringSchema,
+    audience: SaySubmitAudienceSchema,
+    commitsForOwner: z.boolean().optional(),
+    options: z.array(SaySubmitOptionSchema).optional(),
+    risk: z.string().optional(),
+    rollback: z.string().optional(),
+    floor: z.string().optional(),
+    evidenceIntentIds: z.array(NonEmptyStringSchema).optional(),
+  })
+  .strict();
+export type SaySubmitParams = z.infer<typeof SaySubmitParamsSchema>;
+
+export const OutboundFindingProtocolSchema = z
+  .object({
+    gateId: NonEmptyStringSchema,
+    severity: z.enum(['reject', 'warn']),
+    code: NonEmptyStringSchema,
+    message: z.string(),
+    fixHint: z.string(),
+  })
+  .strict();
+
+export const SaySubmitResultSchema = z
+  .object({
+    status: z.enum(['queued', 'queued_and_reported', 'pending_approval', 'rejected', 'denied']),
+    accepted: z.boolean(),
+    outboxId: NonEmptyStringSchema.optional(),
+    askRef: NonEmptyStringSchema.optional(),
+    findings: z.array(OutboundFindingProtocolSchema).optional(),
+    reason: z.string().optional(),
+    guidance: z.string(),
+  })
+  .strict();
+export type SaySubmitResult = z.infer<typeof SaySubmitResultSchema>;
+
+export const QueryContextParamsSchema = z
+  .object({
+    sessionId: NonEmptyStringSchema.optional(),
+    deliveryId: NonEmptyStringSchema.optional(),
+  })
+  .strict();
+export type QueryContextParams = z.infer<typeof QueryContextParamsSchema>;
+
+export const QueryContextResultSchema = z
+  .object({
+    partyId: NonEmptyStringSchema,
+    sessionRole: z.enum(['main', 'lamb', 'unbound']),
+    policyVersion: NonEmptyStringSchema.nullable(),
+    delivery: z.unknown().nullable(),
+    item: z.unknown().nullable(),
+    obligations: z.array(z.unknown()),
+    signalIds: z.array(NonEmptyStringSchema),
+    rulesAcked: z.boolean(),
+    stopped: z.boolean(),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type QueryContextResult = z.infer<typeof QueryContextResultSchema>;
+
+export const QuerySignalBodyParamsSchema = z
+  .object({
+    deliveryId: NonEmptyStringSchema,
+    signalId: NonEmptyStringSchema,
+    rev: PosIntSchema.optional(),
+    offset: NonNegIntSchema.optional(),
+    maxBytes: PosIntSchema.optional(),
+  })
+  .strict();
+export type QuerySignalBodyParams = z.infer<typeof QuerySignalBodyParamsSchema>;
+
+export const QuerySignalBodyResultSchema = z.discriminatedUnion('status', [
+  z
+    .object({
+      status: z.literal('ok'),
+      chunk: z.string(),
+      nextOffset: NonNegIntSchema.nullable(),
+      totalBytes: NonNegIntSchema,
+      rev: PosIntSchema,
+    })
+    .strict(),
+  z
+    .object({
+      status: z.literal('rev_changed'),
+      currentRev: PosIntSchema,
+    })
+    .strict(),
+  z
+    .object({
+      status: z.literal('gone'),
+      reason: z.enum(['redacted', 'expired', 'missing']),
+    })
+    .strict(),
+]);
+export type QuerySignalBodyResult = z.infer<typeof QuerySignalBodyResultSchema>;
+
+export const OutboxListParamsSchema = z
+  .object({
+    limit: PosIntSchema.optional(),
+  })
+  .strict();
+export type OutboxListParams = z.infer<typeof OutboxListParamsSchema>;
+
+export const OutboxEntryProtocolSchema = z
+  .object({
+    outboxId: NonEmptyStringSchema,
+    intentId: NonEmptyStringSchema,
+    commandId: NonEmptyStringSchema,
+    partyId: NonEmptyStringSchema,
+    deliveryId: NonEmptyStringSchema.nullable(),
+    itemId: NonEmptyStringSchema.nullable(),
+    kind: z.enum(['ask', 'report', 'reply']),
+    payloadJson: z.string(),
+    status: z.literal('pending'),
+    createdAt: NonNegIntSchema,
+  })
+  .strict();
+export type OutboxEntryProtocol = z.infer<typeof OutboxEntryProtocolSchema>;
+
+export const OutboxListResultSchema = z
+  .object({
+    entries: z.array(OutboxEntryProtocolSchema),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type OutboxListResult = z.infer<typeof OutboxListResultSchema>;
+
 export const IpcResponseSchema = z.discriminatedUnion('ok', [
   z.object({ id: NonEmptyStringSchema, ok: z.literal(true), result: z.unknown() }).strict(),
   z.object({ id: NonEmptyStringSchema, ok: z.literal(false), error: IpcErrorSchema }).strict(),

@@ -1,0 +1,32 @@
+{
+  "name": "@sheepdog/gate",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.build.json && tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src test",
+    "test": "pnpm build && vitest run"
+  },
+  "dependencies": {
+    "@sheepdog/client": "workspace:*",
+    "@sheepdog/daemon": "workspace:*",
+    "@sheepdog/delivery": "workspace:*",
+    "@sheepdog/kernel": "workspace:*",
+    "@sheepdog/policy": "workspace:*",
+    "@sheepdog/profile": "workspace:*",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@sheepdog/store": "workspace:*"
+  }
+}

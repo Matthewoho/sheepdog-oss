@@ -17,6 +17,66 @@ export const ObligationIdSchema = NonEmptyStringSchema;
 export const GrantIdSchema = NonEmptyStringSchema;
 export const IntentIdSchema = NonEmptyStringSchema;
 export const SignalIdSchema = NonEmptyStringSchema;
+export const DeliveryIdSchema = NonEmptyStringSchema;
+
+export const MAX_DELIVERY_PAYLOAD_BYTES = 40_000;
+
+export const StopReasonCodeSchema = z.enum([
+  'owner_stop',
+  'safety_halt',
+  'superseded',
+  'manual',
+]);
+
+export const DeliveryPrioritySchema = z.enum(['normal', 'owner_urgent']);
+export const DeliveryStatusSchema = z.enum([
+  'queued',
+  'dispatched',
+  'started',
+  'finished',
+  'failed',
+  'cancelled',
+]);
+export const DeliveryModeSchema = z.enum(['turn', 'steer']);
+export const DeliveryEvidenceKindSchema = z.enum(['host_ack', 'hook_contact', 'transcript']);
+export const DeliveryReceiptOutcomeSchema = z.enum(['done', 'blocked', 'nothing_to_do']);
+export const DeliveryFinishKindSchema = z.enum([
+  'completed',
+  'superseded',
+  'no_receipt',
+  'interrupted',
+]);
+export const DeliveryFailCodeSchema = z.enum([
+  'host_refused',
+  'unverifiable',
+  'protocol_error',
+  'hook_untrusted',
+  'session_lost',
+  'internal',
+]);
+export const DeliveryCancelReasonSchema = z.enum([
+  'owner_cancel',
+  'item_stopped',
+  'superseded',
+  'runner_abort',
+]);
+export const SessionRoleSchema = z.enum(['main', 'lamb']);
+export const HardDenyReasonSchema = z.enum(['self_protection']);
+export const IntentDenyReasonSchema = z.enum([
+  'self_protection',
+  'item_stopped',
+  'delivery_cancelled',
+  'rules_not_read',
+  'lamb_forbidden',
+]);
+export const OfflineAttestReasonSchema = z.enum([
+  'snapshot_valid',
+  'snapshot_expired_untagged',
+  'self_protection',
+  'stopped',
+  'one_off_blocked',
+  'untrusted_snapshot',
+]);
 
 export const EMPTY_BODY_SHA256 =
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -180,6 +240,9 @@ export const IntentSchema = z
     actor: PartyIdSchema,
     itemId: ItemIdSchema.optional(),
     itemIdProvenance: ProvenanceSchema.optional(),
+    deliveryId: DeliveryIdSchema.optional(),
+    sessionRole: SessionRoleSchema.optional(),
+    hardDeny: HardDenyReasonSchema.optional(),
     kind: z.enum(['say', 'do']),
     resolution: z.enum(['parsed', 'unparsed']),
     tags: z.array(IntentTagSchema),
@@ -480,6 +543,17 @@ const BaseCommandSchema = z.discriminatedUnion('type', [
   ),
   cmdEnvelope('item.reopen', z.object({ itemId: ItemIdSchema }).strict()),
   cmdEnvelope(
+    'item.stop',
+    z
+      .object({
+        itemId: ItemIdSchema,
+        reasonCode: StopReasonCodeSchema,
+        causeSignalId: SignalIdSchema.optional(),
+      })
+      .strict(),
+  ),
+  cmdEnvelope('item.resume', z.object({ itemId: ItemIdSchema }).strict()),
+  cmdEnvelope(
     'obligation.create',
     z
       .object({
@@ -600,6 +674,115 @@ const BaseCommandSchema = z.discriminatedUnion('type', [
   ),
   cmdEnvelope('signal.expireBodies', z.object({ before: TimestampSchema }).strict()),
   cmdEnvelope('signal.triage', SignalTriagePayloadSchema),
+  cmdEnvelope(
+    'delivery.plan',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        targetParty: PartyIdSchema,
+        itemId: ItemIdSchema.optional(),
+        obligationIds: uniqueArray(ObligationIdSchema).optional(),
+        signalIds: uniqueArray(SignalIdSchema).optional(),
+        priority: DeliveryPrioritySchema,
+        receiptRequired: z.boolean(),
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'delivery.dispatch',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        attempt: PosIntSchema,
+        payloadHash: Sha256HexSchema,
+        payloadBytes: NonNegIntSchema,
+        mode: DeliveryModeSchema,
+        hostSessionRef: NonEmptyStringSchema.optional(),
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'delivery.start',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        hostSessionRef: NonEmptyStringSchema,
+        hostTurnRef: NonEmptyStringSchema.optional(),
+        evidenceKind: DeliveryEvidenceKindSchema,
+        inheritRulesAckFrom: DeliveryIdSchema.optional(),
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'delivery.verify',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        result: z.enum(['present', 'absent']),
+        hostSessionRef: NonEmptyStringSchema.optional(),
+        hostTurnRef: NonEmptyStringSchema.optional(),
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'delivery.report',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        outcome: DeliveryReceiptOutcomeSchema,
+        obligationIds: uniqueArray(ObligationIdSchema).optional(),
+        signalIds: uniqueArray(SignalIdSchema).optional(),
+        noteHash: Sha256HexSchema,
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'delivery.ackRules',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        state: z.enum(['read', 'stale']),
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'delivery.finish',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        finishKind: DeliveryFinishKindSchema,
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'delivery.fail',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        failCode: DeliveryFailCodeSchema,
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'delivery.cancel',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        reasonCode: DeliveryCancelReasonSchema,
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'intent.attest',
+    z
+      .object({
+        intent: IntentSchema,
+        snapshotSeq: NonNegIntSchema,
+        decision: z.enum(['allow', 'allow_report', 'deny']),
+        offlineReason: OfflineAttestReasonSchema,
+      })
+      .strict(),
+  ),
 ]);
 
 const CREATE_OR_NON_ENTITY_COMMANDS = new Set([
@@ -614,6 +797,8 @@ const CREATE_OR_NON_ENTITY_COMMANDS = new Set([
   'signal.record',
   'signal.expireBodies',
   'signal.triage',
+  'delivery.plan',
+  'intent.attest',
 ]);
 
 export const CommandSchema = BaseCommandSchema.superRefine((cmd, ctx) => {
@@ -772,6 +957,20 @@ export const CommandSchema = BaseCommandSchema.superRefine((cmd, ctx) => {
               path: ['payload', 'intents', i, 'requester'],
             });
           }
+          if (entry.deliveryId !== first.deliveryId) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'All intents in a batch must share the same deliveryId',
+              path: ['payload', 'intents', i, 'deliveryId'],
+            });
+          }
+          if (entry.sessionRole !== first.sessionRole) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: 'All intents in a batch must share the same sessionRole',
+              path: ['payload', 'intents', i, 'sessionRole'],
+            });
+          }
         }
       }
       break;
@@ -910,6 +1109,17 @@ export const EventSchema = z.discriminatedUnion('type', [
   ),
   eventEnvelope('item.reopened', z.object({ itemId: ItemIdSchema }).strict()),
   eventEnvelope(
+    'item.stopped',
+    z
+      .object({
+        itemId: ItemIdSchema,
+        reasonCode: StopReasonCodeSchema,
+        causeSignalId: SignalIdSchema.optional(),
+      })
+      .strict(),
+  ),
+  eventEnvelope('item.resumed', z.object({ itemId: ItemIdSchema }).strict()),
+  eventEnvelope(
     'obligation.created',
     z
       .object({
@@ -1033,6 +1243,7 @@ export const EventSchema = z.discriminatedUnion('type', [
         assumed: AssumedValuesSchema,
         consumedGrants: z.array(GrantIdSchema),
         policyVersion: NonEmptyStringSchema,
+        denyReason: IntentDenyReasonSchema.optional(),
       })
       .strict()
       .superRefine((p, ctx) => {
@@ -1074,6 +1285,118 @@ export const EventSchema = z.discriminatedUnion('type', [
   ),
   eventEnvelope('signal.bodiesExpired', z.object({ before: TimestampSchema }).strict()),
   eventEnvelope('signal.triaged', SignalTriagePayloadSchema),
+  eventEnvelope(
+    'delivery.planned',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        targetParty: PartyIdSchema,
+        itemId: ItemIdSchema.optional(),
+        obligationIds: z.array(ObligationIdSchema),
+        signalIds: z.array(SignalIdSchema),
+        priority: DeliveryPrioritySchema,
+        receiptRequired: z.boolean(),
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'delivery.dispatched',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        attempt: PosIntSchema,
+        payloadHash: Sha256HexSchema,
+        payloadBytes: NonNegIntSchema,
+        mode: DeliveryModeSchema,
+        hostSessionRef: NonEmptyStringSchema.optional(),
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'delivery.started',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        hostSessionRef: NonEmptyStringSchema,
+        hostTurnRef: NonEmptyStringSchema.optional(),
+        evidenceKind: DeliveryEvidenceKindSchema,
+        rulesAckVersion: NonEmptyStringSchema.optional(),
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'delivery.verified',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        result: z.enum(['present', 'absent']),
+        hostSessionRef: NonEmptyStringSchema.optional(),
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'delivery.reported',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        outcome: DeliveryReceiptOutcomeSchema,
+        obligationIds: z.array(ObligationIdSchema),
+        signalIds: z.array(SignalIdSchema),
+        noteHash: Sha256HexSchema,
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'delivery.rulesAckUpdated',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        state: z.enum(['read', 'stale']),
+        rulesAckVersion: NonEmptyStringSchema.optional(),
+        hostSessionRef: NonEmptyStringSchema.optional(),
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'delivery.finished',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        finishKind: DeliveryFinishKindSchema,
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'delivery.failed',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        failCode: DeliveryFailCodeSchema,
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'delivery.cancelled',
+    z
+      .object({
+        deliveryId: DeliveryIdSchema,
+        reasonCode: DeliveryCancelReasonSchema,
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'intent.attested',
+    z
+      .object({
+        intentId: IntentIdSchema,
+        intent: IntentSchema,
+        snapshotSeq: NonNegIntSchema,
+        decision: z.enum(['allow', 'allow_report', 'deny']),
+        offlineReason: OfflineAttestReasonSchema,
+        policyVersion: NonEmptyStringSchema,
+      })
+      .strict(),
+  ),
 ]);
 
 export const PartySchema = z
@@ -1094,6 +1417,15 @@ export const ItemClosureSchema = z
   })
   .strict();
 
+export const ItemStopSchema = z
+  .object({
+    at: TimestampSchema,
+    by: ActorSchema,
+    reasonCode: StopReasonCodeSchema,
+    causeSignalId: SignalIdSchema.optional(),
+  })
+  .strict();
+
 export const ItemSchema = z
   .object({
     id: ItemIdSchema,
@@ -1101,6 +1433,7 @@ export const ItemSchema = z
     rev: PosIntSchema,
     status: z.enum(['open', 'closed']),
     closure: ItemClosureSchema.optional(),
+    stop: ItemStopSchema.optional(),
     pinned: z.boolean(),
     responsible: PartyIdSchema,
     openedBy: ActorSchema,
@@ -1164,6 +1497,43 @@ export const SignalStateSchema = z
   })
   .strict();
 
+export const DeliveryReceiptSchema = z
+  .object({
+    outcome: DeliveryReceiptOutcomeSchema,
+    obligationIds: uniqueArray(ObligationIdSchema),
+    signalIds: uniqueArray(SignalIdSchema),
+    noteHash: Sha256HexSchema,
+    reportedAt: TimestampSchema,
+  })
+  .strict();
+
+export const DeliverySchema = z
+  .object({
+    id: DeliveryIdSchema,
+    rev: PosIntSchema,
+    targetParty: PartyIdSchema,
+    itemId: ItemIdSchema.optional(),
+    obligationIds: uniqueArray(ObligationIdSchema),
+    signalIds: uniqueArray(SignalIdSchema),
+    priority: DeliveryPrioritySchema,
+    receiptRequired: z.boolean(),
+    status: DeliveryStatusSchema,
+    attempt: NonNegIntSchema,
+    mode: DeliveryModeSchema.optional(),
+    payloadHash: Sha256HexSchema.optional(),
+    payloadBytes: NonNegIntSchema.optional(),
+    hostSessionRef: NonEmptyStringSchema.optional(),
+    hostTurnRef: NonEmptyStringSchema.optional(),
+    rulesAckVersion: NonEmptyStringSchema.optional(),
+    receipt: DeliveryReceiptSchema.optional(),
+    finishKind: DeliveryFinishKindSchema.optional(),
+    failCode: DeliveryFailCodeSchema.optional(),
+    cancelReason: DeliveryCancelReasonSchema.optional(),
+    createdAt: TimestampSchema,
+    updatedAt: TimestampSchema,
+  })
+  .strict();
+
 export const StateSchema = z
   .object({
     policy: PolicyStateSchema.nullable(),
@@ -1173,6 +1543,7 @@ export const StateSchema = z
     obligations: idMapSchema(ObligationSchema),
     grants: idMapSchema(GrantSchema),
     signals: idMapSchema(SignalStateSchema),
+    deliveries: idMapSchema(DeliverySchema),
     bodiesExpiredBefore: TimestampSchema.nullable(),
   })
   .strict();
@@ -1257,3 +1628,20 @@ export type State = z.infer<typeof StateSchema>;
 export type Decision = z.infer<typeof DecisionSchema>;
 export type ItemProgress = z.infer<typeof ItemProgressSchema>;
 export type CompletionBasis = z.infer<typeof CompletionBasisSchema>;
+export type DeliveryId = z.infer<typeof DeliveryIdSchema>;
+export type StopReasonCode = z.infer<typeof StopReasonCodeSchema>;
+export type ItemStop = z.infer<typeof ItemStopSchema>;
+export type DeliveryPriority = z.infer<typeof DeliveryPrioritySchema>;
+export type DeliveryStatus = z.infer<typeof DeliveryStatusSchema>;
+export type DeliveryMode = z.infer<typeof DeliveryModeSchema>;
+export type DeliveryEvidenceKind = z.infer<typeof DeliveryEvidenceKindSchema>;
+export type DeliveryReceiptOutcome = z.infer<typeof DeliveryReceiptOutcomeSchema>;
+export type DeliveryReceipt = z.infer<typeof DeliveryReceiptSchema>;
+export type DeliveryFinishKind = z.infer<typeof DeliveryFinishKindSchema>;
+export type DeliveryFailCode = z.infer<typeof DeliveryFailCodeSchema>;
+export type DeliveryCancelReason = z.infer<typeof DeliveryCancelReasonSchema>;
+export type Delivery = z.infer<typeof DeliverySchema>;
+export type SessionRole = z.infer<typeof SessionRoleSchema>;
+export type HardDenyReason = z.infer<typeof HardDenyReasonSchema>;
+export type IntentDenyReason = z.infer<typeof IntentDenyReasonSchema>;
+export type OfflineAttestReason = z.infer<typeof OfflineAttestReasonSchema>;

@@ -3,7 +3,9 @@ export {
   isNetworkDevicePath,
   matchPathPattern,
   matchProtectedPaths,
+  matchesSelfProtectionRoot,
   normalizeLexicalPath,
+  resolveLexicalAgainstCwd,
   resolveTrustedWorkspaceRef,
 } from './paths.js';
 export { classifyCommandIntent } from './shell-classifier.js';
@@ -14,19 +16,36 @@ export {
   classifyToolCall,
   matchPrecedents,
 } from './classifiers.js';
+export {
+  OWN_MCP_TOOL_NAMES,
+  buildPolicySnapshotV2,
+  computePolicySnapshotV2Digest,
+  evaluateOutboundGates,
+  evaluateToolGateOffline,
+  isAntigravityExitPlanMode,
+  isOwnMcpTool,
+  pruneStateForPolicySnapshot,
+  verifyPolicySnapshotV2Integrity,
+} from './gates.js';
 export type {
   AudienceFacts,
   ClassificationDiagnostic,
   ClassificationResult,
+  HostDialect,
   IntentClassifier,
   IntentContext,
   MessageIntentInput,
+  OfflineToolGateInput,
+  OfflineToolGateResult,
   OutboundGate,
   OutboundGateFinding,
+  OutboundGateResult,
   PolicySnapshot,
+  PolicySnapshotV2,
   PrecedentQuery,
   SayRequest,
   SayRequestOption,
+  SelfProtectionConfig,
   ToolCall,
   UnparsedReason,
 } from './types.js';

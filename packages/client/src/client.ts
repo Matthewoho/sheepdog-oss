@@ -8,10 +8,23 @@ import {
 } from './connection.js';
 import type {
   EventsReadResult,
+  GateReceiptParams,
+  GateReceiptResult,
+  GateStopParams,
+  GateStopResult,
+  GateToolCallParams,
+  GateToolCallResult,
   HealthResult,
+  OutboxListResult,
+  QueryContextParams,
+  QueryContextResult,
   QueryItemResult,
   QueryObligationResult,
+  QuerySignalBodyParams,
+  QuerySignalBodyResult,
   QueryStateResult,
+  SaySubmitParams,
+  SaySubmitResult,
   SignalBodyResult,
   SignalGetResult,
   SubmitResult,
@@ -237,6 +250,75 @@ export class SheepdogClient {
     const { connection } = await this.connect();
     try {
       return await connection.signalBody(signalId, rev);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async gateToolCall(params: GateToolCallParams, timeoutMs?: number): Promise<GateToolCallResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.gateToolCall(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async gateStop(params: GateStopParams, timeoutMs?: number): Promise<GateStopResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.gateStop(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async gateReceipt(params: GateReceiptParams, timeoutMs?: number): Promise<GateReceiptResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.gateReceipt(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async saySubmit(params: SaySubmitParams, timeoutMs?: number): Promise<SaySubmitResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.saySubmit(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async queryContext(
+    params: QueryContextParams = {},
+    timeoutMs?: number,
+  ): Promise<QueryContextResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.queryContext(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async querySignalBody(
+    params: QuerySignalBodyParams,
+    timeoutMs?: number,
+  ): Promise<QuerySignalBodyResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.querySignalBody(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async outboxList(limit?: number, timeoutMs?: number): Promise<OutboxListResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.outboxList(limit, timeoutMs);
     } finally {
       await connection.close().catch(() => undefined);
     }

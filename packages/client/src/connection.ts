@@ -3,12 +3,19 @@ import { join, resolve } from 'node:path';
 import { NdjsonLineReader } from './ndjson.js';
 import {
   EventsReadResultSchema,
+  GateReceiptResultSchema,
+  GateStopResultSchema,
+  GateToolCallResultSchema,
   HealthResultSchema,
   HelloResultSchema,
   IpcResponseSchema,
+  OutboxListResultSchema,
+  QueryContextResultSchema,
   QueryItemResultSchema,
   QueryObligationResultSchema,
+  QuerySignalBodyResultSchema,
   QueryStateResultSchema,
+  SaySubmitResultSchema,
   SignalBodyResultSchema,
   SignalGetResultSchema,
   SubmitResultSchema,
@@ -16,11 +23,24 @@ import {
   hasDuplicateJsonKeys,
   validateSocketPath,
   type EventsReadResult,
+  type GateReceiptParams,
+  type GateReceiptResult,
+  type GateStopParams,
+  type GateStopResult,
+  type GateToolCallParams,
+  type GateToolCallResult,
   type HealthResult,
   type IpcErrorCode,
+  type OutboxListResult,
+  type QueryContextParams,
+  type QueryContextResult,
   type QueryItemResult,
   type QueryObligationResult,
+  type QuerySignalBodyParams,
+  type QuerySignalBodyResult,
   type QueryStateResult,
+  type SaySubmitParams,
+  type SaySubmitResult,
   type SignalBodyResult,
   type SignalGetResult,
   type SubmitResult,
@@ -200,10 +220,36 @@ export class SheepdogConnection {
     });
   }
 
-  private call(method: string, params: Record<string, unknown>): Promise<unknown> {
+  private call(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<unknown> {
     const reqId = this.nextId();
     const line = `${JSON.stringify({ id: reqId, method, params })}\n`;
-    return this.sendRawLine(reqId, line);
+    const basePromise = this.sendRawLine(reqId, line);
+    if (timeoutMs === undefined) {
+      return basePromise;
+    }
+    return new Promise((resolveCall, rejectCall) => {
+      const timer = setTimeout(() => {
+        const waiter = this.pending.get(reqId);
+        if (waiter !== undefined) {
+          this.pending.delete(reqId);
+          rejectCall(new Error(`IPC method '${method}' timed out after ${String(timeoutMs)}ms`));
+        }
+      }, timeoutMs);
+      basePromise.then(
+        (val) => {
+          clearTimeout(timer);
+          resolveCall(val);
+        },
+        (err: unknown) => {
+          clearTimeout(timer);
+          rejectCall(asError(err));
+        },
+      );
+    });
   }
 
   /** Sends an unauthenticated or raw line (useful for testing protocol validation). */
@@ -290,6 +336,48 @@ export class SheepdogConnection {
     }
     const raw = await this.call('signal.body', params);
     return SignalBodyResultSchema.parse(raw);
+  }
+
+  async gateToolCall(params: GateToolCallParams, timeoutMs?: number): Promise<GateToolCallResult> {
+    const raw = await this.call('gate.toolCall', { ...params }, timeoutMs);
+    return GateToolCallResultSchema.parse(raw);
+  }
+
+  async gateStop(params: GateStopParams, timeoutMs?: number): Promise<GateStopResult> {
+    const raw = await this.call('gate.stop', { ...params }, timeoutMs);
+    return GateStopResultSchema.parse(raw);
+  }
+
+  async gateReceipt(params: GateReceiptParams, timeoutMs?: number): Promise<GateReceiptResult> {
+    const raw = await this.call('gate.receipt', { ...params }, timeoutMs);
+    return GateReceiptResultSchema.parse(raw);
+  }
+
+  async saySubmit(params: SaySubmitParams, timeoutMs?: number): Promise<SaySubmitResult> {
+    const raw = await this.call('say.submit', { ...params }, timeoutMs);
+    return SaySubmitResultSchema.parse(raw);
+  }
+
+  async queryContext(params: QueryContextParams = {}, timeoutMs?: number): Promise<QueryContextResult> {
+    const raw = await this.call('query.context', { ...params }, timeoutMs);
+    return QueryContextResultSchema.parse(raw);
+  }
+
+  async querySignalBody(
+    params: QuerySignalBodyParams,
+    timeoutMs?: number,
+  ): Promise<QuerySignalBodyResult> {
+    const raw = await this.call('query.signalBody', { ...params }, timeoutMs);
+    return QuerySignalBodyResultSchema.parse(raw);
+  }
+
+  async outboxList(limit?: number, timeoutMs?: number): Promise<OutboxListResult> {
+    const params: Record<string, unknown> = {};
+    if (limit !== undefined) {
+      params.limit = limit;
+    }
+    const raw = await this.call('outbox.list', params, timeoutMs);
+    return OutboxListResultSchema.parse(raw);
   }
 
   async close(): Promise<void> {

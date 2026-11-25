@@ -1,21 +1,38 @@
 import type {
+  DeliveryId,
+  Effect,
   Grant,
   Intent,
+  IntentDenyReason,
   IntentRequester,
   ItemId,
+  OfflineAttestReason,
   PartyId,
   Provenance,
   RiskTag,
+  SessionRole,
   SignalChannelKind,
+  State,
 } from '@sheepdog/kernel';
 import type { CompiledProfile } from '@sheepdog/profile';
+
+export type HostDialect = 'antigravity' | 'codex';
+
+export interface SelfProtectionConfig {
+  readonly protectedRoots: readonly string[];
+}
 
 export type ToolCall =
   | { readonly tool: 'shell'; readonly command: string }
   | { readonly tool: 'file_write'; readonly path: string }
   | { readonly tool: 'file_read'; readonly path: string }
   | { readonly tool: 'http'; readonly method: string; readonly url: string }
-  | { readonly tool: 'custom'; readonly name: string; readonly args: unknown };
+  | {
+      readonly tool: 'custom';
+      readonly name: string;
+      readonly server?: string;
+      readonly args: unknown;
+    };
 
 export interface IntentContext {
   readonly intentIdPrefix: string;
@@ -25,7 +42,11 @@ export interface IntentContext {
   readonly trustedWorkspaceRoots?: readonly string[];
   readonly itemId?: ItemId;
   readonly itemIdProvenance?: Provenance;
+  readonly deliveryId?: DeliveryId;
+  readonly sessionRole?: SessionRole;
   readonly requester?: IntentRequester;
+  readonly realPaths?: readonly string[];
+  readonly selfProtection?: SelfProtectionConfig;
 }
 
 export type UnparsedReason =
@@ -43,7 +64,9 @@ export interface ClassificationDiagnostic {
     | 'protected_path_hit'
     | 'rule_matched'
     | 'inert_program'
-    | 'directory_change';
+    | 'directory_change'
+    | 'self_protection_hit'
+    | 'env_escape_hit';
   readonly message: string;
 }
 
@@ -68,6 +91,8 @@ export interface MessageIntentInput {
   readonly commitsForOwnerProvenance?: Provenance;
   readonly itemId?: ItemId;
   readonly itemIdProvenance?: Provenance;
+  readonly deliveryId?: DeliveryId;
+  readonly sessionRole?: SessionRole;
   readonly requester?: IntentRequester;
 }
 
@@ -126,4 +151,42 @@ export interface PolicySnapshot {
   readonly profileDigest: string;
   readonly capturedAt: number;
   readonly activeGrants: readonly Grant[];
+}
+
+export interface PolicySnapshotV2 {
+  readonly schemaVersion: 2;
+  readonly seq: number;
+  readonly capturedAt: number;
+  readonly ttlMs: number;
+  readonly profileVersion: string;
+  readonly profileDigest: string;
+  readonly state: State;
+  readonly sha256: string;
+}
+
+export interface OutboundGateResult {
+  readonly ok: boolean;
+  readonly findings: readonly OutboundGateFinding[];
+}
+
+export interface OfflineToolGateInput {
+  readonly call: ToolCall;
+  readonly ctx: IntentContext;
+  readonly profile: CompiledProfile | null;
+  readonly snapshot: PolicySnapshotV2 | null;
+  readonly now: number;
+  readonly hostDialect: HostDialect;
+  readonly mcpServerName?: string;
+}
+
+export interface OfflineToolGateResult {
+  readonly decision: 'allow' | 'allow_report' | 'deny';
+  readonly reason: string;
+  readonly denyReason?: IntentDenyReason;
+  readonly offlineReason: OfflineAttestReason;
+  readonly snapshotSeq: number;
+  readonly intents: readonly Intent[];
+  readonly ownMcpTool?: boolean;
+  readonly exitPlanMode?: boolean;
+  readonly rawEffect?: Effect;
 }

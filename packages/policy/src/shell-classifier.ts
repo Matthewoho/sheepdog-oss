@@ -14,6 +14,7 @@ import {
   isExemptDevicePath,
   isNetworkDevicePath,
   matchProtectedPaths,
+  matchesSelfProtectionRoot,
   resolveTrustedWorkspaceRef,
 } from './paths.js';
 import type {
@@ -208,12 +209,173 @@ interface SubIntentDraft {
   readonly resource?: IntentResource;
 }
 
+const MANAGED_HOST_BINARIES = new Set(['codex', 'agy', 'antigravity', 'claude', 'agentapi']);
+
+function extractBaseBinaryName(raw: string): string {
+  const norm = raw.replace(/\\/g, '/');
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
+function isSd2EnvStripEscape(
+  rawCommand: string,
+  parsedCommands: readonly {
+    readonly words: readonly ShellWord[];
+    readonly envAssignments: readonly ShellEnvAssignment[];
+  }[],
+): boolean {
+  const hasSd2Ref = /\bSD2_[A-Z0-9_]+\b/.test(rawCommand);
+  const hasUnsetOrEnvStrip =
+    /\bunset\b[^\n;|&]*\bSD2_/i.test(rawCommand) ||
+    /\benv\b[^\n;|&]*(?:-u\s+SD2_|-i\b|--ignore-environment\b|--unset(?:=|\s+)SD2_)/i.test(
+      rawCommand,
+    ) ||
+    /\bSD2_[A-Z0-9_]+=(?:""|''|\s|$)/.test(rawCommand);
+  const mentionsHost = /\b(?:codex|agy|antigravity|claude|agentapi)\b/.test(rawCommand);
+
+  if (hasUnsetOrEnvStrip && (hasSd2Ref || mentionsHost)) {
+    return true;
+  }
+
+  let sawStrip = false;
+  let sawHost = false;
+  for (const cmd of parsedCommands) {
+    const firstWord = cmd.words[0]?.value ?? '';
+    const bin = extractBaseBinaryName(firstWord);
+    if (bin === 'unset') {
+      if (cmd.words.slice(1).some((w) => w.value.startsWith('SD2_'))) {
+        sawStrip = true;
+      }
+    }
+    if (bin === 'env') {
+      const rest = cmd.words.slice(1).map((w) => w.value);
+      for (let i = 0; i < rest.length; i += 1) {
+        const tok = rest[i];
+        if (tok === undefined) continue;
+        if (
+          tok === '-i' ||
+          tok === '--ignore-environment' ||
+          tok.startsWith('--unset=SD2_') ||
+          (tok === '-u' && (rest[i + 1]?.startsWith('SD2_') ?? false)) ||
+          (tok === '--unset' && (rest[i + 1]?.startsWith('SD2_') ?? false)) ||
+          /^SD2_[A-Z0-9_]+=$/.test(tok)
+        ) {
+          sawStrip = true;
+        }
+        if (MANAGED_HOST_BINARIES.has(extractBaseBinaryName(tok))) {
+          sawHost = true;
+        }
+      }
+    }
+    if (cmd.envAssignments.some((a) => a.name.startsWith('SD2_') && a.value === '')) {
+      sawStrip = true;
+    }
+    if (MANAGED_HOST_BINARIES.has(bin)) {
+      sawHost = true;
+    }
+  }
+  return sawStrip && sawHost;
+}
+
+function hitsSelfProtectionInShell(
+  rawCommand: string,
+  parsedCommands: readonly {
+    readonly words: readonly ShellWord[];
+    readonly envAssignments: readonly ShellEnvAssignment[];
+    readonly redirections: readonly ShellRedirection[];
+  }[],
+  ctx: IntentContext,
+  diagnostics: ClassificationDiagnostic[],
+): boolean {
+  let hit = false;
+  if (isSd2EnvStripEscape(rawCommand, parsedCommands)) {
+    diagnostics.push({
+      code: 'env_escape_hit',
+      message: 'Shell command attempts to strip SD2_* managed markers or spawn an unmanaged host',
+    });
+    hit = true;
+  }
+
+  const roots = ctx.selfProtection?.protectedRoots;
+  if (roots === undefined || roots.length === 0) {
+    return hit;
+  }
+
+  const checkCandidate = (raw: string): boolean => {
+    for (const cand of extractPathCandidatesFromArg(raw)) {
+      if (matchesSelfProtectionRoot(cand, roots, ctx.cwd)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const rp of ctx.realPaths ?? []) {
+    if (matchesSelfProtectionRoot(rp, roots, ctx.cwd)) {
+      diagnostics.push({
+        code: 'self_protection_hit',
+        message: `Resolved path '${rp}' hits sheepdog self-protection boundary`,
+      });
+      hit = true;
+    }
+  }
+
+  for (const cmd of parsedCommands) {
+    for (const w of cmd.words) {
+      if (checkCandidate(w.value)) {
+        diagnostics.push({
+          code: 'self_protection_hit',
+          message: `Shell word '${w.value}' hits sheepdog self-protection boundary`,
+        });
+        hit = true;
+      }
+    }
+    for (const envA of cmd.envAssignments) {
+      if (checkCandidate(envA.value)) {
+        diagnostics.push({
+          code: 'self_protection_hit',
+          message: `Shell env assignment '${envA.name}' hits sheepdog self-protection boundary`,
+        });
+        hit = true;
+      }
+    }
+    for (const redir of cmd.redirections) {
+      if (!redir.isFdDup && checkCandidate(redir.target)) {
+        diagnostics.push({
+          code: 'self_protection_hit',
+          message: `Shell redirection '${redir.op} ${redir.target}' hits sheepdog self-protection boundary`,
+        });
+        hit = true;
+      }
+    }
+  }
+
+  // Fallback raw substring scan against normalized protected roots (catches unparsed/quoted/subshell references)
+  if (!hit) {
+    const unifiedCmd = rawCommand.replace(/\\/g, '/');
+    for (const root of roots) {
+      const trimmed = root.replace(/\\/g, '/').replace(/\/+$/, '');
+      if (trimmed.length > 1 && unifiedCmd.includes(trimmed)) {
+        diagnostics.push({
+          code: 'self_protection_hit',
+          message: `Raw shell command references self-protected root '${trimmed}'`,
+        });
+        hit = true;
+        break;
+      }
+    }
+  }
+
+  return hit;
+}
+
 function makeBaseIntent(
   intentId: string,
   ctx: IntentContext,
   resolution: 'parsed' | 'unparsed',
   tags: readonly RiskTag[],
   resource?: IntentResource,
+  hardDeny?: 'self_protection',
 ): Intent {
   const sortedTags: IntentTag[] = [...new Set(tags)]
     .sort(compareStr)
@@ -224,6 +386,9 @@ function makeBaseIntent(
     actor: ctx.actor,
     ...(ctx.itemId !== undefined ? { itemId: ctx.itemId } : {}),
     ...(ctx.itemIdProvenance !== undefined ? { itemIdProvenance: ctx.itemIdProvenance } : {}),
+    ...(ctx.deliveryId !== undefined ? { deliveryId: ctx.deliveryId } : {}),
+    ...(ctx.sessionRole !== undefined ? { sessionRole: ctx.sessionRole } : {}),
+    ...(hardDeny !== undefined ? { hardDeny } : {}),
     kind: 'do',
     resolution,
     tags: sortedTags,
@@ -745,6 +910,8 @@ export function classifyCommandIntent(
 ): ClassificationResult {
   const diagnostics: ClassificationDiagnostic[] = [];
   const parsed = parseShellCommand(command);
+  const selfProtectionHit = hitsSelfProtectionInShell(command, parsed.commands, ctx, diagnostics);
+  const hardDeny = selfProtectionHit ? ('self_protection' as const) : undefined;
 
   // Structural shell hazards -> single unparsed intent (NEVER attach workspace resource!)
   if (!parsed.ok || parsed.pipedToInterpreter || parsed.hasDirectoryChange) {
@@ -782,14 +949,25 @@ export function classifyCommandIntent(
     });
 
     return {
-      intents: [makeBaseIntent(`${ctx.intentIdPrefix}:0`, ctx, 'unparsed', Array.from(tags))],
+      intents: [
+        makeBaseIntent(
+          `${ctx.intentIdPrefix}:0`,
+          ctx,
+          'unparsed',
+          Array.from(tags),
+          undefined,
+          hardDeny,
+        ),
+      ],
       diagnostics,
     };
   }
 
   if (parsed.commands.length === 0) {
     return {
-      intents: [makeBaseIntent(`${ctx.intentIdPrefix}:0`, ctx, 'parsed', [])],
+      intents: [
+        makeBaseIntent(`${ctx.intentIdPrefix}:0`, ctx, 'parsed', [], undefined, hardDeny),
+      ],
       diagnostics,
     };
   }
@@ -845,7 +1023,16 @@ export function classifyCommandIntent(
       message: `Command expanded into ${String(finalKeys.length)} sub-intents (max ${String(MAX_BATCH_INTENTS)}); collapsing to unparsed`,
     });
     return {
-      intents: [makeBaseIntent(`${ctx.intentIdPrefix}:0`, ctx, 'unparsed', Array.from(unionTags))],
+      intents: [
+        makeBaseIntent(
+          `${ctx.intentIdPrefix}:0`,
+          ctx,
+          'unparsed',
+          Array.from(unionTags),
+          undefined,
+          hardDeny,
+        ),
+      ],
       diagnostics,
     };
   }
@@ -863,6 +1050,7 @@ export function classifyCommandIntent(
         g.resolution,
         Array.from(g.tags),
         g.resource,
+        hardDeny,
       ),
     );
   }

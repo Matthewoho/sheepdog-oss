@@ -14,6 +14,8 @@ import {
   type IdMap,
 } from './records.js';
 import type {
+  Delivery,
+  DeliveryId,
   Event,
   Grant,
   GrantId,
@@ -68,6 +70,7 @@ export function initialState(): State {
     obligations,
     grants: emptyIdMap<Grant>(),
     signals: emptyIdMap<SignalState>(),
+    deliveries: emptyIdMap<Delivery>(),
     bodiesExpiredBefore: null,
   };
 }
@@ -95,8 +98,16 @@ export function getSignal(state: State, signalId: SignalId): SignalState | undef
   return getById(state.signals, signalId);
 }
 
+export function getDelivery(state: State, deliveryId: DeliveryId): Delivery | undefined {
+  return getById(state.deliveries, deliveryId);
+}
+
 export function listSignalIds(state: State): SignalId[] {
   return keysOf(state.signals);
+}
+
+export function listDeliveries(state: State): Delivery[] {
+  return valuesOf(state.deliveries);
 }
 
 export function listParties(state: State): Party[] {
@@ -439,6 +450,14 @@ function getRequiredObligation(state: State, obligationId: string, eventType: st
   return ob;
 }
 
+function getRequiredDelivery(state: State, deliveryId: string, eventType: string): Delivery {
+  const del = getById(state.deliveries, deliveryId);
+  if (del === undefined) {
+    throw new Error(`Cannot evolve ${eventType}: missing delivery '${deliveryId}'`);
+  }
+  return del;
+}
+
 function withItemLastActivity(
   items: IdMap<Item>,
   itemId: string,
@@ -605,6 +624,39 @@ export function evolve(state: State, event: Event): State {
           ...rest,
           rev: item.rev + 1,
           status: 'open',
+          lastActivityAt: event.at,
+        }),
+      };
+    }
+
+    case 'item.stopped': {
+      const item = getRequiredItem(state, event.payload.itemId, event.type);
+      return {
+        ...state,
+        items: setById(state.items, item.id, {
+          ...item,
+          rev: item.rev + 1,
+          lastActivityAt: event.at,
+          stop: {
+            at: event.at,
+            by: event.actor,
+            reasonCode: event.payload.reasonCode,
+            ...(event.payload.causeSignalId !== undefined
+              ? { causeSignalId: event.payload.causeSignalId }
+              : {}),
+          },
+        }),
+      };
+    }
+
+    case 'item.resumed': {
+      const item = getRequiredItem(state, event.payload.itemId, event.type);
+      const { stop: _removedStop, ...rest } = item;
+      return {
+        ...state,
+        items: setById(state.items, item.id, {
+          ...rest,
+          rev: item.rev + 1,
           lastActivityAt: event.at,
         }),
       };
@@ -886,6 +938,209 @@ export function evolve(state: State, event: Event): State {
           triagedAtRev: p.signalRev,
         }),
       };
+    }
+
+    case 'delivery.planned': {
+      const p = event.payload;
+      const nextDel: Delivery = {
+        id: p.deliveryId,
+        rev: 1,
+        targetParty: p.targetParty,
+        ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
+        obligationIds: [...p.obligationIds],
+        signalIds: [...p.signalIds],
+        priority: p.priority,
+        receiptRequired: p.receiptRequired,
+        status: 'queued',
+        attempt: 0,
+        createdAt: event.at,
+        updatedAt: event.at,
+      };
+      return {
+        ...state,
+        deliveries: setById(state.deliveries, nextDel.id, nextDel),
+      };
+    }
+
+    case 'delivery.dispatched': {
+      const p = event.payload;
+      const d = getRequiredDelivery(state, p.deliveryId, event.type);
+      const nextDel: Delivery = {
+        ...d,
+        rev: d.rev + 1,
+        status: 'dispatched',
+        attempt: p.attempt,
+        payloadHash: p.payloadHash,
+        payloadBytes: p.payloadBytes,
+        mode: p.mode,
+        ...(p.hostSessionRef !== undefined ? { hostSessionRef: p.hostSessionRef } : {}),
+        updatedAt: event.at,
+      };
+      return {
+        ...state,
+        deliveries: setById(state.deliveries, d.id, nextDel),
+      };
+    }
+
+    case 'delivery.started': {
+      const p = event.payload;
+      const d = getRequiredDelivery(state, p.deliveryId, event.type);
+      const nextDel: Delivery = {
+        ...d,
+        rev: d.rev + 1,
+        status: 'started',
+        hostSessionRef: p.hostSessionRef,
+        ...(p.hostTurnRef !== undefined ? { hostTurnRef: p.hostTurnRef } : {}),
+        ...(p.rulesAckVersion !== undefined ? { rulesAckVersion: p.rulesAckVersion } : {}),
+        updatedAt: event.at,
+      };
+      return {
+        ...state,
+        deliveries: setById(state.deliveries, d.id, nextDel),
+      };
+    }
+
+    case 'delivery.verified': {
+      const p = event.payload;
+      const d = getRequiredDelivery(state, p.deliveryId, event.type);
+      if (p.result === 'absent') {
+        const {
+          mode: _m,
+          payloadHash: _ph,
+          payloadBytes: _pb,
+          hostSessionRef: _hs,
+          hostTurnRef: _ht,
+          ...rest
+        } = d;
+        return {
+          ...state,
+          deliveries: setById(state.deliveries, d.id, {
+            ...rest,
+            rev: d.rev + 1,
+            status: 'queued',
+            updatedAt: event.at,
+          }),
+        };
+      }
+      return {
+        ...state,
+        deliveries: setById(state.deliveries, d.id, {
+          ...d,
+          rev: d.rev + 1,
+          ...(p.hostSessionRef !== undefined ? { hostSessionRef: p.hostSessionRef } : {}),
+          updatedAt: event.at,
+        }),
+      };
+    }
+
+    case 'delivery.reported': {
+      const p = event.payload;
+      const d = getRequiredDelivery(state, p.deliveryId, event.type);
+      return {
+        ...state,
+        deliveries: setById(state.deliveries, d.id, {
+          ...d,
+          rev: d.rev + 1,
+          receipt: {
+            outcome: p.outcome,
+            obligationIds: [...p.obligationIds],
+            signalIds: [...p.signalIds],
+            noteHash: p.noteHash,
+            reportedAt: event.at,
+          },
+          updatedAt: event.at,
+        }),
+      };
+    }
+
+    case 'delivery.rulesAckUpdated': {
+      const p = event.payload;
+      const d = getRequiredDelivery(state, p.deliveryId, event.type);
+      if (p.state === 'read') {
+        if (p.rulesAckVersion === undefined) {
+          throw new Error(`Cannot evolve ${event.type}: missing rulesAckVersion for read`);
+        }
+        return {
+          ...state,
+          deliveries: setById(state.deliveries, d.id, {
+            ...d,
+            rev: d.rev + 1,
+            rulesAckVersion: p.rulesAckVersion,
+            updatedAt: event.at,
+          }),
+        };
+      }
+      const targetSessionRef = p.hostSessionRef ?? d.hostSessionRef;
+      const updates: Array<readonly [string, Delivery]> = [];
+      for (const existing of valuesOf(state.deliveries)) {
+        const isTarget = existing.id === d.id;
+        const matchesSession =
+          targetSessionRef !== undefined && existing.hostSessionRef === targetSessionRef;
+        if (isTarget || (matchesSession && existing.rulesAckVersion !== undefined)) {
+          const { rulesAckVersion: _cleared, ...rest } = existing;
+          updates.push([
+            existing.id,
+            {
+              ...rest,
+              rev: isTarget ? existing.rev + 1 : existing.rev,
+              updatedAt: isTarget ? event.at : existing.updatedAt,
+            },
+          ]);
+        }
+      }
+      return {
+        ...state,
+        deliveries: setManyById(state.deliveries, updates),
+      };
+    }
+
+    case 'delivery.finished': {
+      const p = event.payload;
+      const d = getRequiredDelivery(state, p.deliveryId, event.type);
+      return {
+        ...state,
+        deliveries: setById(state.deliveries, d.id, {
+          ...d,
+          rev: d.rev + 1,
+          status: 'finished',
+          finishKind: p.finishKind,
+          updatedAt: event.at,
+        }),
+      };
+    }
+
+    case 'delivery.failed': {
+      const p = event.payload;
+      const d = getRequiredDelivery(state, p.deliveryId, event.type);
+      return {
+        ...state,
+        deliveries: setById(state.deliveries, d.id, {
+          ...d,
+          rev: d.rev + 1,
+          status: 'failed',
+          failCode: p.failCode,
+          updatedAt: event.at,
+        }),
+      };
+    }
+
+    case 'delivery.cancelled': {
+      const p = event.payload;
+      const d = getRequiredDelivery(state, p.deliveryId, event.type);
+      return {
+        ...state,
+        deliveries: setById(state.deliveries, d.id, {
+          ...d,
+          rev: d.rev + 1,
+          status: 'cancelled',
+          cancelReason: p.reasonCode,
+          updatedAt: event.at,
+        }),
+      };
+    }
+
+    case 'intent.attested': {
+      return state;
     }
 
     default:

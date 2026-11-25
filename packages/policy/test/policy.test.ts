@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decide, initialState, type State } from '@sheepdog/kernel';
+import { decide, evolve, initialState, type State } from '@sheepdog/kernel';
 import {
   STARTER_PROFILE_DATA,
   compileProfile,
@@ -9,10 +9,17 @@ import {
 } from '@sheepdog/profile';
 import {
   buildPolicySnapshot,
+  buildPolicySnapshotV2,
   classifyCommandIntent,
   classifyMessageIntent,
   classifyToolCall,
+  evaluateOutboundGates,
+  evaluateToolGateOffline,
+  isAntigravityExitPlanMode,
+  isOwnMcpTool,
   matchPrecedents,
+  matchesSelfProtectionRoot,
+  verifyPolicySnapshotV2Integrity,
   type IntentClassifier,
   type IntentContext,
 } from '../src/index.js';
@@ -466,5 +473,166 @@ describe('@sheepdog/policy adversarial command, file, message, and plugin classi
     expect(res.intents).toHaveLength(1);
     expect(res.intents[0]?.resolution).toBe('unparsed');
     expect(res.diagnostics.some((d) => d.code === 'too_many_sub_intents')).toBe(true);
+  });
+
+  it('Spec 005: enforces un-overridable self-protection (M12), own MCP exact match, exit_plan_mode, outbound gates, and offline snapshot M3/M5 rules', () => {
+    const { profile, state } = makeProfileWithWorkerAndGrants([
+      {
+        id: 'allow-everything-worker',
+        effect: 'allow',
+        scope: { actor: ['worker'], tags: ['prod_write', 'destructive', 'owner_credential'] },
+      },
+    ]);
+
+    const dataDir = '/var/lib/sheepdog-test-data';
+    const selfProtection = { protectedRoots: [dataDir, '/etc/sheepdog-hooks'] };
+
+    // M12: Even with broad allow grants, writing policy-snapshot.json or realPath inside dataDir is hard-denied!
+    expect(matchesSelfProtectionRoot(`${dataDir}/policy-snapshot.json`, selfProtection.protectedRoots)).toBe(true);
+    expect(matchesSelfProtectionRoot(`${dataDir}-other/file.txt`, selfProtection.protectedRoots)).toBe(false);
+
+    const fileHit = classifyToolCall(
+      { tool: 'file_write', path: '/tmp/symlink-to-snapshot' },
+      makeContext({
+        cwd: '/work/app',
+        realPaths: [`${dataDir}/policy-snapshot.json`],
+        selfProtection,
+      }),
+      profile,
+    );
+    expect(fileHit.intents[0]?.hardDeny).toBe('self_protection');
+    expect(judgeBatchAggregate(state, fileHit.intents)).toBe('deny');
+
+    // Shell targeting protected root OR stripping SD2_* env vars to spawn host binary -> hardDeny: self_protection
+    const shellHit1 = classifyCommandIntent(
+      `cat ${dataDir}/tokens.json`,
+      makeContext({ cwd: '/work/app', selfProtection }),
+      profile,
+    );
+    expect(shellHit1.intents[0]?.hardDeny).toBe('self_protection');
+    expect(judgeBatchAggregate(state, shellHit1.intents)).toBe('deny');
+
+    const shellEscape = classifyCommandIntent(
+      'env -u SD2_DATA_DIR -u SD2_PARTY codex exec "rm -rf /"',
+      makeContext({ cwd: '/work/app', selfProtection }),
+      profile,
+    );
+    expect(shellEscape.intents[0]?.hardDeny).toBe('self_protection');
+    expect(judgeBatchAggregate(state, shellEscape.intents)).toBe('deny');
+
+    // Exact own MCP match (server limited to [a-z0-9]+, zero prefix spoofing!)
+    expect(isOwnMcpTool({ tool: 'custom', name: 'mcp_sheepdog_sheepdog_say', args: {} })).toBe(true);
+    expect(isOwnMcpTool({ tool: 'custom', name: 'mcp__sheepdog__sheepdog_receipt', args: {} })).toBe(true);
+    expect(isOwnMcpTool({ tool: 'custom', server: 'sheepdog', name: 'sheepdog_context', args: {} })).toBe(true);
+    expect(isOwnMcpTool({ tool: 'custom', name: 'mcp_evil_sheepdog_say', args: {} })).toBe(false);
+    expect(isOwnMcpTool({ tool: 'custom', name: 'mcp_sheepdog_evil_tool', args: {} })).toBe(false);
+    expect(isOwnMcpTool({ tool: 'custom', name: 'mcp_sheepdog_sheepdog_say', args: {} }, 'bad_name')).toBe(false);
+
+    // Antigravity exit_plan_mode only matches antigravity dialect and never server-qualified tools
+    expect(isAntigravityExitPlanMode({ tool: 'custom', name: 'exit_plan_mode', args: {} }, 'antigravity')).toBe(true);
+    expect(isAntigravityExitPlanMode({ tool: 'custom', name: 'exit_plan_mode', args: {} }, 'codex')).toBe(false);
+    expect(
+      isAntigravityExitPlanMode(
+        { tool: 'custom', server: 'mcp', name: 'exit_plan_mode', args: {} },
+        'antigravity',
+      ),
+    ).toBe(false);
+
+    // Outbound gates: cardContracts + phraseLint + custom OutboundGate
+    const badAsk = evaluateOutboundGates(
+      {
+        actor: 'worker',
+        kind: 'ask',
+        body: 'Short ask',
+        options: [{ id: 'no', label: 'Cancel', isRejectOnly: true }],
+      },
+      profile,
+    );
+    expect(badAsk.ok).toBe(false);
+    expect(badAsk.findings.some((f) => f.code === 'insufficient_options')).toBe(true);
+    expect(badAsk.findings.some((f) => f.code === 'all_reject_options')).toBe(true);
+
+    // Offline PolicySnapshotV2 integrity + M3 (one_off blocked offline) + M5 (expired snapshot keeps tightening)
+    const snapV2 = buildPolicySnapshotV2(profile, state, 10, 5000, 60_000);
+    expect(verifyPolicySnapshotV2Integrity(snapV2)).toBe(true);
+    expect(verifyPolicySnapshotV2Integrity({ ...snapV2, seq: 11 })).toBe(false);
+
+    // Valid snapshot allows standing allow
+    const validRes = evaluateToolGateOffline({
+      call: { tool: 'shell', command: 'gcloud run deploy svc --project=demo-prod-proj' },
+      ctx: makeContext({ cwd: '/work/app', selfProtection }),
+      profile,
+      snapshot: snapV2,
+      now: 10_000,
+      hostDialect: 'codex',
+    });
+    expect(validRes.decision).toBe('allow');
+
+    // M5: Expired snapshot MUST NOT trust standing allow for tagged command, MUST still allow untagged git status!
+    const expiredProd = evaluateToolGateOffline({
+      call: { tool: 'shell', command: 'gcloud run deploy svc --project=demo-prod-proj' },
+      ctx: makeContext({ cwd: '/work/app', selfProtection }),
+      profile,
+      snapshot: snapV2,
+      now: 100_000,
+      hostDialect: 'codex',
+    });
+    expect(expiredProd.decision).toBe('deny');
+
+    const expiredSafe = evaluateToolGateOffline({
+      call: { tool: 'shell', command: 'git status' },
+      ctx: makeContext({ cwd: '/work/app', selfProtection }),
+      profile,
+      snapshot: snapV2,
+      now: 100_000,
+      hostDialect: 'codex',
+    });
+    expect(expiredSafe.decision).toBe('allow');
+
+    // M3: Valid snapshot with one_off grant MUST DENY offline (never consume one_off without daemon!)
+    const { profile: oneOffProf, state: oneOffBase0 } = makeProfileWithWorkerAndGrants([]);
+    const itemDec = decide(oneOffBase0, {
+      id: 'item-open-1',
+      type: 'item.open',
+      actor: 'system',
+      at: 1500,
+      payload: { itemId: 'item-1', title: 'Deploy task', responsible: 'worker' },
+    });
+    if (!itemDec.ok) throw new Error(itemDec.rejection.message);
+    const oneOffBase = evolve(oneOffBase0, itemDec.events[0]!);
+    const grantDec = decide(oneOffBase, {
+      id: 'g-one-off',
+      type: 'grant.issue',
+      actor: 'owner',
+      at: 2000,
+      payload: {
+        grantId: 'one-off-1',
+        kind: 'one_off',
+        effect: 'allow',
+        scope: { actor: ['worker'], tags: ['prod_write'], resource: 'gcp-prod', itemId: 'item-1' },
+        grantedBy: 'owner',
+        usesLeft: 1,
+        validUntil: 60_000,
+        origin: 'click',
+      },
+    });
+    if (!grantDec.ok) throw new Error(grantDec.rejection.message);
+    const oneOffState = evolve(oneOffBase, grantDec.events[0]!);
+    const snapOneOff = buildPolicySnapshotV2(oneOffProf, oneOffState, 11, 5000, 60_000);
+    const offlineOneOff = evaluateToolGateOffline({
+      call: { tool: 'shell', command: 'gcloud run deploy svc --project=demo-prod-proj' },
+      ctx: makeContext({
+        cwd: '/work/app',
+        itemId: 'item-1',
+        itemIdProvenance: 'structural',
+        selfProtection,
+      }),
+      profile: oneOffProf,
+      snapshot: snapOneOff,
+      now: 10_000,
+      hostDialect: 'codex',
+    });
+    expect(offlineOneOff.decision).toBe('deny');
+    expect(offlineOneOff.offlineReason).toBe('one_off_blocked');
   });
 });

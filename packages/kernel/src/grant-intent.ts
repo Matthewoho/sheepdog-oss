@@ -20,6 +20,7 @@ import type {
   Event,
   Grant,
   Intent,
+  IntentDenyReason,
   PerTagDecisionEntry,
   PerTagDecisions,
   PolicyState,
@@ -36,6 +37,9 @@ function cloneIntent(intent: Intent): Intent {
     ...(intent.itemIdProvenance !== undefined
       ? { itemIdProvenance: intent.itemIdProvenance }
       : {}),
+    ...(intent.deliveryId !== undefined ? { deliveryId: intent.deliveryId } : {}),
+    ...(intent.sessionRole !== undefined ? { sessionRole: intent.sessionRole } : {}),
+    ...(intent.hardDeny !== undefined ? { hardDeny: intent.hardDeny } : {}),
     kind: intent.kind,
     resolution: intent.resolution,
     tags: intent.tags.map((t) => ({ tag: t.tag, provenance: t.provenance })),
@@ -812,6 +816,72 @@ interface SingleIntentEvaluation {
   readonly uncertain: readonly UncertainField[];
   readonly assumed: AssumedValues;
   readonly candidateConsumedOneOffs: readonly string[];
+  readonly denyReason?: IntentDenyReason;
+}
+
+function checkIntentHardDeny(
+  state: State,
+  policy: PolicyState,
+  intent: Intent,
+): IntentDenyReason | undefined {
+  if (intent.hardDeny === 'self_protection') {
+    return 'self_protection';
+  }
+
+  const delivery =
+    intent.deliveryId !== undefined ? getById(state.deliveries, intent.deliveryId) : undefined;
+
+  const effectiveItemId = intent.itemId ?? delivery?.itemId;
+  if (effectiveItemId !== undefined) {
+    const item = getById(state.items, effectiveItemId);
+    if (item !== undefined && item.stop !== undefined) {
+      return 'item_stopped';
+    }
+  }
+
+  if (delivery !== undefined && delivery.status === 'cancelled') {
+    return 'delivery_cancelled';
+  }
+
+  const effectiveTags = collectEffectiveTags(intent);
+  const requiresGate = intent.kind === 'say' || effectiveTags.length > 0;
+
+  if (intent.sessionRole === 'lamb' && requiresGate) {
+    return 'lamb_forbidden';
+  }
+
+  if (delivery !== undefined && requiresGate && delivery.rulesAckVersion !== policy.version) {
+    return 'rules_not_read';
+  }
+
+  return undefined;
+}
+
+function evaluateIntentWithHardGates(
+  state: State,
+  policy: PolicyState,
+  allGrantValues: readonly Grant[],
+  at: number,
+  intent: Intent,
+): SingleIntentEvaluation {
+  const hardDenyReason = checkIntentHardDeny(state, policy, intent);
+  if (hardDenyReason !== undefined) {
+    const effectiveTags = collectEffectiveTags(intent);
+    const perTag: PerTagDecisions = {};
+    for (const tag of effectiveTags) {
+      setPerTagEntry(perTag, tag, { decision: 'deny', grants: [] });
+    }
+    return {
+      decision: 'deny',
+      perTag,
+      appliedGrants: [],
+      uncertain: [],
+      assumed: {},
+      candidateConsumedOneOffs: [],
+      denyReason: hardDenyReason,
+    };
+  }
+  return evaluateSingleIntent(allGrantValues, at, intent);
 }
 
 function evaluateSingleIntent(
@@ -996,6 +1066,21 @@ function validateIntentReferences(state: State, intent: Intent): Decision | null
     });
   }
 
+  if (intent.deliveryId !== undefined) {
+    const delivery = getById(state.deliveries, intent.deliveryId);
+    if (delivery === undefined) {
+      return reject('not_found', `Intent delivery '${intent.deliveryId}' does not exist`, {
+        deliveryId: intent.deliveryId,
+      });
+    }
+    if (delivery.targetParty !== intent.actor) {
+      return reject(
+        'forbidden',
+        `Intent actor '${intent.actor}' does not match delivery '${intent.deliveryId}' targetParty '${delivery.targetParty}'`,
+      );
+    }
+  }
+
   return null;
 }
 
@@ -1020,7 +1105,7 @@ export function handleIntentJudge(
   }
 
   const allGrantValues = valuesOf(state.grants);
-  const evalResult = evaluateSingleIntent(allGrantValues, cmd.at, intent);
+  const evalResult = evaluateIntentWithHardGates(state, policy, allGrantValues, cmd.at, intent);
   const shouldConsume =
     evalResult.decision === 'allow' || evalResult.decision === 'allow_report';
   const consumedGrants = shouldConsume ? [...evalResult.candidateConsumedOneOffs] : [];
@@ -1042,6 +1127,7 @@ export function handleIntentJudge(
         assumed: evalResult.assumed,
         consumedGrants,
         policyVersion: policy.version,
+        ...(evalResult.denyReason !== undefined ? { denyReason: evalResult.denyReason } : {}),
       },
     },
   ];
@@ -1097,7 +1183,7 @@ export function handleIntentJudgeBatch(
   const evaluations: SingleIntentEvaluation[] = [];
   let aggregateDecision: Effect = 'allow';
   for (const intent of intents) {
-    const evalResult = evaluateSingleIntent(allGrantValues, cmd.at, intent);
+    const evalResult = evaluateIntentWithHardGates(state, policy, allGrantValues, cmd.at, intent);
     evaluations.push(evalResult);
     aggregateDecision = strictestEffect(aggregateDecision, evalResult.decision);
   }
@@ -1142,6 +1228,7 @@ export function handleIntentJudgeBatch(
         assumed: evalResult.assumed,
         consumedGrants: intentConsumedGrants,
         policyVersion: policy.version,
+        ...(evalResult.denyReason !== undefined ? { denyReason: evalResult.denyReason } : {}),
       },
     });
   }
@@ -1168,4 +1255,46 @@ export function handleIntentJudgeBatch(
   }
 
   return ok(events);
+}
+
+export function handleIntentAttest(
+  state: State,
+  policy: PolicyState,
+  cmd: Extract<Command, { type: 'intent.attest' }>,
+): Decision {
+  const actorMissing = checkActorExists(state, cmd.actor);
+  if (actorMissing !== null) {
+    return { ok: false, rejection: actorMissing };
+  }
+
+  const { intent, snapshotSeq, decision, offlineReason } = cmd.payload;
+  if (cmd.actor === 'system' || cmd.actor !== intent.actor) {
+    return reject(
+      'forbidden',
+      `Only party '${intent.actor}' may submit offline intent attestation for themselves`,
+    );
+  }
+
+  const refRejection = validateIntentReferences(state, intent);
+  if (refRejection !== null) {
+    return refRejection;
+  }
+
+  return ok([
+    {
+      type: 'intent.attested',
+      v: 1,
+      at: cmd.at,
+      causedBy: cmd.id,
+      actor: cmd.actor,
+      payload: {
+        intentId: intent.intentId,
+        intent: cloneIntent(intent),
+        snapshotSeq,
+        decision,
+        offlineReason,
+        policyVersion: policy.version,
+      },
+    },
+  ]);
 }

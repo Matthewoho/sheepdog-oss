@@ -1,0 +1,831 @@
+import { randomUUID } from 'node:crypto';
+import type { Readable, Writable } from 'node:stream';
+import { SheepdogClient, SheepdogRpcError } from '@sheepdog/client';
+import {
+  DeliverySchema,
+  ObligationSchema,
+  RiskTagSchema,
+  type RiskTag,
+} from '@sheepdog/kernel';
+import { matchPrecedents } from '@sheepdog/policy';
+import type { CompiledProfile } from '@sheepdog/profile';
+import { z } from 'zod';
+
+export const MCP_PROTOCOL_VERSION = '2025-06-18';
+
+export interface McpServerOptions {
+  readonly dataDir: string;
+  readonly partyId: string;
+  readonly token: string;
+  readonly boundSessionId?: string;
+  readonly boundDeliveryId?: string;
+  readonly profile?: CompiledProfile;
+  readonly rulesText?: string;
+  readonly compactRedlinesText?: string;
+  readonly rpcTimeoutMs?: number;
+  readonly sayRetryAttempts?: number;
+  readonly clock?: () => number;
+}
+
+export interface McpToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Readonly<Record<string, unknown>>;
+}
+
+export const MCP_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: 'sheepdog_context',
+    description: 'Read current Delivery, Item, open obligations, signal pointers, and rules ack status.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'sheepdog_signal_get',
+    description: 'Read a signal body chunk scoped to the current Delivery/Item with UTF-8 pagination.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        signalId: { type: 'string' },
+        deliveryId: { type: 'string' },
+        rev: { type: 'integer', minimum: 1 },
+        offset: { type: 'integer', minimum: 0 },
+        maxBytes: { type: 'integer', minimum: 1, maximum: 32768 },
+      },
+      required: ['signalId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sheepdog_obligation_update',
+    description: 'Update an obligation (acknowledge, claim, settle, drop, delegate). Server manages expectedRev.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        obligationId: { type: 'string' },
+        action: { type: 'string', enum: ['acknowledge', 'claim', 'settle', 'drop', 'delegate'] },
+        note: { type: 'string' },
+        reason: { type: 'string' },
+        to: { type: 'string' },
+        ackObligationId: { type: 'string' },
+        evidenceKind: { type: 'string', enum: ['outbound_record', 'click', 'step_exit_zero'] },
+        evidenceRef: { type: 'string' },
+      },
+      required: ['obligationId', 'action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sheepdog_receipt',
+    description: 'Submit the structured end-of-turn receipt for the current Delivery.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        outcome: { type: 'string', enum: ['done', 'blocked', 'nothing_to_do'] },
+        obligationIds: { type: 'array', items: { type: 'string' } },
+        signalIds: { type: 'array', items: { type: 'string' } },
+        note: { type: 'string' },
+        deliveryId: { type: 'string' },
+      },
+      required: ['outcome', 'note'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sheepdog_rules_read',
+    description: 'Read current policy rules and record rules_read acknowledgement for this session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deliveryId: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sheepdog_precedents',
+    description: 'Query profile precedents by risk tags, resources, or parties.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tags: { type: 'array', items: { type: 'string' } },
+        resources: { type: 'array', items: { type: 'string' } },
+        parties: { type: 'array', items: { type: 'string' } },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sheepdog_say',
+    description: 'Submit an outbound reply, report, or ask card via daemon gates and outbox (never sends directly).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['ask', 'report', 'reply'] },
+        summary: { type: 'string' },
+        body: { type: 'string' },
+        channelKind: { type: 'string', enum: ['dm', 'group', 'topic_group', 'internal', 'other'] },
+        channelId: { type: 'string' },
+        memberCount: { type: 'integer', minimum: 0 },
+        hasExternalOrg: { type: 'boolean' },
+        commitsForOwner: { type: 'boolean' },
+        options: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              label: { type: 'string' },
+              isRejectOnly: { type: 'boolean' },
+            },
+            required: ['id', 'label'],
+          },
+        },
+        risk: { type: 'string' },
+        rollback: { type: 'string' },
+        floor: { type: 'string' },
+      },
+      required: ['kind', 'body', 'channelKind'],
+      additionalProperties: false,
+    },
+  },
+];
+
+const SignalGetArgsSchema = z
+  .object({
+    signalId: z.string().min(1),
+    deliveryId: z.string().min(1).optional(),
+    rev: z.number().int().min(1).optional(),
+    offset: z.number().int().min(0).optional(),
+    maxBytes: z.number().int().min(1).max(32_768).optional(),
+  })
+  .strict();
+
+const ObligationUpdateArgsSchema = z
+  .object({
+    obligationId: z.string().min(1),
+    action: z.enum(['acknowledge', 'claim', 'settle', 'drop', 'delegate']),
+    note: z.string().optional(),
+    reason: z.string().min(1).optional(),
+    to: z.string().min(1).optional(),
+    ackObligationId: z.string().min(1).optional(),
+    evidenceKind: z.enum(['outbound_record', 'click', 'step_exit_zero']).optional(),
+    evidenceRef: z.string().min(1).optional(),
+  })
+  .strict();
+
+const ReceiptArgsSchema = z
+  .object({
+    outcome: z.enum(['done', 'blocked', 'nothing_to_do']),
+    obligationIds: z.array(z.string().min(1)).optional(),
+    signalIds: z.array(z.string().min(1)).optional(),
+    note: z.string(),
+    deliveryId: z.string().min(1).optional(),
+  })
+  .strict();
+
+const RulesReadArgsSchema = z
+  .object({
+    deliveryId: z.string().min(1).optional(),
+  })
+  .strict();
+
+const PrecedentsArgsSchema = z
+  .object({
+    tags: z.array(RiskTagSchema).optional(),
+    resources: z.array(z.string().min(1)).optional(),
+    parties: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
+
+const SayArgsSchema = z
+  .object({
+    kind: z.enum(['ask', 'report', 'reply']),
+    summary: z.string().optional(),
+    body: z.string().min(1),
+    channelKind: z.enum(['dm', 'group', 'topic_group', 'internal', 'other']),
+    channelId: z.string().min(1).optional(),
+    memberCount: z.number().int().min(0).optional(),
+    hasExternalOrg: z.boolean().optional(),
+    commitsForOwner: z.boolean().optional(),
+    options: z
+      .array(
+        z
+          .object({
+            id: z.string().min(1),
+            label: z.string().min(1),
+            isRejectOnly: z.boolean().optional(),
+          })
+          .strict(),
+      )
+      .optional(),
+    risk: z.string().optional(),
+    rollback: z.string().optional(),
+    floor: z.string().optional(),
+  })
+  .strict();
+
+const DEFAULT_RULES_TEXT =
+  'Sheepdog managed session rules: (1) Acknowledge rules before risky or outbound actions. (2) Never touch sheepdog dataDir, hooks, tokens, or snapshots. (3) Stop immediately when an item is stopped. (4) Submit sheepdog_receipt before finishing a required turn.';
+const DEFAULT_COMPACT_REDLINES =
+  'Redlines unchanged: never modify sheepdog state/hooks/tokens; obey item stop; submit receipt before exit.';
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function extractMetaSessionId(meta: unknown): string | undefined {
+  if (!isRecord(meta)) return undefined;
+  const agy = meta['antigravity.google/conversation_id'];
+  if (typeof agy === 'string' && agy.trim().length > 0) {
+    return agy.trim();
+  }
+  const generic = meta.sessionId;
+  if (typeof generic === 'string' && generic.trim().length > 0) {
+    return generic.trim();
+  }
+  return undefined;
+}
+
+function makeToolResult(payload: unknown, isError = false): Record<string, unknown> {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    structuredContent: payload,
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+export class SheepdogMcpServer {
+  private readonly options: McpServerOptions;
+  private readonly client: SheepdogClient;
+  private readonly rpcTimeoutMs: number;
+  private readonly sayRetryAttempts: number;
+  private readonly ackedVersionsByDelivery = new Map<string, string>();
+
+  constructor(options: McpServerOptions) {
+    this.options = options;
+    this.client = new SheepdogClient({
+      dataDir: options.dataDir,
+      token: options.token,
+      ...(options.clock !== undefined ? { clock: options.clock } : {}),
+    });
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? 3000;
+    this.sayRetryAttempts = options.sayRetryAttempts ?? 2;
+  }
+
+  private resolveSessionBinding(
+    meta: unknown,
+    explicitDeliveryId?: string,
+  ): { readonly sessionId?: string; readonly deliveryId?: string; readonly isBound: boolean } {
+    const sessionId = this.options.boundSessionId ?? extractMetaSessionId(meta);
+    const deliveryId = this.options.boundDeliveryId ?? explicitDeliveryId;
+    return {
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(deliveryId !== undefined ? { deliveryId } : {}),
+      isBound: sessionId !== undefined || deliveryId !== undefined,
+    };
+  }
+
+  async handleJsonRpcMessage(raw: unknown): Promise<Record<string, unknown> | null> {
+    if (!isRecord(raw)) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request' },
+      };
+    }
+    const id = Object.hasOwn(raw, 'id') ? raw.id : undefined;
+    const method = typeof raw.method === 'string' ? raw.method : undefined;
+    const params = isRecord(raw.params) ? raw.params : {};
+
+    // Notifications (no id) require no response
+    if (id === undefined) {
+      return null;
+    }
+
+    if (method === undefined) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32600, message: 'Missing method' },
+      };
+    }
+
+    try {
+      switch (method) {
+        case 'initialize':
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              protocolVersion: MCP_PROTOCOL_VERSION,
+              capabilities: { tools: {} },
+              serverInfo: { name: 'sheepdog-mcp', version: '0.1.0' },
+            },
+          };
+
+        case 'ping':
+          return { jsonrpc: '2.0', id, result: {} };
+
+        case 'tools/list':
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: { tools: MCP_TOOLS },
+          };
+
+        case 'tools/call': {
+          const toolName = typeof params.name === 'string' ? params.name : '';
+          const args = isRecord(params.arguments) ? params.arguments : {};
+          const meta = params._meta;
+          const result = await this.dispatchToolCall(toolName, args, meta);
+          return { jsonrpc: '2.0', id, result };
+        }
+
+        default:
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32601, message: `Method not found: ${method}` },
+          };
+      }
+    } catch (err: unknown) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32603,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+
+  private async dispatchToolCall(
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+    meta: unknown,
+  ): Promise<Record<string, unknown>> {
+    switch (toolName) {
+      case 'sheepdog_context': {
+        const binding = this.resolveSessionBinding(meta);
+        const res = await this.client.queryContext(
+          {
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+            ...(binding.deliveryId !== undefined ? { deliveryId: binding.deliveryId } : {}),
+          },
+          this.rpcTimeoutMs,
+        );
+        return makeToolResult(res);
+      }
+
+      case 'sheepdog_signal_get': {
+        const parsed = SignalGetArgsSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: parsed.error.issues[0]?.message },
+            true,
+          );
+        }
+        const binding = this.resolveSessionBinding(meta, parsed.data.deliveryId);
+        let deliveryId = binding.deliveryId;
+        if (deliveryId === undefined && binding.sessionId !== undefined) {
+          const ctxRes = await this.client.queryContext(
+            { sessionId: binding.sessionId },
+            this.rpcTimeoutMs,
+          );
+          const delParsed = DeliverySchema.safeParse(ctxRes.delivery);
+          if (delParsed.success) {
+            deliveryId = delParsed.data.id;
+          }
+        }
+        if (deliveryId === undefined) {
+          return makeToolResult(
+            {
+              ok: false,
+              error: 'session_unbound',
+              message: 'No bound delivery available to scope signal access',
+            },
+            true,
+          );
+        }
+        const res = await this.client.querySignalBody(
+          {
+            deliveryId,
+            signalId: parsed.data.signalId,
+            ...(parsed.data.rev !== undefined ? { rev: parsed.data.rev } : {}),
+            ...(parsed.data.offset !== undefined ? { offset: parsed.data.offset } : {}),
+            ...(parsed.data.maxBytes !== undefined ? { maxBytes: parsed.data.maxBytes } : {}),
+          },
+          this.rpcTimeoutMs,
+        );
+        return makeToolResult(res);
+      }
+
+      case 'sheepdog_obligation_update': {
+        const binding = this.resolveSessionBinding(meta);
+        if (!binding.isBound) {
+          return makeToolResult(
+            {
+              ok: false,
+              error: 'session_unbound',
+              message: 'Session is unbound; write tools are disabled in read-only mode',
+            },
+            true,
+          );
+        }
+        const parsed = ObligationUpdateArgsSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: parsed.error.issues[0]?.message },
+            true,
+          );
+        }
+        const ctxRes = await this.client.queryContext(
+          {
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+            ...(binding.deliveryId !== undefined ? { deliveryId: binding.deliveryId } : {}),
+          },
+          this.rpcTimeoutMs,
+        );
+        if (ctxRes.stopped) {
+          return makeToolResult(
+            {
+              ok: false,
+              error: 'item_stopped',
+              message: 'Item is stopped or delivery is cancelled; obligation update denied',
+            },
+            true,
+          );
+        }
+        if (ctxRes.sessionRole !== 'main') {
+          return makeToolResult(
+            {
+              ok: false,
+              error: ctxRes.sessionRole === 'lamb' ? 'lamb_forbidden' : 'session_unbound',
+              message: 'Only bound primary sessions may update obligations',
+            },
+            true,
+          );
+        }
+        const obRes = await this.client.queryObligation(parsed.data.obligationId);
+        const obParsed = ObligationSchema.safeParse(obRes.obligation);
+        if (!obParsed.success) {
+          return makeToolResult({ ok: false, error: 'invalid_obligation_state' }, true);
+        }
+        const p = parsed.data;
+        const cmdId = `mcp:ob:${p.action}:${p.obligationId}:${randomUUID().slice(0, 12)}`;
+        let cmdType: string;
+        let cmdPayload: Record<string, unknown>;
+        switch (p.action) {
+          case 'acknowledge':
+            cmdType = 'obligation.acknowledge';
+            cmdPayload = { obligationId: p.obligationId };
+            break;
+          case 'claim':
+            cmdType = 'obligation.claim';
+            cmdPayload = {
+              obligationId: p.obligationId,
+              source: 'debtor',
+              ...(p.note !== undefined ? { note: p.note } : {}),
+            };
+            break;
+          case 'settle':
+            if (p.evidenceKind === undefined || p.evidenceRef === undefined) {
+              return makeToolResult(
+                { ok: false, error: 'invalid_arguments', message: 'settle requires evidenceKind and evidenceRef' },
+                true,
+              );
+            }
+            cmdType = 'obligation.settle';
+            cmdPayload = {
+              obligationId: p.obligationId,
+              evidence: { kind: p.evidenceKind, ref: p.evidenceRef },
+            };
+            break;
+          case 'drop':
+            if (p.reason === undefined) {
+              return makeToolResult(
+                { ok: false, error: 'invalid_arguments', message: 'drop requires reason' },
+                true,
+              );
+            }
+            cmdType = 'obligation.drop';
+            cmdPayload = { obligationId: p.obligationId, reason: p.reason };
+            break;
+          case 'delegate':
+            if (p.to === undefined || p.ackObligationId === undefined) {
+              return makeToolResult(
+                { ok: false, error: 'invalid_arguments', message: 'delegate requires to and ackObligationId' },
+                true,
+              );
+            }
+            cmdType = 'obligation.delegate';
+            cmdPayload = {
+              obligationId: p.obligationId,
+              to: p.to,
+              ackObligationId: p.ackObligationId,
+            };
+            break;
+        }
+        const submitRes = await this.client.submit({
+          id: cmdId,
+          type: cmdType,
+          actor: this.options.partyId,
+          expectedRev: obParsed.data.rev,
+          payload: cmdPayload,
+        });
+        return makeToolResult(submitRes);
+      }
+
+      case 'sheepdog_receipt': {
+        const binding = this.resolveSessionBinding(meta);
+        if (!binding.isBound) {
+          return makeToolResult(
+            {
+              ok: false,
+              error: 'session_unbound',
+              message: 'Session is unbound; receipt submission disabled in read-only mode',
+            },
+            true,
+          );
+        }
+        const parsed = ReceiptArgsSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: parsed.error.issues[0]?.message },
+            true,
+          );
+        }
+        const receiptDeliveryId = binding.deliveryId ?? parsed.data.deliveryId;
+        const ctxRes = await this.client.queryContext(
+          {
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+            ...(receiptDeliveryId !== undefined ? { deliveryId: receiptDeliveryId } : {}),
+          },
+          this.rpcTimeoutMs,
+        );
+        if (ctxRes.stopped) {
+          return makeToolResult(
+            { ok: false, error: 'item_stopped', message: 'Item is stopped; receipt denied' },
+            true,
+          );
+        }
+        if (ctxRes.sessionRole !== 'main') {
+          return makeToolResult(
+            {
+              ok: false,
+              error: ctxRes.sessionRole === 'lamb' ? 'lamb_forbidden' : 'session_unbound',
+              message: 'Only bound primary sessions may submit receipts',
+            },
+            true,
+          );
+        }
+        const delParsed = DeliverySchema.safeParse(ctxRes.delivery);
+        const deliveryId = delParsed.success ? delParsed.data.id : binding.deliveryId;
+        if (deliveryId === undefined) {
+          return makeToolResult({ ok: false, error: 'session_unbound' }, true);
+        }
+        const res = await this.client.gateReceipt(
+          {
+            deliveryId,
+            outcome: parsed.data.outcome,
+            ...(parsed.data.obligationIds !== undefined
+              ? { obligationIds: parsed.data.obligationIds }
+              : {}),
+            ...(parsed.data.signalIds !== undefined ? { signalIds: parsed.data.signalIds } : {}),
+            note: parsed.data.note,
+          },
+          this.rpcTimeoutMs,
+        );
+        return makeToolResult(res);
+      }
+
+      case 'sheepdog_rules_read': {
+        const binding = this.resolveSessionBinding(meta);
+        if (!binding.isBound) {
+          return makeToolResult(
+            {
+              ok: false,
+              error: 'session_unbound',
+              message: 'Session is unbound; rules acknowledgement requires a bound session',
+            },
+            true,
+          );
+        }
+        const parsed = RulesReadArgsSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: parsed.error.issues[0]?.message },
+            true,
+          );
+        }
+        const receiptDeliveryId = binding.deliveryId ?? parsed.data.deliveryId;
+        const ctxRes = await this.client.queryContext(
+          {
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+            ...(receiptDeliveryId !== undefined ? { deliveryId: receiptDeliveryId } : {}),
+          },
+          this.rpcTimeoutMs,
+        );
+        if (ctxRes.stopped) {
+          return makeToolResult(
+            { ok: false, error: 'item_stopped', message: 'Item is stopped; rules_read denied' },
+            true,
+          );
+        }
+        if (ctxRes.sessionRole !== 'main') {
+          return makeToolResult(
+            {
+              ok: false,
+              error: ctxRes.sessionRole === 'lamb' ? 'lamb_forbidden' : 'session_unbound',
+              message: 'Only bound primary sessions may acknowledge rules',
+            },
+            true,
+          );
+        }
+        const delParsed = DeliverySchema.safeParse(ctxRes.delivery);
+        if (!delParsed.success) {
+          return makeToolResult(
+            { ok: false, error: 'session_unbound', message: 'No active delivery to acknowledge rules' },
+            true,
+          );
+        }
+        const del = delParsed.data;
+        const policyVersion = ctxRes.policyVersion ?? 'unknown';
+        const alreadyAckedSameVersion =
+          ctxRes.rulesAcked || this.ackedVersionsByDelivery.get(del.id) === policyVersion;
+
+        if (!ctxRes.rulesAcked) {
+          const submitRes = await this.client.submit({
+            id: `mcp:ackRules:${del.id}:${policyVersion}:${String(del.rev)}`,
+            type: 'delivery.ackRules',
+            actor: this.options.partyId,
+            expectedRev: del.rev,
+            payload: { deliveryId: del.id, state: 'read' },
+          });
+          if ('outcome' in submitRes && submitRes.outcome === 'rejected') {
+            return makeToolResult(
+              { ok: false, error: submitRes.rejection.code, message: submitRes.rejection.message },
+              true,
+            );
+          }
+        }
+        this.ackedVersionsByDelivery.set(del.id, policyVersion);
+        const rules = alreadyAckedSameVersion
+          ? (this.options.compactRedlinesText ?? DEFAULT_COMPACT_REDLINES).slice(0, 1000)
+          : (this.options.rulesText ?? DEFAULT_RULES_TEXT);
+
+        return makeToolResult({
+          ok: true,
+          deliveryId: del.id,
+          policyVersion,
+          compact: alreadyAckedSameVersion,
+          rules,
+        });
+      }
+
+      case 'sheepdog_precedents': {
+        const parsed = PrecedentsArgsSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: parsed.error.issues[0]?.message },
+            true,
+          );
+        }
+        if (this.options.profile === undefined) {
+          return makeToolResult({ precedents: [] });
+        }
+        const tags: readonly RiskTag[] | undefined = parsed.data.tags;
+        const hits = matchPrecedents(
+          {
+            ...(tags !== undefined ? { tags } : {}),
+            ...(parsed.data.resources !== undefined ? { resources: parsed.data.resources } : {}),
+            ...(parsed.data.parties !== undefined ? { parties: parsed.data.parties } : {}),
+          },
+          this.options.profile,
+        );
+        return makeToolResult({ precedents: hits });
+      }
+
+      case 'sheepdog_say': {
+        const binding = this.resolveSessionBinding(meta);
+        if (!binding.isBound) {
+          return makeToolResult(
+            {
+              status: 'denied',
+              accepted: false,
+              reason: 'session_unbound',
+              guidance: 'Session is unbound; outbound messages are disabled in read-only mode.',
+            },
+            true,
+          );
+        }
+        const parsed = SayArgsSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return makeToolResult(
+            {
+              status: 'rejected',
+              accepted: false,
+              reason: parsed.error.issues[0]?.message ?? 'Invalid arguments',
+              guidance: 'Fix arguments and retry.',
+            },
+            true,
+          );
+        }
+        const p = parsed.data;
+        // Stable requestId reused across internal retries so daemon idempotency prevents duplicate sends (Fable R2 §3)
+        const requestId = randomUUID();
+        let lastErr: unknown;
+        for (let attempt = 0; attempt <= this.sayRetryAttempts; attempt += 1) {
+          try {
+            const res = await this.client.saySubmit(
+              {
+                requestId,
+                ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+                ...(binding.deliveryId !== undefined ? { deliveryId: binding.deliveryId } : {}),
+                kind: p.kind,
+                ...(p.summary !== undefined ? { summary: p.summary } : {}),
+                body: p.body,
+                audience: {
+                  channelKind: p.channelKind,
+                  ...(p.channelId !== undefined ? { channelId: p.channelId } : {}),
+                  ...(p.memberCount !== undefined ? { memberCount: p.memberCount } : {}),
+                  ...(p.hasExternalOrg !== undefined ? { hasExternalOrg: p.hasExternalOrg } : {}),
+                },
+                ...(p.commitsForOwner !== undefined ? { commitsForOwner: p.commitsForOwner } : {}),
+                ...(p.options !== undefined ? { options: p.options } : {}),
+                ...(p.risk !== undefined ? { risk: p.risk } : {}),
+                ...(p.rollback !== undefined ? { rollback: p.rollback } : {}),
+                ...(p.floor !== undefined ? { floor: p.floor } : {}),
+              },
+              this.rpcTimeoutMs,
+            );
+            return makeToolResult(res, !res.accepted);
+          } catch (err: unknown) {
+            if (err instanceof SheepdogRpcError) {
+              throw err;
+            }
+            lastErr = err;
+          }
+        }
+        return makeToolResult(
+          {
+            status: 'denied',
+            accepted: false,
+            reason: `Daemon unavailable after retries: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+            guidance: 'Daemon was unreachable; verify status before retrying.',
+          },
+          true,
+        );
+      }
+
+      default:
+        return makeToolResult({ ok: false, error: `Unknown tool '${toolName}'` }, true);
+    }
+  }
+
+  /**
+   * Attaches newline-delimited JSON-RPC 2.0 stdio transport (MCP 2025-06-18).
+   */
+  attachStdio(input: Readable, output: Writable): { readonly done: Promise<void> } {
+    let buffer = '';
+    let chain: Promise<void> = Promise.resolve();
+
+    const done = new Promise<void>((resolveDone) => {
+      input.on('data', (chunk: Buffer | string) => {
+        buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        while (true) {
+          const nl = buffer.indexOf('\n');
+          if (nl < 0) break;
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (line.length === 0) continue;
+          chain = chain.then(async () => {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(line);
+            } catch {
+              output.write(
+                `${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })}\n`,
+              );
+              return;
+            }
+            const resp = await this.handleJsonRpcMessage(parsed);
+            if (resp !== null) {
+              output.write(`${JSON.stringify(resp)}\n`);
+            }
+          });
+        }
+      });
+
+      input.once('end', () => {
+        void chain.finally(() => resolveDone());
+      });
+      input.once('error', () => {
+        void chain.finally(() => resolveDone());
+      });
+    });
+
+    return { done };
+  }
+}

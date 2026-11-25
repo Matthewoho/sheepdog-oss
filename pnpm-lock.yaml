@@ -54,6 +54,64 @@ importers:
         specifier: ^3.24.0
         version: 3.25.76
 
+  packages/delivery:
+    dependencies:
+      '@sheepdog/client':
+        specifier: workspace:*
+        version: link:../client
+      '@sheepdog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@sheepdog/profile':
+        specifier: workspace:*
+        version: link:../profile
+
+  packages/gate:
+    dependencies:
+      '@sheepdog/client':
+        specifier: workspace:*
+        version: link:../client
+      '@sheepdog/daemon':
+        specifier: workspace:*
+        version: link:../daemon
+      '@sheepdog/delivery':
+        specifier: workspace:*
+        version: link:../delivery
+      '@sheepdog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@sheepdog/policy':
+        specifier: workspace:*
+        version: link:../policy
+      '@sheepdog/profile':
+        specifier: workspace:*
+        version: link:../profile
+      zod:
+        specifier: ^3.24.0
+        version: 3.25.76
+    devDependencies:
+      '@sheepdog/store':
+        specifier: workspace:*
+        version: link:../store
+
+  packages/hooks:
+    dependencies:
+      '@sheepdog/client':
+        specifier: workspace:*
+        version: link:../client
+      '@sheepdog/delivery':
+        specifier: workspace:*
+        version: link:../delivery
+      '@sheepdog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@sheepdog/policy':
+        specifier: workspace:*
+        version: link:../policy
+      '@sheepdog/profile':
+        specifier: workspace:*
+        version: link:../profile
+
   packages/intake:
     dependencies:
       '@sheepdog/client':
@@ -68,6 +126,24 @@ importers:
 
   packages/kernel:
     dependencies:
+      zod:
+        specifier: ^3.24.0
+        version: 3.25.76
+
+  packages/mcp:
+    dependencies:
+      '@sheepdog/client':
+        specifier: workspace:*
+        version: link:../client
+      '@sheepdog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@sheepdog/policy':
+        specifier: workspace:*
+        version: link:../policy
+      '@sheepdog/profile':
+        specifier: workspace:*
+        version: link:../profile
       zod:
         specifier: ^3.24.0
         version: 3.25.76

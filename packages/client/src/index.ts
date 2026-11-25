@@ -13,6 +13,7 @@ export {
   type ConnectOptions,
   type SubmittedCommandInput,
 } from './connection.js';
+export { parseManagedEnv, type ManagedEnvContext } from './managed-env.js';
 export { NdjsonLineReader, extractRequestIdFromHead, type NdjsonFrame } from './ndjson.js';
 export * from './protocol.js';
 export {

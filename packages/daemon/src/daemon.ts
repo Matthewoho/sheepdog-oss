@@ -83,6 +83,44 @@ export interface PersistenceHooks extends StorePersistenceHooks {
   readonly onAfterEventCommitBeforeBodyDelete?: () => void;
 }
 
+export interface DaemonExtensionContext {
+  readonly dataDir: string;
+  readonly clock: () => number;
+  readonly logger: JsonLogger;
+  getState(): State;
+  getSeq(): number;
+  getCommandRecord(commandId: string): StoredCommandRecord | undefined;
+  readSignalBody(
+    signalId: string,
+    rev?: number,
+  ): { readonly body: string; readonly rev: number } | undefined;
+  submitInternal(input: {
+    readonly id: string;
+    readonly type: string;
+    readonly actor: string;
+    readonly expectedRev?: number;
+    readonly payload: unknown;
+    readonly principal: string;
+  }): Promise<SubmitResult>;
+}
+
+export type DaemonExtensionRpcResponse =
+  | { readonly ok: true; readonly result: unknown }
+  | { readonly ok: false; readonly code: IpcErrorCode; readonly message: string };
+
+export interface DaemonRpcExtension {
+  readonly methods: readonly string[];
+  onStartup?(ctx: DaemonExtensionContext): Promise<void> | void;
+  handleMethod(
+    method: string,
+    rawParams: unknown,
+    principal: string,
+    ctx: DaemonExtensionContext,
+  ): Promise<DaemonExtensionRpcResponse>;
+  onCommittedEvents?(events: readonly Event[], ctx: DaemonExtensionContext): void;
+  onShutdown?(): Promise<void> | void;
+}
+
 export interface DaemonOptions {
   readonly dataDir: string;
   readonly clock?: () => number;
@@ -96,6 +134,7 @@ export interface DaemonOptions {
   readonly signal?: AbortSignal;
   readonly maxConsecutiveStorageFailures?: number;
   readonly hooks?: PersistenceHooks;
+  readonly rpcExtensions?: readonly DaemonRpcExtension[];
   readonly logSink?: (line: string) => void;
   readonly onFatalExit?: (code: number) => void;
 }
@@ -319,6 +358,32 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
   const startupBusyTimeoutMs = options.startupBusyTimeoutMs ?? 10_000;
   const prolongedLockErrorMs = options.prolongedLockErrorMs ?? 5_000;
   const hooks = options.hooks;
+  const rpcExtensions = options.rpcExtensions ?? [];
+  const BUILTIN_METHODS = new Set([
+    'health',
+    'hello',
+    'submit',
+    'command.result',
+    'events.read',
+    'query.item',
+    'query.obligation',
+    'query.state',
+    'signal.ingest',
+    'signal.get',
+    'signal.body',
+  ]);
+  const extensionByMethod = new Map<string, DaemonRpcExtension>();
+  for (const ext of rpcExtensions) {
+    for (const m of ext.methods) {
+      if (BUILTIN_METHODS.has(m)) {
+        throw new Error(`RPC extension cannot override built-in method '${m}'`);
+      }
+      if (extensionByMethod.has(m)) {
+        throw new Error(`Duplicate RPC extension registration for method '${m}'`);
+      }
+      extensionByMethod.set(m, ext);
+    }
+  }
 
   const logger: JsonLogger = createStderrLogger({
     clock,
@@ -872,9 +937,82 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
       seq = storedRecord.lastSeq ?? seq;
       eventsSinceSnapshot += decisionEvents.length;
       if (decisionEvents.length > 0) {
+        for (const ext of rpcExtensions) {
+          try {
+            ext.onCommittedEvents?.(decisionEvents, extensionCtx);
+          } catch (err) {
+            logger.error('rpc_extension_on_committed_failed', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
         wakeEventWaiters();
       }
       return { ok: true };
+    };
+
+    const extensionCtx: DaemonExtensionContext = {
+      dataDir,
+      clock,
+      logger,
+      getState: () => state,
+      getSeq: () => seq,
+      getCommandRecord: (commandId: string) => store?.getCommand(commandId),
+      readSignalBody: (signalId: string, rev?: number) => {
+        const sig = getSignal(state, signalId);
+        if (sig === undefined || !isSignalBodyAvailable(state, signalId)) {
+          return undefined;
+        }
+        const targetRev = rev ?? sig.rev;
+        if (targetRev < 1 || targetRev > sig.rev || bodiesStore === null) {
+          return undefined;
+        }
+        const stored = bodiesStore.getBody(signalId, targetRev);
+        if (stored !== undefined) {
+          return { body: stored.body, rev: stored.rev };
+        }
+        if (targetRev === sig.rev && sig.bodyHash === EMPTY_BODY_SHA256) {
+          return { body: '', rev: targetRev };
+        }
+        return undefined;
+      },
+      submitInternal: async (input) => {
+        const envelopeObj: SubmittedCommandEnvelope = {
+          id: input.id,
+          type: input.type,
+          actor: input.actor,
+          ...(input.expectedRev !== undefined ? { expectedRev: input.expectedRev } : {}),
+          payload: input.payload,
+        };
+        const rawBytes = Buffer.from(JSON.stringify(envelopeObj), 'utf8');
+        const outcome = await runExclusive(async () => {
+          const res = await executeAndPersistCommand({
+            envelope: envelopeObj,
+            rawCommandBytes: rawBytes,
+            principal: input.principal,
+          });
+          if (res.kind === 'ok' && res.newlyCommitted) {
+            maybeWritePeriodicSnapshot();
+          }
+          return res;
+        });
+        if (outcome.kind === 'ok') {
+          if (outcome.postCommitBodyWait !== undefined) {
+            await outcome.postCommitBodyWait;
+          }
+          return outcome.result;
+        }
+        if (outcome.kind === 'rpc_error') {
+          throw new Error(`Internal submit RPC error (${outcome.code}): ${outcome.message}`);
+        }
+        if (outcome.kind === 'storage_error') {
+          if (consecutiveStorageFailures >= maxConsecutiveStorageFailures) {
+            triggerFatalExit(1);
+          }
+          throw new Error(`Internal submit storage error: ${outcome.message}`);
+        }
+        throw new Error(`Internal submit fatal evolve error: ${outcome.message}`);
+      },
     };
 
     const executeAndPersistCommand = async (input: {
@@ -2134,6 +2272,32 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         }
 
         default: {
+          const ext = extensionByMethod.get(method);
+          if (ext !== undefined) {
+            try {
+              const extResp = await ext.handleMethod(method, rawParams, livePrincipal, extensionCtx);
+              if (extResp.ok) {
+                sendResponse(socket, reqId, { ok: true, result: extResp.result });
+              } else {
+                sendResponse(socket, reqId, {
+                  ok: false,
+                  code: extResp.code,
+                  message: extResp.message,
+                });
+              }
+            } catch (err: unknown) {
+              logger.error('rpc_extension_handler_failed', {
+                method,
+                error: err instanceof Error ? err.message : String(err),
+              });
+              sendResponse(socket, reqId, {
+                ok: false,
+                code: 'internal',
+                message: 'Internal extension error',
+              });
+            }
+            return;
+          }
           sendResponse(socket, reqId, {
             ok: false,
             code: 'bad_request',
@@ -2219,6 +2383,10 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         activeSockets.delete(socket);
       });
     });
+
+    for (const ext of rpcExtensions) {
+      await ext.onStartup?.(extensionCtx);
+    }
 
     await new Promise<void>((resolveListen, rejectListen) => {
       if (server === null) {
@@ -2323,6 +2491,15 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         }
 
         try {
+          for (const ext of rpcExtensions) {
+            try {
+              await ext.onShutdown?.();
+            } catch (err) {
+              logger.error('rpc_extension_shutdown_failed', {
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
           if (bodiesStore !== null) {
             try {
               bodiesStore.close();

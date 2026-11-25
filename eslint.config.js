@@ -121,13 +121,13 @@ export default tseslint.config(
         },
         {
           selector:
-            "MemberExpression[computed=true][object.property.name=/^(parties|items|obligations|grants|signals)$/]",
+            "MemberExpression[computed=true][object.property.name=/^(parties|items|obligations|grants|signals|deliveries)$/]",
           message:
             'Direct bracket indexing on ID tables is forbidden; use unified accessors from records.ts.',
         },
         {
           selector:
-            "MemberExpression[computed=true][object.name=/^(parties|items|obligations|grants|signals)$/]",
+            "MemberExpression[computed=true][object.name=/^(parties|items|obligations|grants|signals|deliveries)$/]",
           message:
             'Direct bracket indexing on ID tables is forbidden; use unified accessors from records.ts.',
         },
@@ -239,8 +239,9 @@ export default tseslint.config(
       'packages/profile/src/**/*.ts',
       'packages/policy/src/**/*.ts',
       'packages/triage/src/**/*.ts',
+      'packages/delivery/src/**/*.ts',
     ],
-    ignores: ['packages/profile/src/loader/**/*.ts'],
+    ignores: ['packages/profile/src/loader/**/*.ts', 'packages/delivery/src/runner/**/*.ts'],
     rules: {
       'no-restricted-globals': [
         'error',
@@ -398,6 +399,95 @@ export default tseslint.config(
                 '@sheepdog/policy*',
               ],
               message: '@sheepdog/triage must be pure and cannot depend on shell, policy, node:*, or runtime packages.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/delivery/src/**/*.ts'],
+    ignores: ['packages/delivery/src/runner/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                'node:*',
+                'zod',
+                'yaml',
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/client*',
+                '@sheepdog/intake*',
+                '@sheepdog/gate*',
+                '@sheepdog/hooks*',
+                '@sheepdog/mcp*',
+                '@sheepdog/host-*',
+              ],
+              message: '@sheepdog/delivery pure root must not import node:*, zod, yaml, or runtime packages.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/hooks/src/hot-path.ts', 'packages/hooks/src/bin/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['zod', 'yaml', '@sheepdog/*'],
+              message: '@sheepdog/hooks hot path must not statically import zod, yaml, or any @sheepdog/* package.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/hooks/src/**/*.ts', 'packages/mcp/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/gate*',
+                '@sheepdog/host-*',
+              ],
+              message: '@sheepdog/hooks and @sheepdog/mcp must not depend on store, daemon, gate, or host plugins.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/host-*/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '@sheepdog/client*',
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/gate*',
+                '@sheepdog/hooks*',
+                '@sheepdog/mcp*',
+              ],
+              message: 'Host plugins must not depend on client, store, daemon, gate, hooks, or mcp.',
             },
           ],
         },

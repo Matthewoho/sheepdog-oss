@@ -23,6 +23,7 @@ import {
   getObligationLayer,
   getOpenObligationIdsForItem,
 } from './state.js';
+import { isNonTerminalDelivery } from './delivery.js';
 
 export function itemProgress(state: State, itemId: ItemId): ItemProgress {
   const item = getById(state.items, itemId);
@@ -446,6 +447,127 @@ export function handleItemReopen(
   return ok([
     {
       type: 'item.reopened',
+      v: 1,
+      at: cmd.at,
+      causedBy: cmd.id,
+      actor: cmd.actor,
+      payload: { itemId: item.id },
+    },
+  ]);
+}
+
+export function handleItemStop(
+  state: State,
+  cmd: Extract<Command, { type: 'item.stop' }>,
+): Decision {
+  const actorMissing = checkActorExists(state, cmd.actor);
+  if (actorMissing !== null) {
+    return { ok: false, rejection: actorMissing };
+  }
+
+  const item = getById(state.items, cmd.payload.itemId);
+  if (item === undefined) {
+    return reject('not_found', `Item '${cmd.payload.itemId}' does not exist`);
+  }
+
+  if (cmd.actor !== 'system' && !hasRole(state, cmd.actor, 'owner')) {
+    return reject('forbidden', "Only 'system' or an 'owner' may stop an item");
+  }
+
+  const stale = checkExpectedRev(cmd.expectedRev, item.rev, `Item '${item.id}'`);
+  if (stale !== null) {
+    return { ok: false, rejection: stale };
+  }
+
+  if (item.status !== 'open') {
+    return reject('invalid_state', `Cannot stop closed item '${item.id}'`);
+  }
+
+  if (item.stop !== undefined) {
+    return reject('invalid_state', `Item '${item.id}' is already stopped`);
+  }
+
+  if (
+    cmd.payload.causeSignalId !== undefined &&
+    !hasId(state.signals, cmd.payload.causeSignalId)
+  ) {
+    return reject('not_found', `Cause signal '${cmd.payload.causeSignalId}' does not exist`, {
+      causeSignalId: cmd.payload.causeSignalId,
+    });
+  }
+
+  const events: Event[] = [
+    {
+      type: 'item.stopped',
+      v: 1,
+      at: cmd.at,
+      causedBy: cmd.id,
+      actor: cmd.actor,
+      payload: {
+        itemId: item.id,
+        reasonCode: cmd.payload.reasonCode,
+        ...(cmd.payload.causeSignalId !== undefined
+          ? { causeSignalId: cmd.payload.causeSignalId }
+          : {}),
+      },
+    },
+  ];
+
+  const openDeliveries = valuesOf(state.deliveries)
+    .filter((d) => d.itemId === item.id && isNonTerminalDelivery(d))
+    .sort((a, b) => compareIds(a.id, b.id));
+
+  for (const d of openDeliveries) {
+    events.push({
+      type: 'delivery.cancelled',
+      v: 1,
+      at: cmd.at,
+      causedBy: cmd.id,
+      actor: cmd.actor,
+      payload: {
+        deliveryId: d.id,
+        reasonCode: 'item_stopped',
+      },
+    });
+  }
+
+  return ok(events);
+}
+
+export function handleItemResume(
+  state: State,
+  cmd: Extract<Command, { type: 'item.resume' }>,
+): Decision {
+  const actorMissing = checkActorExists(state, cmd.actor);
+  if (actorMissing !== null) {
+    return { ok: false, rejection: actorMissing };
+  }
+
+  const item = getById(state.items, cmd.payload.itemId);
+  if (item === undefined) {
+    return reject('not_found', `Item '${cmd.payload.itemId}' does not exist`);
+  }
+
+  if (cmd.actor !== 'system' && !hasRole(state, cmd.actor, 'owner')) {
+    return reject('forbidden', "Only 'system' or an 'owner' may resume an item");
+  }
+
+  const stale = checkExpectedRev(cmd.expectedRev, item.rev, `Item '${item.id}'`);
+  if (stale !== null) {
+    return { ok: false, rejection: stale };
+  }
+
+  if (item.status !== 'open') {
+    return reject('invalid_state', `Cannot resume closed item '${item.id}'`);
+  }
+
+  if (item.stop === undefined) {
+    return reject('invalid_state', `Item '${item.id}' is not stopped`);
+  }
+
+  return ok([
+    {
+      type: 'item.resumed',
       v: 1,
       at: cmd.at,
       causedBy: cmd.id,

@@ -13,8 +13,11 @@ export {
 } from './bodies-store.js';
 export {
   startDaemon,
+  type DaemonExtensionContext,
+  type DaemonExtensionRpcResponse,
   type DaemonHandle,
   type DaemonOptions,
+  type DaemonRpcExtension,
   type PersistenceHooks,
 } from './daemon.js';
 export { deepEqualUnknown } from './deep-equal.js';

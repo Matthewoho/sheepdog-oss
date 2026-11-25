@@ -4,7 +4,9 @@ import {
   isExemptDevicePath,
   isNetworkDevicePath,
   matchProtectedPaths,
+  matchesSelfProtectionRoot,
   normalizeLexicalPath,
+  resolveLexicalAgainstCwd,
   resolveTrustedWorkspaceRef,
 } from './paths.js';
 import { classifyCommandIntent } from './shell-classifier.js';
@@ -32,6 +34,20 @@ export function classifyFileAccessIntent(
   const diagnostics: ClassificationDiagnostic[] = [];
   const tags = new Set<RiskTag>();
 
+  const selfProtRoots = ctx.selfProtection?.protectedRoots;
+  let selfProtectionHit = matchesSelfProtectionRoot(rawPath, selfProtRoots, ctx.cwd);
+  for (const rp of ctx.realPaths ?? []) {
+    if (matchesSelfProtectionRoot(rp, selfProtRoots, ctx.cwd)) {
+      selfProtectionHit = true;
+    }
+  }
+  if (selfProtectionHit) {
+    diagnostics.push({
+      code: 'self_protection_hit',
+      message: `File ${mode} '${rawPath}' hits sheepdog self-protection boundary`,
+    });
+  }
+
   if (isNetworkDevicePath(rawPath)) {
     diagnostics.push({
       code: 'dynamic_eval',
@@ -46,6 +62,9 @@ export function classifyFileAccessIntent(
           ...(ctx.itemIdProvenance !== undefined
             ? { itemIdProvenance: ctx.itemIdProvenance }
             : {}),
+          ...(ctx.deliveryId !== undefined ? { deliveryId: ctx.deliveryId } : {}),
+          ...(ctx.sessionRole !== undefined ? { sessionRole: ctx.sessionRole } : {}),
+          ...(selfProtectionHit ? { hardDeny: 'self_protection' as const } : {}),
           kind: 'do',
           resolution: 'unparsed',
           tags: [],
@@ -57,18 +76,25 @@ export function classifyFileAccessIntent(
     };
   }
 
+  const allPathForms = [
+    rawPath,
+    resolveLexicalAgainstCwd(rawPath, ctx.cwd),
+    ...(ctx.realPaths ?? []),
+  ];
   if (!isExemptDevicePath(rawPath)) {
-    const hits = matchProtectedPaths(rawPath, mode, profile.data.lexicon.protectedPaths);
-    for (const hit of hits) {
-      for (const t of hit.tags) tags.add(t);
-      diagnostics.push({
-        code: 'protected_path_hit',
-        message: `File ${mode} '${rawPath}' hit protected path rule '${hit.ruleId}'`,
-      });
+    for (const candidatePath of allPathForms) {
+      const hits = matchProtectedPaths(candidatePath, mode, profile.data.lexicon.protectedPaths);
+      for (const hit of hits) {
+        for (const t of hit.tags) tags.add(t);
+        diagnostics.push({
+          code: 'protected_path_hit',
+          message: `File ${mode} '${candidatePath}' hit protected path rule '${hit.ruleId}'`,
+        });
+      }
     }
   }
 
-  const normPath = normalizeLexicalPath(rawPath);
+  const normPath = normalizeLexicalPath(resolveLexicalAgainstCwd(rawPath, ctx.cwd));
   // Check if path matches a declared ResourceDefinition pathPrefix
   let matchedResourceId: string | undefined;
   for (const res of profile.data.lexicon.resources) {
@@ -101,6 +127,9 @@ export function classifyFileAccessIntent(
         ...(ctx.itemIdProvenance !== undefined
           ? { itemIdProvenance: ctx.itemIdProvenance }
           : {}),
+        ...(ctx.deliveryId !== undefined ? { deliveryId: ctx.deliveryId } : {}),
+        ...(ctx.sessionRole !== undefined ? { sessionRole: ctx.sessionRole } : {}),
+        ...(selfProtectionHit ? { hardDeny: 'self_protection' as const } : {}),
         kind: 'do',
         resolution: 'parsed',
         tags: sortedTags,
@@ -150,6 +179,8 @@ export function classifyToolCall(
             ...(ctx.itemIdProvenance !== undefined
               ? { itemIdProvenance: ctx.itemIdProvenance }
               : {}),
+            ...(ctx.deliveryId !== undefined ? { deliveryId: ctx.deliveryId } : {}),
+            ...(ctx.sessionRole !== undefined ? { sessionRole: ctx.sessionRole } : {}),
             kind: 'do',
             resolution: 'parsed',
             tags,
@@ -171,6 +202,8 @@ export function classifyToolCall(
             ...(ctx.itemIdProvenance !== undefined
               ? { itemIdProvenance: ctx.itemIdProvenance }
               : {}),
+            ...(ctx.deliveryId !== undefined ? { deliveryId: ctx.deliveryId } : {}),
+            ...(ctx.sessionRole !== undefined ? { sessionRole: ctx.sessionRole } : {}),
             kind: 'do',
             resolution: 'unparsed',
             tags: [],
@@ -275,6 +308,8 @@ export function classifyMessageIntent(input: MessageIntentInput): Intent {
     ...(input.itemIdProvenance !== undefined
       ? { itemIdProvenance: input.itemIdProvenance }
       : {}),
+    ...(input.deliveryId !== undefined ? { deliveryId: input.deliveryId } : {}),
+    ...(input.sessionRole !== undefined ? { sessionRole: input.sessionRole } : {}),
     kind: 'say',
     resolution: 'parsed',
     tags,

@@ -13,6 +13,7 @@ import {
   initialState,
   isSignalBodyAvailable,
   itemProgress,
+  listDeliveries,
   listGrants,
   listItems,
   listObligations,
@@ -959,6 +960,228 @@ function synthesizeCommand(
           ruleId: 'prop:inbox',
           items: [],
           facts: { tickets: [], guards: [] },
+        },
+      };
+    }
+
+    case 'item.stop': {
+      const target = pick(openItems, seed.a);
+      if (target === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'item.open' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'item.stop',
+        actor: 'system',
+        expectedRev: badRev(target.rev),
+        at: baseAt,
+        payload: { itemId: target.id, reasonCode: 'owner_stop' },
+      };
+    }
+
+    case 'item.resume': {
+      const stopped = openItems.filter((it) => it.stop !== undefined);
+      const target = pick(stopped, seed.a) ?? pick(openItems, seed.a);
+      if (target === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'item.open' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'item.resume',
+        actor: 'system',
+        expectedRev: badRev(target.rev),
+        at: baseAt,
+        payload: { itemId: target.id },
+      };
+    }
+
+    case 'delivery.plan': {
+      const targetParty = pick(nonExternals, seed.a);
+      if (targetParty === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'party.register' }, stepIndex, usedCommandIds);
+      }
+      const item = pick(openItems, seed.b);
+      return {
+        id,
+        type: 'delivery.plan',
+        actor: 'system',
+        at: baseAt,
+        payload: {
+          deliveryId: `del-${String(stepIndex)}`,
+          targetParty,
+          ...(item !== undefined && seed.flag ? { itemId: item.id } : {}),
+          priority: seed.flag ? 'owner_urgent' : 'normal',
+          receiptRequired: seed.a % 2 === 0,
+        },
+      };
+    }
+
+    case 'delivery.dispatch': {
+      const d = pick(listDeliveries(state), seed.a);
+      if (d === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'delivery.plan' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'delivery.dispatch',
+        actor: 'system',
+        at: baseAt,
+        payload: {
+          deliveryId: d.id,
+          attempt: d.attempt + 1,
+          payloadHash: 'a'.repeat(64),
+          payloadBytes: 64,
+          mode: 'turn',
+        },
+      };
+    }
+
+    case 'delivery.start': {
+      const d = pick(listDeliveries(state), seed.a);
+      if (d === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'delivery.plan' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'delivery.start',
+        actor: 'system',
+        at: baseAt,
+        payload: {
+          deliveryId: d.id,
+          hostSessionRef: `sess-${String(stepIndex)}`,
+          evidenceKind: 'host_ack',
+        },
+      };
+    }
+
+    case 'delivery.verify': {
+      const d = pick(listDeliveries(state), seed.a);
+      if (d === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'delivery.plan' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'delivery.verify',
+        actor: 'system',
+        at: baseAt,
+        payload: {
+          deliveryId: d.id,
+          result: seed.flag ? 'present' : 'absent',
+          ...(seed.flag ? { hostSessionRef: d.hostSessionRef ?? `sess-${String(stepIndex)}` } : {}),
+        },
+      };
+    }
+
+    case 'delivery.report': {
+      const d = pick(listDeliveries(state), seed.a);
+      if (d === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'delivery.plan' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'delivery.report',
+        actor: d.targetParty,
+        expectedRev: badRev(d.rev),
+        at: baseAt,
+        payload: {
+          deliveryId: d.id,
+          outcome: 'done',
+          noteHash: 'b'.repeat(64),
+        },
+      };
+    }
+
+    case 'delivery.ackRules': {
+      const d = pick(listDeliveries(state), seed.a);
+      if (d === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'delivery.plan' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'delivery.ackRules',
+        actor: seed.flag ? d.targetParty : 'system',
+        ...(seed.flag ? { expectedRev: badRev(d.rev) } : {}),
+        at: baseAt,
+        payload: {
+          deliveryId: d.id,
+          state: seed.flag ? 'read' : 'stale',
+        },
+      };
+    }
+
+    case 'delivery.finish': {
+      const d = pick(listDeliveries(state), seed.a);
+      if (d === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'delivery.plan' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'delivery.finish',
+        actor: 'system',
+        at: baseAt,
+        payload: {
+          deliveryId: d.id,
+          finishKind: 'completed',
+        },
+      };
+    }
+
+    case 'delivery.fail': {
+      const d = pick(listDeliveries(state), seed.a);
+      if (d === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'delivery.plan' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'delivery.fail',
+        actor: 'system',
+        at: baseAt,
+        payload: {
+          deliveryId: d.id,
+          failCode: 'protocol_error',
+        },
+      };
+    }
+
+    case 'delivery.cancel': {
+      const d = pick(listDeliveries(state), seed.a);
+      if (d === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'delivery.plan' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'delivery.cancel',
+        actor: 'system',
+        at: baseAt,
+        payload: {
+          deliveryId: d.id,
+          reasonCode: 'runner_abort',
+        },
+      };
+    }
+
+    case 'intent.attest': {
+      const targetActor = pick(nonExternals, seed.a) ?? pick(partyIds, seed.a);
+      if (targetActor === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'party.register' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'intent.attest',
+        actor: targetActor,
+        at: baseAt,
+        payload: {
+          intent: {
+            intentId: `att-${String(stepIndex)}`,
+            actor: targetActor,
+            kind: 'do',
+            resolution: 'parsed',
+            tags: [],
+            enforcement: 'pre_hook',
+          },
+          snapshotSeq: 0,
+          decision: 'allow',
+          offlineReason: 'snapshot_valid',
         },
       };
     }

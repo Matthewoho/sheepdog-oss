@@ -1,7 +1,19 @@
 import { handleClockTick } from './clock.js';
 import {
+  handleDeliveryAckRules,
+  handleDeliveryCancel,
+  handleDeliveryDispatch,
+  handleDeliveryFail,
+  handleDeliveryFinish,
+  handleDeliveryPlan,
+  handleDeliveryReport,
+  handleDeliveryStart,
+  handleDeliveryVerify,
+} from './delivery.js';
+import {
   handleGrantIssue,
   handleGrantRevoke,
+  handleIntentAttest,
   handleIntentJudge,
   handleIntentJudgeBatch,
 } from './grant-intent.js';
@@ -13,6 +25,8 @@ import {
   handleItemOpen,
   handleItemPin,
   handleItemReopen,
+  handleItemResume,
+  handleItemStop,
   handleItemUnpin,
 } from './item.js';
 import {
@@ -107,6 +121,12 @@ export function decide(state: State, command: Command): Decision {
     case 'item.reopen':
       return handleItemReopen(state, policy, cmd);
 
+    case 'item.stop':
+      return handleItemStop(state, cmd);
+
+    case 'item.resume':
+      return handleItemResume(state, cmd);
+
     case 'obligation.create':
       return handleObligationCreate(state, policy, cmd);
 
@@ -154,6 +174,36 @@ export function decide(state: State, command: Command): Decision {
 
     case 'signal.triage':
       return handleSignalTriage(state, policy, cmd);
+
+    case 'delivery.plan':
+      return handleDeliveryPlan(state, cmd);
+
+    case 'delivery.dispatch':
+      return handleDeliveryDispatch(state, cmd);
+
+    case 'delivery.start':
+      return handleDeliveryStart(state, policy, cmd);
+
+    case 'delivery.verify':
+      return handleDeliveryVerify(state, cmd);
+
+    case 'delivery.report':
+      return handleDeliveryReport(state, cmd);
+
+    case 'delivery.ackRules':
+      return handleDeliveryAckRules(state, policy, cmd);
+
+    case 'delivery.finish':
+      return handleDeliveryFinish(state, cmd);
+
+    case 'delivery.fail':
+      return handleDeliveryFail(state, cmd);
+
+    case 'delivery.cancel':
+      return handleDeliveryCancel(state, cmd);
+
+    case 'intent.attest':
+      return handleIntentAttest(state, policy, cmd);
 
     default:
       return assertNever(cmd);

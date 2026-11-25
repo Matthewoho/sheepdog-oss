@@ -217,3 +217,52 @@ export function resolveTrustedWorkspaceRef(
   }
   return undefined;
 }
+
+/**
+ * Resolves a lexical path against `cwd` when relative, preserving absolute and `~/` paths.
+ */
+export function resolveLexicalAgainstCwd(rawPath: string, cwd?: string): string {
+  const unified = rawPath.replace(/\\/g, '/');
+  if (unified.startsWith('/') || unified === '~' || unified.startsWith('~/')) {
+    return normalizeLexicalPath(unified);
+  }
+  if (cwd !== undefined && cwd.length > 0) {
+    return normalizeLexicalPath(`${cwd.replace(/\\/g, '/')}/${unified}`);
+  }
+  return normalizeLexicalPath(unified);
+}
+
+/**
+ * Un-overridable self-protection check: returns true if `rawPath` (or any of its
+ * home-expanded forms, optionally resolved against `cwd`) equals or sits beneath
+ * any configured protected root directory/file.
+ */
+export function matchesSelfProtectionRoot(
+  rawPath: string,
+  protectedRoots: readonly string[] | undefined,
+  cwd?: string,
+): boolean {
+  if (rawPath.length === 0 || protectedRoots === undefined || protectedRoots.length === 0) {
+    return false;
+  }
+  const resolved = resolveLexicalAgainstCwd(rawPath, cwd);
+  const pathCands = expandPathCandidates(resolved);
+  for (const root of protectedRoots) {
+    if (root.trim().length === 0) {
+      continue;
+    }
+    const normRoot = normalizeLexicalPath(root);
+    if (normRoot.length === 0 || normRoot === '/' || normRoot === '~') {
+      continue;
+    }
+    const rootCands = expandPathCandidates(normRoot);
+    for (const pc of pathCands) {
+      for (const rc of rootCands) {
+        if (pc === rc || pc.startsWith(`${rc}/`)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
