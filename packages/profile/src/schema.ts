@@ -127,6 +127,7 @@ export const InertProgramRuleSchema = z
     subcommands: uniqueStringArray(BoundedStringSchema).optional(),
     disqualifyingFlags: uniqueStringArray(BoundedStringSchema).optional(),
     valueTakingShortFlags: uniqueStringArray(BoundedStringSchema).optional(),
+    maxPositionals: z.number().int().min(0).optional(),
   })
   .strict();
 
@@ -144,6 +145,7 @@ export const CommandRuleSchema = z
     id: RuleIdSchema,
     program: BoundedStringSchema,
     subcommands: z.array(BoundedStringSchema).optional(),
+    anySubcommand: uniqueStringArray(BoundedStringSchema).optional(),
     requiredFlags: uniqueStringArray(BoundedStringSchema).optional(),
     anyFlags: uniqueStringArray(BoundedStringSchema).optional(),
     argPrefixMatches: uniqueStringArray(BoundedStringSchema).optional(),
@@ -356,6 +358,7 @@ export const RoutingConfigSchema = z
   .object({
     ignoredChannels: uniqueStringArray(NonEmptyStringSchema),
     selfBotSenderRefs: uniqueStringArray(NonEmptyStringSchema),
+    selfBotSenders: z.array(SenderRefBindingSchema).optional(),
     botLoopGuard: BotLoopGuardSchema,
     coalesce: CoalesceConfigSchema,
     inboundGuards: z.array(InboundGuardRuleSchema),
@@ -566,9 +569,7 @@ export const ProfilePackLayerSchema = z
       .object({
         parties: uniqueStringArray(RuleIdSchema).optional(),
         resources: uniqueStringArray(RuleIdSchema).optional(),
-        protectedPaths: uniqueStringArray(RuleIdSchema).optional(),
         inertPrograms: uniqueStringArray(RuleIdSchema).optional(),
-        commandRules: uniqueStringArray(RuleIdSchema).optional(),
         ticketTemplates: uniqueStringArray(RuleIdSchema).optional(),
         inboundGuards: uniqueStringArray(RuleIdSchema).optional(),
         ownerCommands: uniqueStringArray(RuleIdSchema).optional(),
@@ -596,6 +597,7 @@ export const ProfilePackLayerSchema = z
       .object({
         ignoredChannels: uniqueStringArray(NonEmptyStringSchema).optional(),
         selfBotSenderRefs: uniqueStringArray(NonEmptyStringSchema).optional(),
+        selfBotSenders: z.array(SenderRefBindingSchema).optional(),
         botLoopGuard: BotLoopGuardSchema.optional(),
         coalesce: CoalesceConfigSchema.optional(),
         inboundGuards: z.array(InboundGuardRuleSchema).optional(),

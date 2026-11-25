@@ -234,6 +234,61 @@ export default tseslint.config(
     },
   },
   {
+    files: [
+      'packages/shell/src/**/*.ts',
+      'packages/profile/src/**/*.ts',
+      'packages/policy/src/**/*.ts',
+      'packages/triage/src/**/*.ts',
+    ],
+    ignores: ['packages/profile/src/loader/**/*.ts'],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        {
+          name: 'fetch',
+          message: 'Pure core package must not perform network I/O.',
+        },
+        {
+          name: 'setTimeout',
+          message: 'Pure core package must not use timers.',
+        },
+        {
+          name: 'setInterval',
+          message: 'Pure core package must not use timers.',
+        },
+        {
+          name: 'process',
+          message: 'Pure core package must not access process.',
+        },
+      ],
+      'no-restricted-properties': [
+        'error',
+        {
+          object: 'Date',
+          property: 'now',
+          message: 'Pure core package must not call Date.now; accept explicit timestamps.',
+        },
+        {
+          object: 'Math',
+          property: 'random',
+          message: 'Pure core package must be deterministic and not call Math.random.',
+        },
+        {
+          object: 'z',
+          property: 'record',
+          message: 'Use explicit schemas instead of z.record.',
+        },
+      ],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "NewExpression[callee.name='Date']",
+          message: 'Pure core package must not construct Date.',
+        },
+      ],
+    },
+  },
+  {
     files: ['packages/shell/src/**/*.ts'],
     rules: {
       'no-restricted-imports': [

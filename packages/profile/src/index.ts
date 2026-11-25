@@ -71,4 +71,4 @@ export {
   type ProfileSyncPlan,
   type UnsentCommand,
 } from './sync.js';
-export { STARTER_PROFILE_DATA, compileStarterProfile } from './starter.js';
+export { STARTER_PROFILE, STARTER_PROFILE_DATA, compileStarterProfile } from './starter.js';

@@ -50,8 +50,8 @@ const EFFECT_RANK: Readonly<Record<string, number>> = {
 };
 
 describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and starter profile', () => {
-  it('matches Node node:crypto SHA-256 across empty, ASCII, CJK, emoji, and large inputs', () => {
-    const samples = ['', 'hello', 'sheepdog 2.0 牧羊犬 🐕', 'x'.repeat(100_000)];
+  it('matches Node node:crypto SHA-256 across empty, ASCII, CJK, emoji, lone surrogates, and large inputs', () => {
+    const samples = ['', 'hello', 'sheepdog 2.0 牧羊犬 🐕', '\ud800', '\udfff', 'a\ud800b\udfffc', 'x'.repeat(100_000)];
     for (const s of samples) {
       const expected = createHash('sha256').update(s, 'utf8').digest('hex');
       expect(sha256Hex(s)).toBe(expected);
@@ -340,7 +340,7 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
     }
   });
 
-  it('merges profile pack layers purely by id and disabledIds', () => {
+  it('merges profile pack layers purely by id and enforces monotonic security floors (cannot disable protectedPaths/commandRules or strip tags)', () => {
     const merged = mergeProfileLayers(STARTER_PROFILE_DATA, [
       {
         schemaVersion: 1,
@@ -350,6 +350,13 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
         lexicon: {
           parties: [
             { id: 'ops', kind: 'seat', roles: [], displayName: 'Ops Seat' },
+          ],
+          commandRules: [
+            {
+              id: 'cmd-rm-any',
+              program: 'rm',
+              tags: ['prod_write'], // tries to override rm; must UNION with base 'destructive', never strip!
+            },
           ],
         },
         grants: [
@@ -364,5 +371,89 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
     expect(merged.lexicon.parties.some((p) => p.id === 'ops')).toBe(true);
     expect(merged.routing.triageRules.some((r) => r.id === 'rule-group-inbox')).toBe(false);
     expect(merged.grants.some((g) => g.id === 'g-ops-stage')).toBe(true);
+    const rmRule = merged.lexicon.commandRules.find((r) => r.id === 'cmd-rm-any');
+    expect(rmRule?.tags).toContain('destructive');
+    expect(rmRule?.tags).toContain('prod_write');
+
+    // Pack attempting to disable protectedPaths or commandRules is rejected by strict schema
+    expect(() =>
+      mergeProfileLayers(STARTER_PROFILE_DATA, [
+        { schemaVersion: 1, disabledIds: { protectedPaths: ['prot-ssh'] } },
+      ]),
+    ).toThrow();
+    expect(() =>
+      mergeProfileLayers(STARTER_PROFILE_DATA, [
+        { schemaVersion: 1, disabledIds: { commandRules: ['cmd-rm-any'] } },
+      ]),
+    ).toThrow();
+  });
+
+  it('preserves origin:click grants across A->B sync (M25) and attaches expectedRev to party.setRoles', () => {
+    const baseData = cloneStarter();
+    baseData.lexicon.parties.push({ id: 'worker', kind: 'seat', roles: [], displayName: 'Worker' });
+    const profA = compileProfile(baseData);
+    const s0 = dryRunProfileSync(initialState(), profA, 0, 1000);
+    expect(s0.ok).toBe(true);
+    if (!s0.ok) return;
+
+    // Issue a click-origin standing grant directly in kernel (NOT managed by profile!)
+    const decClick = decide(s0.nextState, {
+      id: 'click-grant-1',
+      type: 'grant.issue',
+      actor: 'owner',
+      at: 1100,
+      payload: {
+        grantId: 'click:allow-worker-stage',
+        kind: 'standing',
+        effect: 'allow',
+        scope: { tags: ['prod_write'], resource: 'stage-app' },
+        grantedBy: 'owner',
+        origin: 'click',
+      },
+    });
+    expect(decClick.ok).toBe(true);
+    if (!decClick.ok) return;
+    let stateWithClick = s0.nextState;
+    for (const ev of decClick.events) {
+      stateWithClick = evolve(stateWithClick, ev);
+    }
+
+    // Sync to a new profile B with different roles & grants -> click grant MUST stay intact!
+    const profBData = cloneStarter();
+    profBData.lexicon.parties.push({ id: 'worker', kind: 'seat', roles: ['triage'], displayName: 'Worker' });
+    profBData.grants = [
+      { id: 'g-b', effect: 'allow_report', scope: { tags: ['prod_write'], resource: 'dev-app' } },
+    ];
+    const profB = compileProfile(profBData);
+
+    const plan = compileProfileSyncCommands(stateWithClick, profB, s0.events.length + 1);
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    const setRolesCmd = plan.commands.find((c) => c.type === 'party.setRoles');
+    expect(setRolesCmd?.expectedRev).toBe(1);
+    expect(
+      plan.commands.some(
+        (c) => c.type === 'grant.revoke' && c.payload.grantId === 'click:allow-worker-stage',
+      ),
+    ).toBe(false);
+
+    const afterB = dryRunProfileSync(stateWithClick, profB, s0.events.length + 1, 2000);
+    expect(afterB.ok).toBe(true);
+    if (!afterB.ok) return;
+    expect(
+      judgeDecision(
+        afterB.nextState,
+        {
+          intentId: 'p-click',
+          actor: 'worker',
+          kind: 'do',
+          resolution: 'parsed',
+          tags: [{ tag: 'prod_write', provenance: 'parsed' }],
+          resource: { ref: 'stage-app', provenance: 'parsed' },
+          enforcement: 'pre_hook',
+        },
+        3000,
+      ),
+    ).toBe('allow');
   });
 });

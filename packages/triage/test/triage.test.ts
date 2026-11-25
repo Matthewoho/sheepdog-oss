@@ -4,6 +4,7 @@ import {
   decide,
   evolve,
   getItem,
+  getObligation,
   getSignal,
   initialState,
   type Command,
@@ -495,6 +496,198 @@ describe('@sheepdog/triage event-sourced index, coalescing, ambiguity, echo, and
     const openCmd = planNew.commands.find((c) => c.type === 'item.open');
     expect(openCmd?.type === 'item.open' ? openCmd.payload.responsible : undefined).toBe('triage2');
     harness.apply(planNew.commands, 90_010);
+  });
+
+  it('P1-7 & P1-8 & P2: recovers triage:inbox closed past reopenWindow, converges across EVERY crash prefix with thread refs, scopes selfBotSenders by source, and opens continues item for expired ticket', () => {
+    const data = JSON.parse(JSON.stringify(STARTER_PROFILE_DATA)) as ProfileInput;
+    data.lexicon.parties.push(
+      { id: 'ops', kind: 'seat', roles: [], displayName: 'Ops' },
+      {
+        id: 'alice',
+        kind: 'external',
+        roles: [],
+        displayName: 'Alice',
+        senderRefs: [{ source: 'lark', ref: 'u-alice' }],
+      },
+    );
+    data.kernelParams.reopenWindowMs = 10_000;
+    data.routing.selfBotSenders = [{ source: 'lark', ref: 'shared-id' }];
+
+    // P1-8: Prefix-crash convergence for a brand-new thread-bearing signal (`party.register -> item.open -> obligation.create -> signal.triage`)
+    const cleanH = makeHarness(data);
+    const sThread = makeSkeleton('th-new-1', 'New thread request', {
+      channel: { id: 'grp-th', kind: 'group' },
+      sender: { ref: 'u-stranger-1', kind: 'human' },
+      refs: { thread: 'th-crash-1', mentions: ['bot'] },
+      sentAt: 1000,
+    });
+    cleanH.harness.recordSignal(sThread, 1000);
+    const fullPlan = planSignalTriage({
+      state: cleanH.harness.state,
+      index: cleanH.harness.index,
+      signal: sThread,
+      body: 'New thread request',
+      profile: cleanH.profile,
+      now: 1005,
+    });
+    expect(fullPlan.commands.map((c) => c.type)).toEqual([
+      'party.register',
+      'item.open',
+      'obligation.create',
+      'signal.triage',
+    ]);
+    cleanH.harness.apply(fullPlan.commands, 1010);
+
+    // Crash after EVERY prefix 0..N and replan -> must converge to identical obligation + triaged state!
+    for (let k = 0; k <= fullPlan.commands.length; k += 1) {
+      const crashH = makeHarness(data);
+      crashH.harness.recordSignal(sThread, 1000);
+      crashH.harness.apply(fullPlan.commands.slice(0, k), 1010);
+
+      const resumePlan = planSignalTriage({
+        state: crashH.harness.state,
+        index: crashH.harness.index,
+        signal: sThread,
+        body: 'New thread request',
+        profile: crashH.profile,
+        now: 1020,
+      });
+      crashH.harness.apply(resumePlan.commands, 1025);
+
+      expect(getSignal(crashH.harness.state, sThread.signalId)?.triagedAtRev, `prefix ${String(k)}`).toBe(1);
+      expect(getItem(crashH.harness.state, `sig_item:${sThread.signalId}`), `prefix ${String(k)}`).toBeDefined();
+      expect(
+        getObligation(crashH.harness.state, `sig_ob:${sThread.signalId}:1`),
+        `prefix ${String(k)} missing obligation`,
+      ).toBeDefined();
+    }
+
+    // P1-7: Close `triage:inbox` and advance `now` past reopenWindowMs -> ambiguity MUST open pinned continuation inbox + clarification obligation with ZERO rejections!
+    const { harness, profile } = makeHarness(data);
+    const sInboxSeed = makeSkeleton('seed-inb', 'seed', { sentAt: 1000 });
+    harness.recordSignal(sInboxSeed, 1000);
+    harness.apply(
+      [
+        {
+          id: 'open-inb',
+          type: 'item.open',
+          actor: 'system',
+          payload: { itemId: TRIAGE_INBOX_ITEM_ID, title: 'Inbox', responsible: 'triage', signals: [sInboxSeed.signalId] },
+        },
+        {
+          id: 'close-inb',
+          type: 'item.close',
+          actor: 'owner',
+          expectedRev: 1,
+          payload: { itemId: TRIAGE_INBOX_ITEM_ID, reason: 'archived' },
+        },
+      ],
+      2000,
+    );
+
+    // Open 2 ambiguous DM items for alice at t=50_000 (well past triage:inbox reopenWindowMs=10_000!)
+    const sA = makeSkeleton('am-a', 'Item A', { channel: { id: 'dm-a', kind: 'dm' }, sentAt: 50_000 });
+    const sB = makeSkeleton('am-b', 'Item B', { channel: { id: 'dm-a', kind: 'dm' }, sentAt: 50_001 });
+    harness.recordSignal(sA, 50_000);
+    harness.recordSignal(sB, 50_001);
+    harness.apply(
+      [
+        { id: 'o-a', type: 'item.open', actor: 'system', payload: { itemId: 'item-a', title: 'A', responsible: 'ops', signals: [sA.signalId] } },
+        { id: 'o-b', type: 'item.open', actor: 'system', payload: { itemId: 'item-b', title: 'B', responsible: 'ops', signals: [sB.signalId] } },
+        { id: 'ob-a', type: 'obligation.create', actor: 'system', payload: { obligationId: 'ob-a', itemId: 'item-a', debtor: 'alice', creditor: 'ops', owes: 'decision' } },
+        { id: 'ob-b', type: 'obligation.create', actor: 'system', payload: { obligationId: 'ob-b', itemId: 'item-b', debtor: 'alice', creditor: 'ops', owes: 'decision' } },
+      ],
+      50_010,
+    );
+
+    const sAmbig = makeSkeleton('am-msg', 'OK', { channel: { id: 'dm-a', kind: 'dm' }, sentAt: 50_100 });
+    harness.recordSignal(sAmbig, 50_100);
+    const planClar = planSignalTriage({
+      state: harness.state,
+      index: harness.index,
+      signal: sAmbig,
+      body: 'OK',
+      profile,
+      now: 50_105,
+    });
+    expect(planClar.kind).toBe('clarification_needed');
+    const contInboxId = planClar.attachedItems[0]!;
+    expect(contInboxId).toBe(`${TRIAGE_INBOX_ITEM_ID}:${sAmbig.signalId}:1`);
+    // Applies with ZERO kernel rejections!
+    harness.apply(planClar.commands, 50_110);
+    expect(getItem(harness.state, contInboxId)?.pinned).toBe(true);
+    expect(getItem(harness.state, contInboxId)?.continues).toBe(TRIAGE_INBOX_ITEM_ID);
+    expect(getSignal(harness.state, sAmbig.signalId)?.triagedAtRev).toBe(1);
+
+    // P2: selfBotSenders scoped by source (lark:shared-id dropped, telegram:shared-id NOT dropped)
+    const sLarkBot = makeSkeleton('sb-1', 'bot echo', {
+      source: 'lark',
+      channel: { id: 'dm-1', kind: 'dm' },
+      sender: { ref: 'shared-id', kind: 'human' },
+      sentAt: 60_000,
+    });
+    harness.recordSignal(sLarkBot, 60_000);
+    expect(
+      planSignalTriage({ state: harness.state, index: harness.index, signal: sLarkBot, body: 'bot echo', profile, now: 60_005 }).action,
+    ).toBe('echo_dropped');
+
+    const sTgHuman = makeSkeleton('sb-2', 'real telegram user', {
+      source: 'telegram',
+      channel: { id: 'dm-tg', kind: 'dm' },
+      sender: { ref: 'shared-id', kind: 'human' },
+      sentAt: 60_010,
+    });
+    harness.recordSignal(sTgHuman, 60_010);
+    expect(
+      planSignalTriage({ state: harness.state, index: harness.index, signal: sTgHuman, body: 'real telegram user', profile, now: 60_015 }).kind,
+    ).toBe('opened');
+
+    // P2: Expired ticket item opens a continuation item with `continues` and preserves `responsible`
+    const sTk1 = makeSkeleton('tk-1', 'Fix ENG-999 now', {
+      channel: { id: 'grp-tk', kind: 'group' },
+      refs: { mentions: ['bot'] },
+      sentAt: 70_000,
+    });
+    harness.recordSignal(sTk1, 70_000);
+    harness.apply(
+      [
+        { id: 'open-tk', type: 'item.open', actor: 'system', payload: { itemId: 'item-tk', title: 'ENG-999', responsible: 'ops', signals: [sTk1.signalId] } },
+        {
+          id: 'tri-tk',
+          type: 'signal.triage',
+          actor: 'system',
+          payload: {
+            signalId: sTk1.signalId,
+            signalRev: 1,
+            profileVersion: profile.version,
+            disposition: 'attached',
+            action: 'opened',
+            ruleId: 'rule-group-mention',
+            items: ['item-tk'],
+            facts: { tickets: ['ENG-999'], guards: [] },
+          },
+        },
+        { id: 'close-tk', type: 'item.close', actor: 'owner', expectedRev: 1, payload: { itemId: 'item-tk', reason: 'done' } },
+      ],
+      70_010,
+    );
+    const sTk2 = makeSkeleton('tk-2', 'ENG-999 regressed', {
+      channel: { id: 'grp-tk', kind: 'group' },
+      sentAt: 95_000,
+    });
+    harness.recordSignal(sTk2, 95_000);
+    const planTkCont = planSignalTriage({
+      state: harness.state,
+      index: harness.index,
+      signal: sTk2,
+      body: 'ENG-999 regressed',
+      profile,
+      now: 95_005, // > 70_010 + 10_000 reopenWindowMs
+    });
+    const openContCmd = planTkCont.commands.find((c) => c.type === 'item.open');
+    expect(openContCmd?.type === 'item.open' ? openContCmd.payload.continues : undefined).toBe('item-tk');
+    expect(openContCmd?.type === 'item.open' ? openContCmd.payload.responsible : undefined).toBe('ops');
+    harness.apply(planTkCont.commands, 95_010);
   });
 
   it('Scenario 10: drops owner-identity outbound echoes, trips and resets bot loop guard, handles inbound hold guards and owner commands', () => {

@@ -72,8 +72,9 @@ export const DEFAULT_WRAPPER_SPECS: readonly WrapperSpec[] = [
     program: 'docker',
     subcommand: 'exec',
     knownBooleanFlags: ['-d', '--detach', '-i', '--interactive', '-t', '--tty', '--privileged', '-it', '-ti'],
-    valueFlags: ['-e', '--env', '--env-file', '-u', '--user', '-w', '--workdir', '--detach-keys'],
+    valueFlags: ['-e', '--env', '--env-file', '-u', '--user', '-w', '--workdir', '--detach-keys', '-H', '--host', '--context'],
     positionalSkipCount: 1, // container name
+    preserveOuter: true,
   },
   {
     program: 'kubectl',
@@ -81,6 +82,7 @@ export const DEFAULT_WRAPPER_SPECS: readonly WrapperSpec[] = [
     knownBooleanFlags: ['-i', '--stdin', '-t', '--tty', '-q', '--quiet', '-it', '-ti'],
     valueFlags: ['-n', '--namespace', '-c', '--container', '--context', '--kubeconfig', '--pod-running-timeout'],
     positionalSkipCount: 1, // pod name
+    preserveOuter: true,
   },
   {
     program: 'npx',
@@ -300,13 +302,44 @@ function unwrapWords(
     };
   }
 
-  // Match wrapper spec (only for non-opaque or trusted program names)
+  // Match wrapper spec (supports flags appearing before subcommand, e.g. `kubectl -n prod exec pod -- cmd`)
+  let subcommandIdx = -1;
   const spec = specs.find((s) => {
     if (s.program !== program) return false;
-    if (s.subcommand !== undefined) {
-      return args[0]?.value === s.subcommand;
+    if (s.subcommand === undefined) {
+      return true;
     }
-    return true;
+    let scan = 0;
+    while (scan < args.length) {
+      const tok = args[scan];
+      if (tok === undefined || tok.value === '--') break;
+      if (tok.value.startsWith('-') && tok.value.length > 1) {
+        const eqPos = tok.value.indexOf('=');
+        if (eqPos > 0 && s.valueFlags.includes(tok.value.slice(0, eqPos))) {
+          scan += 1;
+          continue;
+        }
+        if (s.valueFlags.includes(tok.value)) {
+          scan += 2;
+          continue;
+        }
+        if (!tok.value.startsWith('--') && tok.value.length > 2 && s.valueFlags.includes(tok.value.slice(0, 2))) {
+          scan += 1;
+          continue;
+        }
+        if (s.knownBooleanFlags.includes(tok.value)) {
+          scan += 1;
+          continue;
+        }
+        break;
+      }
+      if (tok.value === s.subcommand) {
+        subcommandIdx = scan;
+        return true;
+      }
+      break;
+    }
+    return false;
   });
 
   if (spec === undefined) {
@@ -325,7 +358,7 @@ function unwrapWords(
   }
 
   // `ssh` or `watch` without `--exec` executes a remote/string command — treat as dynamic_eval if command args exist
-  let idx = spec.subcommand !== undefined ? 1 : 0;
+  let idx = spec.subcommand !== undefined ? subcommandIdx + 1 : 0;
   let skippedPositionals = 0;
   const targetSkip = spec.positionalSkipCount ?? 0;
   const collectedEnv: ShellEnvAssignment[] = [...envAssignments];
@@ -479,6 +512,31 @@ function unwrapWords(
   }
 
   const label = spec.subcommand !== undefined ? `${spec.program}:${spec.subcommand}` : spec.program;
+  if (spec.preserveOuter === true) {
+    const innerRes = unwrapWords(
+      remaining,
+      collectedEnv,
+      [],
+      false,
+      specs,
+      [...wrappersAcc, label],
+      depth + 1,
+      maxDepth,
+    );
+    return {
+      ok: true,
+      program,
+      rawProgram,
+      isPathQualified,
+      args: args.slice(0, idx),
+      wrappers: wrappersAcc,
+      envAssignments: collectedEnv,
+      redirections,
+      hasHeredocInput,
+      extractedInnerCommands: [innerRes],
+    };
+  }
+
   return unwrapWords(
     remaining,
     collectedEnv,

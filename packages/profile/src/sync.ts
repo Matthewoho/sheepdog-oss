@@ -159,7 +159,11 @@ export function compileProfileSyncCommands(
   }
 
   // Register new parties and split role changes into additive-first vs subtractive-last
-  const roleUpdatesRemove: { readonly partyId: string; readonly roles: readonly Role[] }[] = [];
+  const roleUpdatesRemove: {
+    readonly partyId: string;
+    readonly roles: readonly Role[];
+    readonly expectedRev: number;
+  }[] = [];
 
   for (const def of data.lexicon.parties) {
     const existing = getParty(state, def.id);
@@ -185,6 +189,7 @@ export function compileProfileSyncCommands(
           id: nextCmdId(),
           type: 'party.setRoles',
           actor: 'system',
+          expectedRev: existing.rev,
           payload: { partyId: def.id, roles: [...def.roles] },
         });
       } else if (addsAny && removesAny) {
@@ -197,11 +202,20 @@ export function compileProfileSyncCommands(
           id: nextCmdId(),
           type: 'party.setRoles',
           actor: 'system',
+          expectedRev: existing.rev,
           payload: { partyId: def.id, roles: unionRoles },
         });
-        roleUpdatesRemove.push({ partyId: def.id, roles: [...def.roles] });
+        roleUpdatesRemove.push({
+          partyId: def.id,
+          roles: [...def.roles],
+          expectedRev: existing.rev + 1,
+        });
       } else {
-        roleUpdatesRemove.push({ partyId: def.id, roles: [...def.roles] });
+        roleUpdatesRemove.push({
+          partyId: def.id,
+          roles: [...def.roles],
+          expectedRev: existing.rev,
+        });
       }
     }
   }
@@ -316,6 +330,7 @@ export function compileProfileSyncCommands(
       id: nextCmdId(),
       type: 'party.setRoles',
       actor: 'system',
+      expectedRev: rm.expectedRev,
       payload: { partyId: rm.partyId, roles: [...rm.roles] },
     });
   }

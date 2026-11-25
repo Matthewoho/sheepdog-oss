@@ -216,7 +216,56 @@ function isWriteRedirOp(op: ShellRedirectionOp): boolean {
 interface PendingHeredoc {
   readonly delimiter: string;
   readonly stripTabs: boolean;
+  readonly quotedDelimiter: boolean;
   readonly redirIndex: number;
+}
+
+function collapseHeredocLineContinuations(lines: readonly string[]): string {
+  const joined: string[] = [];
+  let acc = '';
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const raw = lines[idx] ?? '';
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    // Count trailing backslashes: an odd count before newline is a bash line continuation
+    let trailBs = 0;
+    for (let k = line.length - 1; k >= 0 && line[k] === '\\'; k -= 1) {
+      trailBs += 1;
+    }
+    if (trailBs % 2 === 1 && idx + 1 < lines.length) {
+      acc += line.slice(0, -1);
+    } else {
+      joined.push(acc + line);
+      acc = '';
+    }
+  }
+  if (acc.length > 0) {
+    joined.push(acc);
+  }
+  return joined.join('\n');
+}
+
+function hasUnquotedHeredocExpansion(body: string): boolean {
+  let pos = 0;
+  while (pos < body.length) {
+    const ch = body[pos];
+    if (ch === '\\') {
+      const next = body[pos + 1];
+      if (next === '$' || next === '`' || next === '\\') {
+        pos += 2;
+        continue;
+      }
+      pos += 1;
+      continue;
+    }
+    if (ch === '`') {
+      return true;
+    }
+    if (ch === '$' && (body[pos + 1] === '(' || body[pos + 1] === '{')) {
+      return true;
+    }
+    pos += 1;
+  }
+  return false;
 }
 
 function tokenize(
@@ -235,6 +284,7 @@ function tokenize(
         break;
       }
       let closed = false;
+      const bodyLines: string[] = [];
       while (i < n) {
         const lineEnd = input.indexOf('\n', i);
         const rawLine = lineEnd === -1 ? input.slice(i) : input.slice(i, lineEnd);
@@ -244,6 +294,15 @@ function tokenize(
         if (trimmedCr === hd.delimiter) {
           closed = true;
           break;
+        }
+        if (!hd.quotedDelimiter) {
+          bodyLines.push(candidate);
+        }
+      }
+      if (!hd.quotedDelimiter && bodyLines.length > 0) {
+        const normalizedBody = collapseHeredocLineContinuations(bodyLines);
+        if (hasUnquotedHeredocExpansion(normalizedBody)) {
+          addReason(unsafe, 'command_substitution');
         }
       }
       if (!closed) {
@@ -539,6 +598,7 @@ function tokenize(
       pendingHeredocs.push({
         delimiter: word.value,
         stripTabs: prevToken.op === '<<-',
+        quotedDelimiter: word.quoted || word.raw.includes('\\'),
         redirIndex: tokens.length - 1,
       });
     }

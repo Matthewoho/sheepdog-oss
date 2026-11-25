@@ -8,6 +8,7 @@ import {
   type PartyDefinition,
   type ProfileInput,
   type ProfilePackLayer,
+  type ProtectedPathRule,
   type ResourceDefinition,
 } from './schema.js';
 
@@ -26,6 +27,7 @@ export interface CompiledProfile {
   readonly inertByProgram: ReadonlyMap<string, readonly InertProgramRule[]>;
   readonly ignoredChannels: ReadonlySet<string>;
   readonly selfBotSenderRefs: ReadonlySet<string>;
+  readonly selfBotSenderKeys: ReadonlySet<string>;
   readonly botSenderRefs: ReadonlySet<string>;
 }
 
@@ -107,9 +109,86 @@ function mergeUniqueStrings(
   return out;
 }
 
+function mergeProtectedPathsMonotonic(
+  base: readonly ProtectedPathRule[],
+  overlay: readonly ProtectedPathRule[] | undefined,
+): ProtectedPathRule[] {
+  const order: string[] = [];
+  const byId = new Map<string, ProtectedPathRule>();
+  for (const item of base) {
+    order.push(item.id);
+    byId.set(item.id, item);
+  }
+  for (const item of overlay ?? []) {
+    const prev = byId.get(item.id);
+    if (prev === undefined) {
+      order.push(item.id);
+      byId.set(item.id, item);
+    } else {
+      // Pack layers can only tighten protectedPaths: union patterns, union tags, never downgrade read_and_write -> write_only
+      byId.set(item.id, {
+        id: item.id,
+        pathPatterns: mergeUniqueStrings(prev.pathPatterns, item.pathPatterns),
+        tags: Array.from(new Set([...prev.tags, ...item.tags])),
+        appliesTo:
+          prev.appliesTo === 'read_and_write' || item.appliesTo === 'read_and_write'
+            ? 'read_and_write'
+            : 'write_only',
+      });
+    }
+  }
+  return order.map((id) => byId.get(id)!);
+}
+
+function mergeCommandRulesMonotonic(
+  base: readonly CommandRule[],
+  overlay: readonly CommandRule[] | undefined,
+): CommandRule[] {
+  const order: string[] = [];
+  const byId = new Map<string, CommandRule>();
+  for (const item of base) {
+    order.push(item.id);
+    byId.set(item.id, item);
+  }
+  for (const item of overlay ?? []) {
+    const prev = byId.get(item.id);
+    if (prev === undefined) {
+      order.push(item.id);
+      byId.set(item.id, item);
+    } else {
+      // Pack layers cannot strip tags or disable existing command rules; preserve monotonic tag union
+      byId.set(item.id, {
+        ...item,
+        tags: Array.from(new Set([...prev.tags, ...item.tags])),
+      });
+    }
+  }
+  return order.map((id) => byId.get(id)!);
+}
+
+function mergeSenderBindings(
+  base: readonly { readonly source: string; readonly ref: string }[] | undefined,
+  overlay: readonly { readonly source: string; readonly ref: string }[] | undefined,
+): { readonly source: string; readonly ref: string }[] | undefined {
+  if (base === undefined && overlay === undefined) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const out: { readonly source: string; readonly ref: string }[] = [];
+  for (const entry of [...(base ?? []), ...(overlay ?? [])]) {
+    const key = `${entry.source}\0${entry.ref}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
 /**
  * Purely merges a validated base profile with ordered pack layers (`extends` / `profile.d/`),
- * applying `disabledIds` and overriding or appending rules by `id`, then re-validating the merged result.
+ * applying `disabledIds` and overriding or appending rules by `id` while enforcing monotonic
+ * security floors on `protectedPaths` and `commandRules`, then re-validating the merged result.
  */
 export function mergeProfileLayers(
   baseInput: unknown,
@@ -123,6 +202,10 @@ export function mergeProfileLayers(
     assertNoForbiddenKeys(rawLayer, `layer[${String(idx)}]`);
     const layer: ProfilePackLayer = ProfilePackLayerSchema.parse(rawLayer);
     const dis = layer.disabledIds;
+    const mergedSelfBotSenders = mergeSenderBindings(
+      merged.routing.selfBotSenders,
+      layer.routing?.selfBotSenders,
+    );
 
     const nextCandidate: ProfileInput = {
       schemaVersion: 1,
@@ -131,20 +214,18 @@ export function mergeProfileLayers(
       lexicon: {
         parties: mergeById(merged.lexicon.parties, layer.lexicon?.parties, dis?.parties),
         resources: mergeById(merged.lexicon.resources, layer.lexicon?.resources, dis?.resources),
-        protectedPaths: mergeById(
+        protectedPaths: mergeProtectedPathsMonotonic(
           merged.lexicon.protectedPaths,
           layer.lexicon?.protectedPaths,
-          dis?.protectedPaths,
         ),
         inertPrograms: mergeById(
           merged.lexicon.inertPrograms,
           layer.lexicon?.inertPrograms,
           dis?.inertPrograms,
         ),
-        commandRules: mergeById(
+        commandRules: mergeCommandRulesMonotonic(
           merged.lexicon.commandRules,
           layer.lexicon?.commandRules,
-          dis?.commandRules,
         ),
         ticketTemplates: mergeById(
           merged.lexicon.ticketTemplates,
@@ -161,6 +242,7 @@ export function mergeProfileLayers(
           merged.routing.selfBotSenderRefs,
           layer.routing?.selfBotSenderRefs,
         ),
+        ...(mergedSelfBotSenders !== undefined ? { selfBotSenders: mergedSelfBotSenders } : {}),
         botLoopGuard: layer.routing?.botLoopGuard ?? merged.routing.botLoopGuard,
         coalesce: layer.routing?.coalesce ?? merged.routing.coalesce,
         inboundGuards: mergeById(
@@ -246,6 +328,11 @@ export function compileProfile(input: unknown): CompiledProfile {
     }
   }
 
+  const selfBotSenderKeys = new Set<string>();
+  for (const sb of parsed.routing.selfBotSenders ?? []) {
+    selfBotSenderKeys.add(`${sb.source}\0${sb.ref}`);
+  }
+
   return {
     [COMPILED_PROFILE_BRAND]: true,
     version,
@@ -259,6 +346,7 @@ export function compileProfile(input: unknown): CompiledProfile {
     inertByProgram,
     ignoredChannels: new Set(parsed.routing.ignoredChannels),
     selfBotSenderRefs: new Set(parsed.routing.selfBotSenderRefs),
+    selfBotSenderKeys,
     botSenderRefs: new Set(parsed.routing.botLoopGuard.botSenderRefs),
   };
 }

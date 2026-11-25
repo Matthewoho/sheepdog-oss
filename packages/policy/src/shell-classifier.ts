@@ -66,6 +66,76 @@ function normalizeSqlSnippet(sql: string): string {
   return sql.replace(/\s+/g, ' ').trim().toUpperCase();
 }
 
+const SQL_FORBIDDEN_WRITE_OR_EXEC_TOKENS: readonly string[] = [
+  'INTO',
+  'INSERT',
+  'UPDATE',
+  'DELETE',
+  'DROP',
+  'ALTER',
+  'CREATE',
+  'TRUNCATE',
+  'GRANT',
+  'REVOKE',
+  'COPY',
+  'PROGRAM',
+  'CALL',
+  'EXEC',
+  'EXECUTE',
+  'DO',
+  'SET',
+  'LOCK',
+  'VACUUM',
+  'ANALYZE',
+  'MERGE',
+  'REPLACE',
+  'LOAD',
+  'OUTFILE',
+  'DUMPFILE',
+  'PG_READ_FILE',
+  'PG_WRITE_FILE',
+  'LO_IMPORT',
+  'LO_EXPORT',
+];
+
+/**
+ * Fail-closed read-only SQL allowlist: returns true ONLY for a single clean
+ * SELECT / SHOW / DESCRIBE / DESC statement with zero comments, zero psql meta-commands (`\!`),
+ * zero statement chaining (`;`), and zero mutating / file-I/O / privilege keywords.
+ */
+function isStrictlyReadOnlySql(sql: string): boolean {
+  if (sql.includes('/*') || sql.includes('--') || sql.includes('\\')) {
+    return false;
+  }
+  const trimmed = sql.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const withoutTrailingSemi = trimmed.endsWith(';') ? trimmed.slice(0, -1).trim() : trimmed;
+  if (withoutTrailingSemi.length === 0 || withoutTrailingSemi.includes(';')) {
+    return false;
+  }
+  const upper = withoutTrailingSemi.replace(/\s+/g, ' ').toUpperCase();
+  if (
+    !upper.startsWith('SELECT ') &&
+    !upper.startsWith('SHOW ') &&
+    !upper.startsWith('DESCRIBE ') &&
+    !upper.startsWith('DESC ')
+  ) {
+    return false;
+  }
+  if (upper.includes('FOR UPDATE') || upper.includes('FOR SHARE')) {
+    return false;
+  }
+  const paddedTokens = ` ${upper.replace(/[^A-Z0-9_]+/g, ' ')} `;
+  for (const forbidden of SQL_FORBIDDEN_WRITE_OR_EXEC_TOKENS) {
+    if (paddedTokens.includes(` ${forbidden} `)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function resolveResourceRef(rawRef: string, profile: CompiledProfile): string {
   const mapped = profile.resourceByAlias.get(rawRef.toLowerCase());
   return mapped !== undefined ? mapped.id : rawRef;
@@ -175,6 +245,10 @@ function matchesInertRule(
     }
   }
 
+  if (rule.maxPositionals !== undefined && parsed.positionals.length > rule.maxPositionals) {
+    return false;
+  }
+
   if (rule.disqualifyingFlags !== undefined && rule.disqualifyingFlags.length > 0) {
     for (const dq of rule.disqualifyingFlags) {
       // Check both parsed flags and raw arg tokens (covers single-dash multi-char flags like `find -delete`)
@@ -237,7 +311,7 @@ function collectRuleResources(
   }
 
   if (spec.positionalIndex !== undefined) {
-    const subLen = rule.subcommands?.length ?? 0;
+    const subLen = (rule.subcommands?.length ?? 0) + (rule.anySubcommand !== undefined ? 1 : 0);
     const target = positionals[subLen + spec.positionalIndex];
     if (target !== undefined) {
       addRes(target.value, target.hasDynamic);
@@ -278,6 +352,14 @@ function matchSingleCommandRule(
     }
   }
 
+  if (rule.anySubcommand !== undefined && rule.anySubcommand.length > 0) {
+    const altIdx = rule.subcommands?.length ?? 0;
+    const actualSub = parsed.positionals[altIdx]?.value;
+    if (actualSub === undefined || !rule.anySubcommand.includes(actualSub)) {
+      return { matched: false, tags: [], resources: [] };
+    }
+  }
+
   if (rule.requiredFlags !== undefined && rule.requiredFlags.length > 0) {
     for (const req of rule.requiredFlags) {
       if (!parsed.flags.some((f) => matchFlagName(f.name, req))) {
@@ -296,7 +378,7 @@ function matchSingleCommandRule(
   }
 
   if (rule.argPrefixMatches !== undefined && rule.argPrefixMatches.length > 0) {
-    const subLen = rule.subcommands?.length ?? 0;
+    const subLen = (rule.subcommands?.length ?? 0) + (rule.anySubcommand !== undefined ? 1 : 0);
     const restPositionals = parsed.positionals.slice(subLen);
     const argHit = restPositionals.some((w) =>
       rule.argPrefixMatches!.some((pref) => w.value.startsWith(pref)),
@@ -346,6 +428,7 @@ function matchSingleCommandRule(
         envAssignments,
         profile,
       );
+      let allStrictlyReadOnly = true;
       for (const sf of sqlFlags) {
         if (sf.hasDynamicValue || sf.value === undefined) {
           diagnostics.push({
@@ -363,19 +446,8 @@ function matchSingleCommandRule(
         const keywordHit = (rule.sqlKeywords ?? []).some((kw) =>
           normSql.includes(normalizeSqlSnippet(kw)),
         );
-        if (keywordHit) {
-          if (missingExplicit) {
-            diagnostics.push({
-              code: 'missing_explicit_resource',
-              message: `Command '${rule.program}' matched rule '${rule.id}' without required explicit resource`,
-            });
-          }
-          return {
-            matched: true,
-            tags: rule.tags,
-            resources,
-            ...(missingExplicit ? { unparsedReason: 'missing_explicit_resource' as const } : {}),
-          };
+        if (keywordHit || !isStrictlyReadOnlySql(sf.value)) {
+          allStrictlyReadOnly = false;
         }
       }
       if (missingExplicit) {
@@ -384,7 +456,15 @@ function matchSingleCommandRule(
           message: `Command '${rule.program}' matched rule '${rule.id}' without required explicit resource`,
         });
       }
-      // Read-only SQL (no destructive keyword hit): still tag prod_sensitive_read if no keyword matched
+      if (!allStrictlyReadOnly) {
+        return {
+          matched: true,
+          tags: rule.tags,
+          resources,
+          ...(missingExplicit ? { unparsedReason: 'missing_explicit_resource' as const } : {}),
+        };
+      }
+      // Strictly verified single-statement read-only SQL (SELECT / SHOW / DESCRIBE / DESC)
       return {
         matched: true,
         tags: ['prod_sensitive_read'],

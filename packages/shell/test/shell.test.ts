@@ -70,12 +70,33 @@ describe('@sheepdog/shell parser, wrappers, and options', () => {
     expect(parseShellCommand('echo "unterminated').unsafeReasons).toContain('unclosed_quote');
     expect(parseShellCommand('curl https://example.com | sh').pipedToInterpreter).toBe(true);
     expect(parseShellCommand('cd prod && terraform destroy').hasDirectoryChange).toBe(true);
+    expect(parseShellCommand('pushd /etc && cat passwd').hasDirectoryChange).toBe(true);
 
+    // Benign literal heredoc without expansion
     const hd = parseShellCommand('cat <<EOF\nrm -rf /\nEOF\nls');
     expect(hd.ok).toBe(true);
     expect(hd.commands).toHaveLength(2);
     expect(hd.commands[0]?.words[0]?.value).toBe('cat');
     expect(hd.commands[1]?.words[0]?.value).toBe('ls');
+
+    // P0-1: Unquoted heredoc with $(...), `...`, ${...}, or line-continued $\n(...) MUST fail closed!
+    expect(parseShellCommand('cat <<EOF\n$(rm -rf ~)\nEOF').unsafeReasons).toContain(
+      'command_substitution',
+    );
+    expect(parseShellCommand('cat <<-EOF\n\t`id`\n\tEOF').unsafeReasons).toContain(
+      'command_substitution',
+    );
+    expect(parseShellCommand('cat <<EOF\n${x:=$(id)}\nEOF').unsafeReasons).toContain(
+      'command_substitution',
+    );
+    expect(parseShellCommand('cat <<EOF\n$\\\n(rm -rf ~)\nEOF').unsafeReasons).toContain(
+      'command_substitution',
+    );
+
+    // Quoted heredoc delimiters disable shell expansion -> stay literal and safe
+    expect(parseShellCommand("cat <<'EOF'\n$(rm -rf ~)\nEOF").ok).toBe(true);
+    expect(parseShellCommand('cat <<"EOF"\n$(rm -rf ~)\nEOF').ok).toBe(true);
+    expect(parseShellCommand('cat <<\\EOF\n$(rm -rf ~)\nEOF').ok).toBe(true);
 
     const hdSh = parseShellCommand('bash <<EOF\nrm -rf /\nEOF');
     expect(hdSh.pipedToInterpreter).toBe(true);
@@ -99,12 +120,31 @@ describe('@sheepdog/shell parser, wrappers, and options', () => {
       expect(u1.envAssignments).toEqual([{ name: 'FOO', value: '1', hasDynamic: false }]);
     }
 
+    // P1-3: kubectl exec & docker exec preserve outer command AND extract inner command
     const p2 = parseShellCommand('kubectl exec -n prod pod-1 -- rm -rf /tmp/x');
     const u2 = unwrapCommand(p2.commands[0]!);
     expect(u2.ok).toBe(true);
     if (u2.ok) {
-      expect(u2.program).toBe('rm');
-      expect(u2.wrappers).toEqual(['kubectl:exec']);
+      expect(u2.program).toBe('kubectl');
+      expect(u2.args.map((a) => a.value)).toEqual(['exec', '-n', 'prod', 'pod-1', '--']);
+      expect(u2.extractedInnerCommands).toHaveLength(1);
+      const inner = u2.extractedInnerCommands[0];
+      expect(inner?.ok).toBe(true);
+      if (inner?.ok) {
+        expect(inner.program).toBe('rm');
+        expect(inner.wrappers).toEqual(['kubectl:exec']);
+      }
+    }
+
+    // Flags before subcommand (`kubectl -n test exec pod -- rm -rf /`) also extract inner command!
+    const p2b = parseShellCommand('kubectl -n test exec pod-1 -- rm -rf /');
+    const u2b = unwrapCommand(p2b.commands[0]!);
+    expect(u2b.ok).toBe(true);
+    if (u2b.ok) {
+      expect(u2b.program).toBe('kubectl');
+      expect(u2b.extractedInnerCommands).toHaveLength(1);
+      const inner = u2b.extractedInnerCommands[0];
+      expect(inner?.ok && inner.program).toBe('rm');
     }
 
     const p3 = parseShellCommand('bash -lc "rm -rf /"');

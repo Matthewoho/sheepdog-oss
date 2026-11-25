@@ -1,5 +1,6 @@
 import {
   getItem,
+  getObligation,
   getParty,
   getSignal,
   listObligations,
@@ -378,6 +379,7 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
   // Self-bot & outbound echo suppression (U-028 + owner-identity reply echo suppression!)
   const smKey = sourceMsgKey(signal.source, signal.sourceId);
   const isOutboundEcho =
+    profile.selfBotSenderKeys.has(`${signal.source}\0${signal.sender.ref}`) ||
     profile.selfBotSenderRefs.has(signal.sender.ref) ||
     index.outboundMsgs.has(smKey) ||
     input.extraOutboundMsgs?.has(smKey) === true;
@@ -533,6 +535,16 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
 
   // Deterministic 6-step coalescing:
   // Rules (1)-(4) are ALL evaluated and unioned!
+  // Exclude this signal's own primary item (`sig_item:<signalId>`) when untriaged so crash recovery
+  // after `item.open` never misclassifies its own newly opened thread item as an existing coalesce target.
+  const selfPrimaryItemId = `sig_item:${signal.signalId}`;
+  const selfInboxContPrefix = `${TRIAGE_INBOX_ITEM_ID}:${signal.signalId}:`;
+  const isSelfOpenedUntriaged = (itemId: ItemId): boolean =>
+    priorAttachedItems.length === 0 &&
+    (itemId === selfPrimaryItemId ||
+      itemId === TRIAGE_INBOX_ITEM_ID ||
+      itemId.startsWith(selfInboxContPrefix));
+
   const matchedItemSet = new Set<ItemId>(priorAttachedItems);
   const answersObligationIds: ObligationId[] = [];
   let coalesceRuleId = 'builtin:coalesce_structural';
@@ -543,13 +555,17 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
     const parentSigId = index.bySourceMsg.get(replyKey);
     if (parentSigId !== undefined) {
       for (const itemId of index.itemsBySignal.get(parentSigId) ?? []) {
-        if (getItem(state, itemId) !== undefined) {
+        if (!isSelfOpenedUntriaged(itemId) && getItem(state, itemId) !== undefined) {
           matchedItemSet.add(itemId);
         }
       }
     }
     const outRef = index.outboundMsgs.get(replyKey) ?? input.extraOutboundMsgs?.get(replyKey);
-    if (outRef?.itemId !== undefined && getItem(state, outRef.itemId) !== undefined) {
+    if (
+      outRef?.itemId !== undefined &&
+      !isSelfOpenedUntriaged(outRef.itemId) &&
+      getItem(state, outRef.itemId) !== undefined
+    ) {
       matchedItemSet.add(outRef.itemId);
     }
     if (outRef?.obligationId !== undefined) {
@@ -562,7 +578,7 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
   if (threadRef !== undefined) {
     const tKey = threadKey(signal.source, signal.channel.id, threadRef);
     for (const itemId of index.itemsByThread.get(tKey) ?? []) {
-      if (getItem(state, itemId) !== undefined) {
+      if (!isSelfOpenedUntriaged(itemId) && getItem(state, itemId) !== undefined) {
         matchedItemSet.add(itemId);
       }
     }
@@ -572,16 +588,41 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
   if (
     signal.contentType === 'click' &&
     input.clickedItemId !== undefined &&
+    !isSelfOpenedUntriaged(input.clickedItemId) &&
     getItem(state, input.clickedItemId) !== undefined
   ) {
     matchedItemSet.add(input.clickedItemId);
   }
 
-  // (4) Ticket template matches (open or within reopen window of `now`)
+  // (4) Ticket template matches (open or within reopen window of `now`, or latest closed for continuation)
   for (const ticket of tickets) {
-    for (const itemId of index.itemsByTicket.get(ticket) ?? []) {
-      if (isItemWithinReopenWindow(state, itemId, now, profile)) {
+    const ticketItems = (index.itemsByTicket.get(ticket) ?? []).filter(
+      (id) => !isSelfOpenedUntriaged(id) && getItem(state, id) !== undefined,
+    );
+    const activeTicketItems = ticketItems.filter((id) =>
+      isItemWithinReopenWindow(state, id, now, profile),
+    );
+    if (activeTicketItems.length > 0) {
+      for (const itemId of activeTicketItems) {
         matchedItemSet.add(itemId);
+      }
+    } else if (ticketItems.length > 0) {
+      // All items for this ticket closed past reopen window -> pick latest closed to emit `continues` item
+      let latestId: ItemId | undefined;
+      let latestClosedAt = -1;
+      for (const itemId of ticketItems) {
+        const closedAt = getItem(state, itemId)?.closure?.at ?? -1;
+        if (
+          latestId === undefined ||
+          closedAt > latestClosedAt ||
+          (closedAt === latestClosedAt && compareStr(itemId, latestId) > 0)
+        ) {
+          latestId = itemId;
+          latestClosedAt = closedAt;
+        }
+      }
+      if (latestId !== undefined) {
+        matchedItemSet.add(latestId);
       }
     }
   }
@@ -766,6 +807,8 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
       );
 
       const inboxItem = getItem(state, TRIAGE_INBOX_ITEM_ID);
+      let targetInboxId: ItemId = TRIAGE_INBOX_ITEM_ID;
+
       if (inboxItem === undefined) {
         commands.push({
           id: `tri_open_inbox:${signal.signalId}:${String(signalRev)}`,
@@ -784,11 +827,11 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
           actor: 'system',
           payload: { itemId: TRIAGE_INBOX_ITEM_ID },
         });
-      } else {
-        if (inboxItem.status === 'closed') {
+      } else if (inboxItem.status === 'open') {
+        if (!inboxItem.pinned) {
           commands.push({
-            id: `tri_reopen_inbox:${signal.signalId}:${String(signalRev)}`,
-            type: 'item.reopen',
+            id: `tri_pin_inbox:${signal.signalId}:${String(signalRev)}`,
+            type: 'item.pin',
             actor: 'system',
             payload: { itemId: TRIAGE_INBOX_ITEM_ID },
           });
@@ -801,22 +844,89 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
             payload: { itemId: TRIAGE_INBOX_ITEM_ID, signal: signal.signalId },
           });
         }
+      } else if (isItemWithinReopenWindow(state, TRIAGE_INBOX_ITEM_ID, now, profile)) {
+        commands.push({
+          id: `tri_reopen_inbox:${signal.signalId}:${String(signalRev)}`,
+          type: 'item.reopen',
+          actor: 'system',
+          payload: { itemId: TRIAGE_INBOX_ITEM_ID },
+        });
+        if (!inboxItem.pinned) {
+          commands.push({
+            id: `tri_pin_inbox:${signal.signalId}:${String(signalRev)}`,
+            type: 'item.pin',
+            actor: 'system',
+            payload: { itemId: TRIAGE_INBOX_ITEM_ID },
+          });
+        }
+        if (!inboxItem.signals.includes(signal.signalId)) {
+          commands.push({
+            id: `tri_att_inbox:${signal.signalId}:${String(signalRev)}`,
+            type: 'item.attachSignal',
+            actor: 'system',
+            payload: { itemId: TRIAGE_INBOX_ITEM_ID, signal: signal.signalId },
+          });
+        }
+      } else {
+        // `triage:inbox` was closed past reopenWindowMs -> open a pinned continuation inbox item!
+        targetInboxId = `${TRIAGE_INBOX_ITEM_ID}:${signal.signalId}:${String(signalRev)}`;
+        const contInbox = getItem(state, targetInboxId);
+        if (contInbox === undefined) {
+          commands.push({
+            id: `tri_open_inbox_cont:${signal.signalId}:${String(signalRev)}`,
+            type: 'item.open',
+            actor: 'system',
+            payload: {
+              itemId: targetInboxId,
+              title: 'Triage Clarification Inbox (Continued)',
+              responsible: triagePartyId,
+              signals: [signal.signalId],
+              continues: TRIAGE_INBOX_ITEM_ID,
+            },
+          });
+          commands.push({
+            id: `tri_pin_inbox_cont:${signal.signalId}:${String(signalRev)}`,
+            type: 'item.pin',
+            actor: 'system',
+            payload: { itemId: targetInboxId },
+          });
+        } else {
+          if (!contInbox.pinned) {
+            commands.push({
+              id: `tri_pin_inbox_cont:${signal.signalId}:${String(signalRev)}`,
+              type: 'item.pin',
+              actor: 'system',
+              payload: { itemId: targetInboxId },
+            });
+          }
+          if (!contInbox.signals.includes(signal.signalId)) {
+            commands.push({
+              id: `tri_att_inbox_cont:${signal.signalId}:${String(signalRev)}`,
+              type: 'item.attachSignal',
+              actor: 'system',
+              payload: { itemId: targetInboxId, signal: signal.signalId },
+            });
+          }
+        }
       }
 
+      const clarifyObId = `sig_ob:clarify:${signal.signalId}:${String(signalRev)}`;
       const creditor = sender.partyId === triagePartyId ? ownerPartyId : triagePartyId;
-      commands.push({
-        id: `tri_ob_clarify:${signal.signalId}:${String(signalRev)}`,
-        type: 'obligation.create',
-        actor: 'system',
-        payload: {
-          obligationId: `sig_ob:clarify:${signal.signalId}:${String(signalRev)}`,
-          itemId: TRIAGE_INBOX_ITEM_ID,
-          debtor: sender.partyId,
-          creditor,
-          owes: 'clarification',
-          ladder: [],
-        },
-      });
+      if (getObligation(state, clarifyObId) === undefined) {
+        commands.push({
+          id: `tri_ob_clarify:${signal.signalId}:${String(signalRev)}`,
+          type: 'obligation.create',
+          actor: 'system',
+          payload: {
+            obligationId: clarifyObId,
+            itemId: targetInboxId,
+            debtor: sender.partyId,
+            creditor,
+            owes: 'clarification',
+            ladder: [],
+          },
+        });
+      }
 
       const facts: TriageFacts = { tickets: [...tickets], guards: uniqueGuards };
       commands.push(
@@ -827,7 +937,7 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
           'attached',
           'clarification',
           'builtin:ambiguity_clarification',
-          [TRIAGE_INBOX_ITEM_ID],
+          [targetInboxId],
           [],
           facts,
         ),
@@ -839,7 +949,7 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
         action: 'clarification',
         ruleId: 'builtin:ambiguity_clarification',
         commands,
-        attachedItems: [TRIAGE_INBOX_ITEM_ID],
+        attachedItems: [targetInboxId],
         candidateItemIds: sortedCandidates,
         answersObligationIds: [],
         facts,
@@ -881,17 +991,18 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
         payload: { itemId, signal: signal.signalId },
       });
     }
+    const holdObId = `sig_ob:${signal.signalId}:${String(signalRev)}`;
     const creditor =
       sender.partyId !== undefined && sender.partyId !== triagePartyId
         ? sender.partyId
         : ownerPartyId;
-    if (creditor !== triagePartyId) {
+    if (creditor !== triagePartyId && getObligation(state, holdObId) === undefined) {
       commands.push({
         id: `tri_ob:${signal.signalId}:${String(signalRev)}`,
         type: 'obligation.create',
         actor: 'system',
         payload: {
-          obligationId: `sig_ob:${signal.signalId}:${String(signalRev)}`,
+          obligationId: holdObId,
           itemId,
           debtor: triagePartyId,
           creditor,
@@ -1077,17 +1188,18 @@ export function planSignalTriage(input: PlanSignalTriageInput): TriagePlan {
     });
   }
 
+  const openObId = `sig_ob:${signal.signalId}:${String(signalRev)}`;
   const creditor =
     sender.partyId !== undefined && sender.partyId !== responsible
       ? sender.partyId
       : ownerPartyId;
-  if (creditor !== responsible) {
+  if (creditor !== responsible && getObligation(state, openObId) === undefined) {
     commands.push({
       id: `tri_ob:${signal.signalId}:${String(signalRev)}`,
       type: 'obligation.create',
       actor: 'system',
       payload: {
-        obligationId: `sig_ob:${signal.signalId}:${String(signalRev)}`,
+        obligationId: openObId,
         itemId,
         debtor: responsible,
         creditor,

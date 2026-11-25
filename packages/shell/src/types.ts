@@ -77,6 +77,7 @@ export interface WrapperSpec {
   readonly stringFlags?: readonly string[];
   readonly findExecFlags?: readonly string[];
   readonly acceptsEnvAssignments?: boolean;
+  readonly preserveOuter?: boolean;
 }
 
 export type UnwrapCommandResult =

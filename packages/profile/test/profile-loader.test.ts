@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -154,5 +154,109 @@ describe('@sheepdog/profile/loader malicious YAML defenses and last_good hot-rel
     if (resBad2.ok && resBad2.usedLastGoodFallback) {
       expect(resBad2.shouldNotify).toBe(false);
     }
+  });
+
+  it('blocks all 4 symlink escape variants (P1-5), handles double faults without throwing (P1-6), and enforces size/depth limits', () => {
+    const outer = makeTempDir();
+    const secretDir = join(outer, 'outside');
+    mkdirSync(secretDir, { recursive: true });
+    const outsidePack = join(secretDir, 'secret-pack.yaml');
+    writeFileSync(
+      outsidePack,
+      stringify({
+        schemaVersion: 1,
+        lexicon: {
+          parties: [{ id: 'leaked-seat', kind: 'seat', roles: [], displayName: 'Leaked' }],
+        },
+      }),
+      'utf8',
+    );
+
+    // 1. extends -> symlink file escaping root
+    {
+      const cfg = join(outer, 'case1-cfg');
+      const state = join(outer, 'case1-state');
+      mkdirSync(cfg, { recursive: true });
+      symlinkSync(outsidePack, join(cfg, 'link-pack.yaml'));
+      const prof = { ...STARTER_PROFILE_DATA, extends: ['link-pack.yaml'] };
+      const pf = join(cfg, 'profile.yaml');
+      writeFileSync(pf, stringify(prof), 'utf8');
+      const res = loadProfileWithLastGood({ profileFile: pf, stateDir: state });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.errorMessage).toMatch(/escapes/i);
+    }
+
+    // 2. extends -> symlink dir escaping root
+    {
+      const cfg = join(outer, 'case2-cfg');
+      const state = join(outer, 'case2-state');
+      mkdirSync(cfg, { recursive: true });
+      symlinkSync(secretDir, join(cfg, 'link-dir'));
+      const prof = { ...STARTER_PROFILE_DATA, extends: ['link-dir/secret-pack.yaml'] };
+      const pf = join(cfg, 'profile.yaml');
+      writeFileSync(pf, stringify(prof), 'utf8');
+      const res = loadProfileWithLastGood({ profileFile: pf, stateDir: state });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.errorMessage).toMatch(/escapes/i);
+    }
+
+    // 3. profile.d/evil.yaml -> symlink file escaping root
+    {
+      const cfg = join(outer, 'case3-cfg');
+      const state = join(outer, 'case3-state');
+      mkdirSync(join(cfg, 'profile.d'), { recursive: true });
+      symlinkSync(outsidePack, join(cfg, 'profile.d', '99-evil.yaml'));
+      const pf = join(cfg, 'profile.yaml');
+      writeFileSync(pf, stringify(STARTER_PROFILE_DATA), 'utf8');
+      const res = loadProfileWithLastGood({ profileFile: pf, stateDir: state });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.errorMessage).toMatch(/escapes/i);
+    }
+
+    // 4. profile.d itself -> symlink dir escaping root
+    {
+      const cfg = join(outer, 'case4-cfg');
+      const state = join(outer, 'case4-state');
+      mkdirSync(cfg, { recursive: true });
+      symlinkSync(secretDir, join(cfg, 'profile.d'));
+      const pf = join(cfg, 'profile.yaml');
+      writeFileSync(pf, stringify(STARTER_PROFILE_DATA), 'utf8');
+      const res = loadProfileWithLastGood({ profileFile: pf, stateDir: state });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.errorMessage).toMatch(/escapes/i);
+    }
+
+    // P1-6 Double Fault 1: bad profile.yaml + corrupt JSON last_good.json -> returns ok:false (never throws!)
+    {
+      const cfg = join(outer, 'df1-cfg');
+      const state = join(outer, 'df1-state');
+      mkdirSync(cfg, { recursive: true });
+      mkdirSync(state, { recursive: true });
+      const pf = join(cfg, 'profile.yaml');
+      writeFileSync(pf, 'schemaVersion: 999\n', 'utf8');
+      writeFileSync(join(state, 'last_good.json'), '{not valid json', 'utf8');
+      const res = loadProfileWithLastGood({ profileFile: pf, stateDir: state });
+      expect(res.ok).toBe(false);
+    }
+
+    // P1-6 Double Fault 2: bad profile.yaml + schema-invalid snapshot pointed by last_good.json -> ok:false (never throws!)
+    {
+      const cfg = join(outer, 'df2-cfg');
+      const state = join(outer, 'df2-state');
+      mkdirSync(cfg, { recursive: true });
+      mkdirSync(join(state, 'profiles'), { recursive: true });
+      const pf = join(cfg, 'profile.yaml');
+      writeFileSync(pf, 'schemaVersion: 999\n', 'utf8');
+      const fakeDigest = 'a'.repeat(64);
+      writeFileSync(join(state, 'last_good.json'), JSON.stringify({ version: 'prof_old', digest: fakeDigest }), 'utf8');
+      writeFileSync(join(state, 'profiles', `${fakeDigest}.json`), JSON.stringify({ schemaVersion: 999 }), 'utf8');
+      const res = loadProfileWithLastGood({ profileFile: pf, stateDir: state });
+      expect(res.ok).toBe(false);
+    }
+
+    // Depth & size limits
+    const deepYaml = `${Array.from({ length: 24 }, (_, i) => `${'  '.repeat(i)}n${String(i)}:`).join('\n')}\n${'  '.repeat(24)}leaf: 1\n`;
+    expect(() => parseProfileYaml(deepYaml, { maxDepth: 16 })).toThrow(/depth/i);
+    expect(() => parseProfileYaml('x: 1', { maxBytes: 2 })).toThrow(/size/i);
   });
 });
