@@ -195,7 +195,7 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
     profBData.grants = [
       { id: 'allow-wide', effect: 'allow', scope: { tags: ['prod_write'] } },
       { id: 'deny-new', effect: 'deny', scope: { tags: ['prod_write'], resource: 'db-prod' } },
-      { id: 'deny-crit-v2', effect: 'deny', scope: { tags: ['prod_write'], resource: 'db-critical' } },
+      { id: 'deny-crit-v2', effect: 'deny', scope: { tags: ['prod_write'], resource: 'db-critical', actor: ['worker'] } },
       { id: 'allow-safe', effect: 'allow_report', scope: { tags: ['prod_write'], resource: 'db-stage' } },
     ];
 
