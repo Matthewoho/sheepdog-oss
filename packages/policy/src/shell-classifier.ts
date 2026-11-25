@@ -98,10 +98,51 @@ const SQL_FORBIDDEN_WRITE_OR_EXEC_TOKENS: readonly string[] = [
   'LO_EXPORT',
 ];
 
+const SQL_SAFE_READONLY_FUNCTIONS = new Set([
+  'COUNT',
+  'SUM',
+  'AVG',
+  'MIN',
+  'MAX',
+  'COALESCE',
+  'NULLIF',
+  'LOWER',
+  'UPPER',
+  'LENGTH',
+  'CHAR_LENGTH',
+  'TRIM',
+  'LTRIM',
+  'RTRIM',
+  'SUBSTRING',
+  'SUBSTR',
+  'ABS',
+  'ROUND',
+  'CEIL',
+  'FLOOR',
+  'CAST',
+  'NOW',
+  'CURRENT_TIMESTAMP',
+  'CURRENT_DATE',
+  'EXTRACT',
+  'DATE_TRUNC',
+  'EXISTS',
+  'DISTINCT',
+  'IN',
+  'NOT',
+  'AND',
+  'OR',
+  'VALUES',
+  'CASE',
+  'WHEN',
+  'FILTER',
+  'OVER',
+]);
+
 /**
  * Fail-closed read-only SQL allowlist: returns true ONLY for a single clean
  * SELECT / SHOW / DESCRIBE / DESC statement with zero comments, zero psql meta-commands (`\!`),
- * zero statement chaining (`;`), and zero mutating / file-I/O / privilege keywords.
+ * zero statement chaining (`;`), zero mutating / file-I/O / privilege keywords,
+ * and ONLY allowlisted pure aggregate/scalar functions (rejects arbitrary/side-effecting calls like `pg_terminate_backend` or `nextval`).
  */
 function isStrictlyReadOnlySql(sql: string): boolean {
   if (sql.includes('/*') || sql.includes('--') || sql.includes('\\')) {
@@ -130,6 +171,14 @@ function isStrictlyReadOnlySql(sql: string): boolean {
   const paddedTokens = ` ${upper.replace(/[^A-Z0-9_]+/g, ' ')} `;
   for (const forbidden of SQL_FORBIDDEN_WRITE_OR_EXEC_TOKENS) {
     if (paddedTokens.includes(` ${forbidden} `)) {
+      return false;
+    }
+  }
+  // Reject any function invocation `<ident>(` unless `<ident>` is in the pure read-only function allowlist
+  const callRe = /\b([A-Z_][A-Z0-9_]*)\s*\(/g;
+  for (const m of upper.matchAll(callRe)) {
+    const fnName = m[1];
+    if (fnName !== undefined && !SQL_SAFE_READONLY_FUNCTIONS.has(fnName)) {
       return false;
     }
   }

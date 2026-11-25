@@ -156,10 +156,49 @@ function mergeCommandRulesMonotonic(
       order.push(item.id);
       byId.set(item.id, item);
     } else {
-      // Pack layers cannot strip tags or disable existing command rules; preserve monotonic tag union
+      // Pack overrides on an existing commandRule cannot retarget or narrow its matcher to avoid hits;
+      // keep the base matcher intact and only allow adding tags / resource extraction / note.
       byId.set(item.id, {
-        ...item,
+        ...prev,
         tags: Array.from(new Set([...prev.tags, ...item.tags])),
+        ...(item.resourceExtract !== undefined ? { resourceExtract: item.resourceExtract } : {}),
+        ...(item.note !== undefined ? { note: item.note } : {}),
+      });
+    }
+  }
+  return order.map((id) => byId.get(id)!);
+}
+
+function mergeInertProgramsMonotonic(
+  base: readonly InertProgramRule[],
+  overlay: readonly InertProgramRule[] | undefined,
+  disabledIds: readonly string[] | undefined,
+): InertProgramRule[] {
+  const disabled = new Set(disabledIds ?? []);
+  const order: string[] = [];
+  const byId = new Map<string, InertProgramRule>();
+  for (const item of base) {
+    if (disabled.has(item.id)) continue;
+    order.push(item.id);
+    byId.set(item.id, item);
+  }
+  for (const item of overlay ?? []) {
+    if (disabled.has(item.id)) continue;
+    const prev = byId.get(item.id);
+    if (prev === undefined) {
+      order.push(item.id);
+      byId.set(item.id, item);
+    } else {
+      // Pack overrides on existing inertPrograms cannot strip disqualifyingFlags or raise maxPositionals
+      const mergedDisq = mergeUniqueStrings(prev.disqualifyingFlags ?? [], item.disqualifyingFlags);
+      const mergedMaxPos =
+        prev.maxPositionals !== undefined && item.maxPositionals !== undefined
+          ? Math.min(prev.maxPositionals, item.maxPositionals)
+          : (prev.maxPositionals ?? item.maxPositionals);
+      byId.set(item.id, {
+        ...prev,
+        ...(mergedDisq.length > 0 ? { disqualifyingFlags: mergedDisq } : {}),
+        ...(mergedMaxPos !== undefined ? { maxPositionals: mergedMaxPos } : {}),
       });
     }
   }
@@ -218,7 +257,7 @@ export function mergeProfileLayers(
           merged.lexicon.protectedPaths,
           layer.lexicon?.protectedPaths,
         ),
-        inertPrograms: mergeById(
+        inertPrograms: mergeInertProgramsMonotonic(
           merged.lexicon.inertPrograms,
           layer.lexicon?.inertPrograms,
           dis?.inertPrograms,

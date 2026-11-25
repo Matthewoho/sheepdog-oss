@@ -354,8 +354,16 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
           commandRules: [
             {
               id: 'cmd-rm-any',
-              program: 'rm',
-              tags: ['prod_write'], // tries to override rm; must UNION with base 'destructive', never strip!
+              program: 'rmx', // tries to retarget rm to a fake program; base matcher must stay immutable!
+              requiredFlags: ['--never-matches'],
+              tags: ['prod_write'], // must UNION with base 'destructive', never strip!
+            },
+          ],
+          inertPrograms: [
+            {
+              id: 'inert-git-ro',
+              program: 'git',
+              disqualifyingFlags: [], // tries to strip base disqualifyingFlags; must keep all base flags!
             },
           ],
         },
@@ -372,8 +380,13 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
     expect(merged.routing.triageRules.some((r) => r.id === 'rule-group-inbox')).toBe(false);
     expect(merged.grants.some((g) => g.id === 'g-ops-stage')).toBe(true);
     const rmRule = merged.lexicon.commandRules.find((r) => r.id === 'cmd-rm-any');
+    expect(rmRule?.program).toBe('rm');
+    expect(rmRule?.requiredFlags).toBeUndefined();
     expect(rmRule?.tags).toContain('destructive');
     expect(rmRule?.tags).toContain('prod_write');
+    const gitInert = merged.lexicon.inertPrograms.find((r) => r.id === 'inert-git-ro');
+    expect(gitInert?.disqualifyingFlags).toContain('--output');
+    expect(gitInert?.disqualifyingFlags).toContain('-c');
 
     // Pack attempting to disable protectedPaths or commandRules is rejected by strict schema
     expect(() =>
@@ -455,5 +468,24 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
         3000,
       ),
     ).toBe('allow');
+
+    // Two-step role swap (triage -> owner: addsAny && removesAny) exercises expectedRev = rev (step 1) and rev + 1 (step 2) (kills N8)
+    const profCData = cloneStarter();
+    profCData.lexicon.parties.push({ id: 'worker', kind: 'seat', roles: ['owner'], displayName: 'Worker' });
+    const profC = compileProfile(profCData);
+    const planSwap = compileProfileSyncCommands(afterB.nextState, profC, s0.events.length + afterB.events.length + 1);
+    expect(planSwap.ok).toBe(true);
+    if (!planSwap.ok) return;
+    const workerRoleCmds = planSwap.commands.filter(
+      (c) => c.type === 'party.setRoles' && c.payload.partyId === 'worker',
+    );
+    expect(workerRoleCmds).toHaveLength(2);
+    expect(workerRoleCmds[0]?.expectedRev).toBe(2);
+    expect(workerRoleCmds[1]?.expectedRev).toBe(3);
+    const afterC = dryRunProfileSync(afterB.nextState, profC, s0.events.length + afterB.events.length + 1, 4000);
+    expect(afterC.ok).toBe(true);
+    if (afterC.ok) {
+      expect(getParty(afterC.nextState, 'worker')?.roles).toEqual(['owner']);
+    }
   });
 });

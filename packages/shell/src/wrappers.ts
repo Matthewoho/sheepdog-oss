@@ -77,6 +77,30 @@ export const DEFAULT_WRAPPER_SPECS: readonly WrapperSpec[] = [
     preserveOuter: true,
   },
   {
+    program: 'docker-compose',
+    subcommand: 'exec',
+    knownBooleanFlags: ['-d', '--detach', '-T', '--no-TTY', '--privileged', '-i', '-t', '-it', '-ti'],
+    valueFlags: ['-e', '--env', '-u', '--user', '-w', '--workdir', '--index', '-f', '--file', '-p', '--project-name'],
+    positionalSkipCount: 1, // service name
+    preserveOuter: true,
+  },
+  {
+    program: 'podman',
+    subcommand: 'exec',
+    knownBooleanFlags: ['-d', '--detach', '-i', '--interactive', '-t', '--tty', '--privileged', '-it', '-ti'],
+    valueFlags: ['-e', '--env', '--env-file', '-u', '--user', '-w', '--workdir', '--detach-keys', '--connection'],
+    positionalSkipCount: 1, // container name
+    preserveOuter: true,
+  },
+  {
+    program: 'nerdctl',
+    subcommand: 'exec',
+    knownBooleanFlags: ['-d', '--detach', '-i', '--interactive', '-t', '--tty', '--privileged', '-it', '-ti'],
+    valueFlags: ['-e', '--env', '--env-file', '-u', '--user', '-w', '--workdir', '-n', '--namespace'],
+    positionalSkipCount: 1, // container name
+    preserveOuter: true,
+  },
+  {
     program: 'kubectl',
     subcommand: 'exec',
     knownBooleanFlags: ['-i', '--stdin', '-t', '--tty', '-q', '--quiet', '-it', '-ti'],

@@ -95,7 +95,7 @@ export const STARTER_PROFILE_DATA: ProfileInput = {
       {
         id: 'inert-rg',
         program: 'rg',
-        disqualifyingFlags: ['--pre', '--pre-glob'],
+        disqualifyingFlags: ['--pre', '--pre-glob', '--hostname-bin'],
         valueTakingShortFlags: ['-e', '-f', '-g', '-t', '-m', '-A', '-B', '-C'],
       },
       { id: 'inert-jq', program: 'jq' },
@@ -384,6 +384,21 @@ export const STARTER_PROFILE_DATA: ProfileInput = {
       {
         id: 'cmd-docker-any',
         program: 'docker',
+        tags: ['prod_write'],
+      },
+      {
+        id: 'cmd-docker-compose-any',
+        program: 'docker-compose',
+        tags: ['prod_write'],
+      },
+      {
+        id: 'cmd-podman-any',
+        program: 'podman',
+        tags: ['prod_write'],
+      },
+      {
+        id: 'cmd-nerdctl-any',
+        program: 'nerdctl',
         tags: ['prod_write'],
       },
       {

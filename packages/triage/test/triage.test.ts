@@ -552,6 +552,10 @@ describe('@sheepdog/triage event-sourced index, coalescing, ambiguity, echo, and
         profile: crashH.profile,
         now: 1020,
       });
+      // N5 guard: once obligation.create has already landed (k === 3), replan must NOT re-emit obligation.create!
+      if (k === 3) {
+        expect(resumePlan.commands.map((c) => c.type)).toEqual(['signal.triage']);
+      }
       crashH.harness.apply(resumePlan.commands, 1025);
 
       expect(getSignal(crashH.harness.state, sThread.signalId)?.triagedAtRev, `prefix ${String(k)}`).toBe(1);
