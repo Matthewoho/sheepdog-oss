@@ -515,7 +515,8 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
         {
           conversationId: 'sess-main-1',
           transcriptPath,
-          executionNum: 2,
+          // Keep executionNum=0 so ONLY daemon-side daemonBlockCount >= 2 stops the loop (M10)!
+          executionNum: 0,
           continuationActive: false,
           terminationReason: 'done',
         },
