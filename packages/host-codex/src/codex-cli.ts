@@ -120,7 +120,27 @@ export function verifyCodexMcpConfigFile(config: CodexMcpProbeConfig): {
     };
   }
   const sectionBody = match[1] ?? '';
-  if (!sectionBody.includes(expectedReal) && !sectionBody.includes(resolve(config.expectedBinaryPath))) {
+  // Parse non-comment TOML key/value lines (`command = "..."` and `args = [...]`) to prevent comment spoofing.
+  const extractedPaths: string[] = [];
+  for (const rawLine of sectionBody.split('\n')) {
+    const uncommented = rawLine.replace(/#.*$/, '').trim();
+    if (uncommented.length === 0) continue;
+    const cmdMatch = /^command\s*=\s*["']([^"']+)["']/.exec(uncommented);
+    if (cmdMatch?.[1] !== undefined) {
+      extractedPaths.push(cmdMatch[1]);
+    }
+    const argsMatch = /^args\s*=\s*\[([\s\S]*)\]/.exec(uncommented);
+    if (argsMatch?.[1] !== undefined) {
+      const strRe = /["']([^"']+)["']/g;
+      let m = strRe.exec(argsMatch[1]);
+      while (m !== null) {
+        if (m[1] !== undefined) extractedPaths.push(m[1]);
+        m = strRe.exec(argsMatch[1]);
+      }
+    }
+  }
+  const matchesExpected = extractedPaths.some((p) => safeRealpath(p) === expectedReal);
+  if (!matchesExpected) {
     return {
       ok: false,
       detail: `MCP server '${serverName}' in '${absPath}' does not reference expected binary '${expectedReal}'`,

@@ -343,6 +343,7 @@ export class AntigravityCliHost implements HostPlugin {
       }
 
       if (this.closeProcessOnIdle && pendingPrompts.length === 0) {
+        signal.removeEventListener('abort', onAbort);
         try {
           child.stdin?.end();
         } catch {
@@ -383,11 +384,11 @@ export class AntigravityCliHost implements HostPlugin {
       }
       if (opts.hard) {
         this.activePgids.delete(pgid);
-        await killProcessGroup(pgid, this.killGraceMs);
         while (pendingPrompts.length > 0) {
           const entry = pendingPrompts.shift();
           entry?.resolveFinished({ outcome: 'interrupted' });
         }
+        await killProcessGroup(pgid, this.killGraceMs);
       }
     };
 

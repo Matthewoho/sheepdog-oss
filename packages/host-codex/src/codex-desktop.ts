@@ -192,6 +192,7 @@ export class CodexDesktopHost implements HostPlugin {
           void client.close();
         }
       }, this.preparedSessionTtlMs);
+      timer.unref();
       this.preparedSessions.set(hostSessionRef, { client, timer });
     } catch (err: unknown) {
       await client.close();
@@ -248,9 +249,9 @@ export class CodexDesktopHost implements HostPlugin {
     signal.addEventListener('abort', onAbort, { once: true });
 
     try {
+      const threadConfig = buildCodexThreadConfig(req.mcpServer);
       if (!alreadyResumed) {
         await client.verifyHookTrust(this.expectedHooks);
-        const threadConfig = buildCodexThreadConfig(req.mcpServer);
         if (req.hostSessionRef !== undefined) {
           const resumed = await client.resumeThread({
             threadId: req.hostSessionRef,
@@ -268,6 +269,14 @@ export class CodexDesktopHost implements HostPlugin {
           });
           activeThreadId = started.threadId;
         }
+      } else if (req.hostSessionRef !== undefined && Object.keys(threadConfig).length > 0) {
+        const resumed = await client.resumeThread({
+          threadId: req.hostSessionRef,
+          approvalPolicy: 'on-request',
+          sandbox: 'workspace-write',
+          config: threadConfig,
+        });
+        activeThreadId = resumed.threadId;
       }
 
       if (activeThreadId === undefined) {

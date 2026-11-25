@@ -628,9 +628,14 @@ export class AntigravityDesktopHost implements HostPlugin {
     let resolveFinished!: (info: RunFinishedInfo) => void;
     let finishedSettled = false;
 
+    const onAbort = (): void => {
+      finishOnce({ outcome: 'interrupted' });
+    };
+
     const finishOnce = (info: RunFinishedInfo): void => {
       if (finishedSettled) return;
       finishedSettled = true;
+      signal.removeEventListener('abort', onAbort);
       if (pollTimer !== undefined) {
         clearInterval(pollTimer);
         pollTimer = undefined;
@@ -652,13 +657,8 @@ export class AntigravityDesktopHost implements HostPlugin {
           finishOnce({ outcome: 'completed' });
         }
       }, Math.max(20, this.transcriptPollIntervalMs));
-      signal.addEventListener(
-        'abort',
-        () => {
-          finishOnce({ outcome: 'interrupted' });
-        },
-        { once: true },
-      );
+      pollTimer.unref();
+      signal.addEventListener('abort', onAbort, { once: true });
     }
 
     return {
