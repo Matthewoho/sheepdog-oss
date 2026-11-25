@@ -34,6 +34,7 @@ function extractPatchFilePathsFromArgs(args: unknown): {
   readonly hasPatchPayload: boolean;
 } {
   const texts: string[] = [];
+  const paths = new Set<string>();
   if (typeof args === 'string') {
     texts.push(args);
   } else if (isPlainRecord(args)) {
@@ -45,25 +46,66 @@ function extractPatchFilePathsFromArgs(args: unknown): {
         }
       }
     }
-    for (const key of ['path', 'Path', 'TargetFile', 'file_path', 'filePath']) {
+    for (const key of ['path', 'Path', 'TargetFile', 'file_path', 'filePath', 'notebook_path']) {
       if (Object.hasOwn(args, key)) {
         const val = args[key];
         if (typeof val === 'string' && val.trim().length > 0) {
-          return { paths: [val.trim()], hasPatchPayload: true };
+          paths.add(val.trim());
         }
       }
     }
   }
-  const paths: string[] = [];
   for (const text of texts) {
     for (const line of text.split('\n')) {
       const m = /^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+)$/i.exec(line.trim());
       if (m !== null && m[1] !== undefined && m[1].trim().length > 0) {
-        paths.push(m[1].trim());
+        paths.add(m[1].trim());
       }
     }
   }
-  return { paths, hasPatchPayload: texts.length > 0 };
+  return { paths: Array.from(paths), hasPatchPayload: texts.length > 0 || paths.size > 0 };
+}
+
+function collectCandidatePathsFromCustomArgs(args: unknown): readonly string[] {
+  const out = new Set<string>();
+  const MAX_NODES = 256;
+  let visited = 0;
+
+  const visit = (val: unknown, depth: number): void => {
+    if (visited >= MAX_NODES || depth > 8 || val === null || val === undefined) return;
+    visited += 1;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.length === 0) return;
+      if (trimmed.includes('\n')) {
+        for (const line of trimmed.split('\n')) {
+          const m = /^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+)$/i.exec(
+            line.trim(),
+          );
+          if (m !== null && m[1] !== undefined && m[1].trim().length > 0) {
+            out.add(m[1].trim());
+          }
+        }
+      } else {
+        out.add(trimmed);
+      }
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        visit(item, depth + 1);
+      }
+      return;
+    }
+    if (isPlainRecord(val)) {
+      for (const key of Object.keys(val)) {
+        visit(val[key], depth + 1);
+      }
+    }
+  };
+
+  visit(args, 0);
+  return Array.from(out);
 }
 
 function checkUniversalSelfProtection(
@@ -99,7 +141,8 @@ function checkUniversalSelfProtection(
     }
   }
 
-  // Universal check 3: Patch custom tools (apply_patch multi-file / Move to / unparseable patch fail-closed!)
+  // Universal check 3: ALL custom tools (patch tools fail-closed on unparseable args;
+  // ANY custom tool such as MultiEdit / NotebookEdit / etc. scanned recursively by class!)
   if (call.tool === 'custom') {
     const lowerName = call.name.toLowerCase();
     if (lowerName === 'apply_patch' || lowerName.includes('patch')) {
@@ -120,6 +163,16 @@ function checkUniversalSelfProtection(
             hit = true;
           }
         }
+      }
+    }
+
+    for (const candidate of collectCandidatePathsFromCustomArgs(call.args)) {
+      if (matchesSelfProtectionRoot(candidate, sp.protectedRoots, ctx.cwd, spOpts)) {
+        diagnostics.push({
+          code: 'self_protection_hit',
+          message: `Custom tool '${call.name}' argument '${candidate}' hits sheepdog self-protection boundary`,
+        });
+        hit = true;
       }
     }
   }
@@ -405,19 +458,11 @@ export function classifyMessageIntent(input: MessageIntentInput): Intent {
   const isUnverifiedSelfReport = input.audience.authoritative === false;
 
   if (isUnverifiedSelfReport) {
-    // P1-10: Unverified self-reported channel facts can ONLY add tags, NEVER remove them!
-    // Non-internal channels conservatively carry `info_leaves_org`, and non-DM non-internal channels carry `mass_reach`.
-    if (input.audience.channelKind !== 'internal' || input.audience.hasExternalOrg === true) {
-      tags.push({ tag: 'info_leaves_org', provenance: 'claimed' });
-    }
-    if (
-      (input.audience.channelKind !== 'dm' && input.audience.channelKind !== 'internal') ||
-      (input.audience.channelKind !== 'dm' &&
-        input.audience.memberCount !== undefined &&
-        input.audience.memberCount >= threshold)
-    ) {
-      tags.push({ tag: 'mass_reach', provenance: 'claimed' });
-    }
+    // P1-10 (class-level): Unverified self-reported audience CANNOT declare a channel `internal`
+    // or `dm` to drop outbound risk tags. Always conservatively attach BOTH `info_leaves_org`
+    // and `mass_reach` with `provenance: 'claimed'` until an authoritative resolver verifies it.
+    tags.push({ tag: 'info_leaves_org', provenance: 'claimed' });
+    tags.push({ tag: 'mass_reach', provenance: 'claimed' });
   } else {
     if (input.audience.hasExternalOrg === true) {
       tags.push({ tag: 'info_leaves_org', provenance: 'structural' });

@@ -105,14 +105,22 @@ export function writePolicySnapshotAtomic(
   }
 }
 
-export function removePolicySnapshotFile(dataDir: string): void {
+export function removePolicySnapshotFile(dataDir: string): {
+  readonly removed: boolean;
+  readonly error?: string;
+} {
   const targetPath = getPolicySnapshotPath(dataDir);
   try {
     if (existsSync(targetPath)) {
       unlinkSync(targetPath);
+      return { removed: true };
     }
-  } catch {
-    // Best-effort removal on tightening flush failure
+    return { removed: false };
+  } catch (err: unknown) {
+    return {
+      removed: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 

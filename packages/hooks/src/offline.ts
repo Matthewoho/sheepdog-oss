@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { enqueueCommandToDisk } from '@sheepdog/client';
 import { rebuildSessionIndexFromState, resolveCallerSessionContext } from '@sheepdog/delivery';
@@ -100,6 +100,94 @@ function readSnapshotFileSafe(dataDir: string): PolicySnapshotV2 | null {
 
 const RUNTIME_HOOKS_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 
+function isSheepdogPackageDir(dirPath: string): boolean {
+  const pkgPath = join(dirPath, 'package.json');
+  if (!existsSync(pkgPath)) return false;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    if (parsed !== null && typeof parsed === 'object' && Object.hasOwn(parsed, 'name')) {
+      const name: unknown = Reflect.get(parsed, 'name');
+      return typeof name === 'string' && name.startsWith('@sheepdog/');
+    }
+  } catch {
+    // ignore invalid package.json
+  }
+  return false;
+}
+
+function discoverOfflineSheepdogRoots(thisPkgDir: string): readonly string[] {
+  const found = new Set<string>();
+  const addWithReal = (p: string): void => {
+    const abs = resolve(p);
+    found.add(abs);
+    if (existsSync(abs)) {
+      try {
+        found.add(safeRealpath(abs));
+      } catch {
+        // ignore realpath error
+      }
+    }
+  };
+
+  addWithReal(thisPkgDir);
+
+  const scanScopeDir = (scopeDir: string): void => {
+    if (!existsSync(scopeDir)) return;
+    addWithReal(scopeDir);
+    try {
+      for (const entry of readdirSync(scopeDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+        addWithReal(join(scopeDir, entry.name));
+      }
+    } catch {
+      // ignore unreadable scope directory
+    }
+  };
+
+  let realThisPkg = resolve(thisPkgDir);
+  if (existsSync(realThisPkg)) {
+    try {
+      realThisPkg = safeRealpath(realThisPkg);
+    } catch {
+      // keep lexical path
+    }
+  }
+
+  for (const basePkg of [resolve(thisPkgDir), realThisPkg]) {
+    const parent = dirname(basePkg);
+    if (parent !== basePkg && existsSync(parent)) {
+      if (basename(parent) === '@sheepdog') {
+        scanScopeDir(parent);
+      } else {
+        try {
+          for (const entry of readdirSync(parent, { withFileTypes: true })) {
+            if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+            const candidate = join(parent, entry.name);
+            if (isSheepdogPackageDir(candidate)) {
+              addWithReal(candidate);
+            }
+          }
+        } catch {
+          // ignore unreadable parent directory
+        }
+      }
+    }
+
+    let cur = basePkg;
+    for (let depth = 0; depth < 6; depth += 1) {
+      const nmScope = join(cur, 'node_modules', '@sheepdog');
+      if (existsSync(nmScope)) {
+        scanScopeDir(nmScope);
+      }
+      const up = dirname(cur);
+      if (up === cur) break;
+      cur = up;
+    }
+  }
+
+  return Array.from(found);
+}
+
 function buildOfflineProtectedRoots(
   dataDir: string,
   cwd: string | undefined,
@@ -120,7 +208,9 @@ function buildOfflineProtectedRoots(
   };
   add(dataDir);
   add(join(dataDir, 'antigravity_env.json'));
-  add(RUNTIME_HOOKS_DIR);
+  for (const pkgRoot of discoverOfflineSheepdogRoots(RUNTIME_HOOKS_DIR)) {
+    add(pkgRoot);
+  }
   if (home.trim().length > 0) {
     add(join(home, '.gemini', 'config', 'hooks.json'));
     add(join(home, '.gemini', 'config', 'mcp_config.json'));

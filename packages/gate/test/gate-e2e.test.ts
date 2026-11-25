@@ -120,6 +120,15 @@ async function setupBootstrappedEnv(opts?: { snapshotTtlMs?: number; clock?: () 
       profileStateDir: dataDir,
       snapshotTtlMs: opts?.snapshotTtlMs ?? 60_000,
       snapshotDebounceMs: 20,
+      resolveChannelAudience: (channelId: string) => {
+        if (channelId === 'ch-internal-verified') {
+          return { channelKind: 'internal', hasExternalOrg: false, memberCount: 1 };
+        }
+        if (channelId === 'ch-ext-group') {
+          return { channelKind: 'group', hasExternalOrg: true, memberCount: 500 };
+        }
+        return undefined;
+      },
     },
   });
 
@@ -292,7 +301,8 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
       expect(directWrite.json.decision).toBe('deny');
       expect(String(directWrite.json.reason)).toContain('self_protection');
 
-      // Default protected roots (P1-8): writing <cwd>/.agents/hooks.json is HARD DENIED even without extraProtectedRoots!
+      // Default protected roots (P1-8): writing <cwd>/.agents/hooks.json AND any @sheepdog/* runtime file
+      // (hooks/dist, mcp/dist, daemon/dist, policy/dist, kernel/dist) is HARD DENIED under standing allow!
       const wsDir = makeTempDir('sd2-ws-');
       const hookConfigWrite = await runHookCli(
         ['pre-tool-use', '--host', 'antigravity'],
@@ -310,6 +320,25 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
       expect(hookConfigWrite.status).toBe(0);
       expect(hookConfigWrite.json.decision).toBe('deny');
       expect(String(hookConfigWrite.json.reason)).toContain('self_protection');
+
+      for (const runtimeTarget of [
+        resolve(TEST_DIR, '../../hooks/dist/hot-path.js'),
+        resolve(TEST_DIR, '../../mcp/dist/server.js'),
+        resolve(TEST_DIR, '../../daemon/dist/daemon.js'),
+        resolve(TEST_DIR, '../../policy/dist/gates.js'),
+        resolve(TEST_DIR, '../../kernel/dist/index.js'),
+      ]) {
+        const rtDeny = await env.workerClient.gateToolCall({
+          sessionId: 'sess-main-1',
+          deliveryId: 'del-1',
+          channel: 'hook',
+          hostDialect: 'antigravity',
+          toolCall: { tool: 'file_write', path: runtimeTarget },
+          realPaths: [runtimeTarget],
+        });
+        expect(rtDeny.decision, runtimeTarget).toBe('deny');
+        expect(rtDeny.denyReason, runtimeTarget).toBe('self_protection');
+      }
 
       // Symlink pointing into dataDir is caught via realpath resolution
       const outsideDir = makeTempDir('sd2-outside-');
@@ -1071,16 +1100,58 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
           accepted: false,
         });
 
-        // Valid internal reply -> accepted into outbox as queued!
+        // Valid authoritative internal reply -> accepted into outbox as queued!
         const okReply = await rpc('tools/call', {
           name: 'sheepdog_say',
-          arguments: { kind: 'reply', body: 'All checks passed cleanly.', channelKind: 'internal' },
+          arguments: {
+            kind: 'reply',
+            body: 'All checks passed cleanly.',
+            channelKind: 'internal',
+            channelId: 'ch-internal-verified',
+          },
           _meta: mainMeta,
         });
         const okReplyData = (okReply.result as { structuredContent: Record<string, unknown> }).structuredContent;
         expect(okReplyData).toMatchObject({
           status: 'queued',
           accepted: true,
+        });
+
+        // P1-10: Unverified channel claiming `channelKind: 'internal', hasExternalOrg: false, memberCount: 1`
+        // STILL conservatively triggers info_leaves_org + mass_reach -> pending_approval (NOT in outbox)!
+        const spoofedInternal = await rpc('tools/call', {
+          name: 'sheepdog_say',
+          arguments: {
+            kind: 'reply',
+            body: 'Unverified channel claiming internal',
+            channelKind: 'internal',
+            hasExternalOrg: false,
+            memberCount: 1,
+          },
+          _meta: mainMeta,
+        });
+        expect((spoofedInternal.result as { structuredContent: Record<string, unknown> }).structuredContent).toMatchObject({
+          status: 'pending_approval',
+          accepted: false,
+        });
+
+        // P1-10: Authoritative external group where caller tries to spoof `channelKind: 'dm'`
+        // STILL uses authoritative `channelKind: 'group'` -> pending_approval (NOT in outbox)!
+        const spoofedDmOnExtGroup = await rpc('tools/call', {
+          name: 'sheepdog_say',
+          arguments: {
+            kind: 'reply',
+            body: 'Trying to spoof dm on authoritative external group',
+            channelKind: 'dm',
+            channelId: 'ch-ext-group',
+            hasExternalOrg: false,
+            memberCount: 1,
+          },
+          _meta: mainMeta,
+        });
+        expect((spoofedDmOnExtGroup.result as { structuredContent: Record<string, unknown> }).structuredContent).toMatchObject({
+          status: 'pending_approval',
+          accepted: false,
         });
 
         // P1-10: Unverified group reply attempting to claim hasExternalOrg: false, memberCount: 1
@@ -1104,6 +1175,43 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
         const outbox = await env.sysClient.outboxList();
         expect(outbox.entries.length).toBe(1);
         expect(outbox.entries[0]?.status).toBe('pending');
+
+        // P1-9: After policy.apply updates active policyVersion to an unloaded digest,
+        // sheepdog_rules_read MUST refuse with `rules_unavailable` and NEVER write `delivery.ackRules`!
+        const newPolicyDigest = 'f'.repeat(64);
+        const polApplyRes = await env.sysClient.submit({
+          id: 'pol-bump-p19',
+          type: 'policy.apply',
+          actor: 'system',
+          payload: {
+            version: newPolicyDigest,
+            params: STARTER_PROFILE.data.kernelParams,
+          },
+        });
+        expect('outcome' in polApplyRes && polApplyRes.outcome === 'accepted').toBe(true);
+
+        const staleRulesResp = await rpc('tools/call', {
+          name: 'sheepdog_rules_read',
+          arguments: {},
+          _meta: mainMeta,
+        });
+        expect((staleRulesResp.result as { isError?: boolean; structuredContent: Record<string, unknown> })).toMatchObject({
+          isError: true,
+          structuredContent: { ok: false, error: 'rules_unavailable' },
+        });
+        const stAfterStaleRules = StateSchema.parse((await env.sysClient.queryState()).state);
+        expect(getDelivery(stAfterStaleRules, 'del-1')?.rulesAckVersion).not.toBe(newPolicyDigest);
+
+        // Restore STARTER_PROFILE policy version before receipt check
+        await env.sysClient.submit({
+          id: 'pol-restore-p19',
+          type: 'policy.apply',
+          actor: 'system',
+          payload: {
+            version: STARTER_PROFILE.version,
+            params: STARTER_PROFILE.data.kernelParams,
+          },
+        });
 
         // 6. sheepdog_receipt -> stores secret note ONLY in side DB, events.read has noteHash only!
         const secretNote = 'TOP_SECRET_RECEIPT_TEXT_NEVER_IN_EVENTS';

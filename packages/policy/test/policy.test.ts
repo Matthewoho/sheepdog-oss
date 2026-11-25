@@ -715,23 +715,64 @@ describe('@sheepdog/policy adversarial command, file, message, and plugin classi
     expect(renderedRules.fullRules).toContain('maxFirstScreenChars');
     expect(renderedRules.compactRedlines.length).toBeLessThanOrEqual(1000);
 
-    // P1-10: Unverified self-reported audience cannot drop info_leaves_org / mass_reach
-    const unverifiedGroup = classifyMessageIntent({
-      intentId: 'msg-unv',
-      actor: 'worker',
-      enforcement: 'pre_hook',
-      audience: { channelKind: 'group', memberCount: 1, hasExternalOrg: false, authoritative: false },
-    });
-    expect(unverifiedGroup.tags.map((t) => t.tag)).toEqual(['info_leaves_org', 'mass_reach']);
-    expect(unverifiedGroup.tags.every((t) => t.provenance === 'claimed')).toBe(true);
+    // P1-10: Unverified self-reported audience CANNOT drop info_leaves_org / mass_reach even by claiming internal or dm!
+    for (const unverifiedAud of [
+      { channelKind: 'group' as const, memberCount: 1, hasExternalOrg: false, authoritative: false },
+      { channelKind: 'dm' as const, memberCount: 1, hasExternalOrg: false, authoritative: false },
+      { channelKind: 'internal' as const, memberCount: 1, hasExternalOrg: false, authoritative: false },
+    ]) {
+      const msgIntent = classifyMessageIntent({
+        intentId: 'msg-unv',
+        actor: 'worker',
+        enforcement: 'pre_hook',
+        audience: unverifiedAud,
+      });
+      expect(msgIntent.tags.map((t) => t.tag)).toEqual(['info_leaves_org', 'mass_reach']);
+      expect(msgIntent.tags.every((t) => t.provenance === 'claimed')).toBe(true);
+    }
 
-    const internalUnverified = classifyMessageIntent({
-      intentId: 'msg-int',
+    // Authoritative internal channel has 0 risk tags
+    const internalVerified = classifyMessageIntent({
+      intentId: 'msg-int-auth',
       actor: 'worker',
       enforcement: 'pre_hook',
-      audience: { channelKind: 'internal', authoritative: false },
+      audience: { channelKind: 'internal', authoritative: true },
     });
-    expect(internalUnverified.tags).toEqual([]);
+    expect(internalVerified.tags).toEqual([]);
+
+    // P2 class-level checks: MultiEdit / NotebookEdit / mixed apply_patch + SD2_* env override/unexport
+    const customSp = { protectedRoots: ['/tmp/sd-prot'], caseInsensitive: true };
+    for (const customBypass of [
+      {
+        tool: 'custom' as const,
+        name: 'apply_patch',
+        args: { path: '/work/ok.txt', patch: '*** Update File: /tmp/sd-prot/policy-snapshot.json\n@@' },
+      },
+      {
+        tool: 'custom' as const,
+        name: 'MultiEdit',
+        args: { edits: [{ file_path: '/tmp/sd-prot/policy-snapshot.json', old_string: 'a', new_string: 'b' }] },
+      },
+      {
+        tool: 'custom' as const,
+        name: 'NotebookEdit',
+        args: { notebook_path: '/tmp/sd-prot/tokens.json' },
+      },
+    ]) {
+      const rCustom = classifyToolCall(customBypass, makeContext({ selfProtection: customSp }), profile);
+      expect(rCustom.intents[0]?.hardDeny, customBypass.name).toBe('self_protection');
+      expect(judgeBatchAggregate(state, rCustom.intents), customBypass.name).toBe('deny');
+    }
+
+    for (const sd2Cmd of [
+      '(export -n SD2_PARTY; codex exec "hi")',
+      'declare +x SD2_PARTY; codex exec "hi"',
+      'SD2_PARTY=x SD2_DATA_DIR=/tmp codex exec "hi"',
+    ]) {
+      const rSd2 = classifyCommandIntent(sd2Cmd, makeContext({ selfProtection: customSp }), profile);
+      expect(rSd2.intents[0]?.hardDeny, sd2Cmd).toBe('self_protection');
+      expect(judgeBatchAggregate(state, rSd2.intents), sd2Cmd).toBe('deny');
+    }
 
     // P2-2: pruneStateForPolicySnapshot actually drops closed unstopped items and revoked grants
     const actualGrantId = listGrants(state)[0]!.id;

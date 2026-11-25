@@ -404,16 +404,24 @@ function isSd2EnvStripEscape(
   }[],
 ): boolean {
   const hasSd2Ref = /\bSD2_[A-Z0-9_]+\b/i.test(rawCommand);
-  const hasUnsetOrEnvStrip =
+  const hasSd2Mutation =
     /\bunset\b[^\n;|&]*\bSD2_/i.test(rawCommand) ||
+    /\bexport\b[^\n;|&]*\s-[A-Za-z]*n\b[^\n;|&]*\bSD2_/i.test(rawCommand) ||
+    /\b(?:declare|typeset)\b[^\n;|&]*\s\+[A-Za-z]*x\b[^\n;|&]*\bSD2_/i.test(rawCommand) ||
     /\benv\b[^\n;|&]*(?:-u\s*=?\s*["']?SD2_|-i\b|--ignore-environment\b|--unset(?:=|\s+)["']?SD2_)/i.test(
       rawCommand,
     ) ||
     /\bexec\b[^\n;|&]*\s-[A-Za-z]*c\b/i.test(rawCommand) ||
-    /\bSD2_[A-Z0-9_]+=(?:""|''|\s|$)/.test(rawCommand);
+    /\bSD2_[A-Z0-9_]+=/i.test(rawCommand);
   const mentionsHost = /\b(?:codex|agy|antigravity|claude|agentapi)\b/i.test(rawCommand);
 
-  if (hasUnsetOrEnvStrip && (hasSd2Ref || mentionsHost)) {
+  // Class-level rule: ANY command that BOTH references `SD2_*` AND mentions a host binary
+  // (e.g. `(export -n SD2_PARTY; codex)`, `declare +x SD2_PARTY; codex`, `SD2_PARTY=x codex`)
+  // OR explicitly unsets/unexports/mutates `SD2_*` is hard-denied by self-protection!
+  if (hasSd2Ref && mentionsHost) {
+    return true;
+  }
+  if (hasSd2Mutation && (hasSd2Ref || mentionsHost)) {
     return true;
   }
 

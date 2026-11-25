@@ -1,6 +1,6 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   GateReceiptParamsSchema,
@@ -40,6 +40,7 @@ import {
   type Event,
   type Intent,
   type IntentDenyReason,
+  type SignalChannelKind,
   type State,
 } from '@sheepdog/kernel';
 import {
@@ -62,6 +63,7 @@ import {
 } from './snapshot-writer.js';
 
 export interface AuthoritativeChannelAudience {
+  readonly channelKind: SignalChannelKind;
   readonly hasExternalOrg?: boolean;
   readonly memberCount?: number;
 }
@@ -130,6 +132,82 @@ function resolveRealOrParent(rawPath: string): string {
   return abs;
 }
 
+function isSheepdogPackageDir(dirPath: string): boolean {
+  const pkgPath = join(dirPath, 'package.json');
+  if (!existsSync(pkgPath)) return false;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    if (parsed !== null && typeof parsed === 'object' && Object.hasOwn(parsed, 'name')) {
+      const name: unknown = Reflect.get(parsed, 'name');
+      return typeof name === 'string' && name.startsWith('@sheepdog/');
+    }
+  } catch {
+    // ignore invalid package.json
+  }
+  return false;
+}
+
+function discoverSheepdogRuntimeRoots(thisPkgDir: string): readonly string[] {
+  const discovered = new Set<string>();
+  const addWithReal = (p: string): void => {
+    const abs = resolve(p);
+    discovered.add(abs);
+    discovered.add(resolveRealOrParent(abs));
+  };
+
+  addWithReal(thisPkgDir);
+
+  const scanScopeDir = (scopeDir: string): void => {
+    if (!existsSync(scopeDir)) return;
+    addWithReal(scopeDir);
+    try {
+      for (const entry of readdirSync(scopeDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+        addWithReal(join(scopeDir, entry.name));
+      }
+    } catch {
+      // ignore unreadable scope directory
+    }
+  };
+
+  // 1. Sibling @sheepdog/* packages (covers both monorepo `packages/*` and `node_modules/@sheepdog/*`)
+  const realThisPkg = resolveRealOrParent(thisPkgDir);
+  for (const basePkg of [thisPkgDir, realThisPkg]) {
+    const parent = dirname(basePkg);
+    if (parent !== basePkg && existsSync(parent)) {
+      if (basename(parent) === '@sheepdog') {
+        scanScopeDir(parent);
+      } else {
+        try {
+          for (const entry of readdirSync(parent, { withFileTypes: true })) {
+            if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+            const candidate = join(parent, entry.name);
+            if (isSheepdogPackageDir(candidate)) {
+              addWithReal(candidate);
+            }
+          }
+        } catch {
+          // ignore unreadable parent directory
+        }
+      }
+    }
+
+    // 2. Installed `node_modules/@sheepdog` walking up ancestors
+    let cur = basePkg;
+    for (let depth = 0; depth < 6; depth += 1) {
+      const nmScope = join(cur, 'node_modules', '@sheepdog');
+      if (existsSync(nmScope)) {
+        scanScopeDir(nmScope);
+      }
+      const up = dirname(cur);
+      if (up === cur) break;
+      cur = up;
+    }
+  }
+
+  return Array.from(discovered);
+}
+
 function buildProtectedRoots(
   dataDir: string,
   profileStateDir: string | undefined,
@@ -144,7 +222,9 @@ function buildProtectedRoots(
   };
   add(dataDir);
   add(join(dataDir, 'antigravity_env.json'));
-  add(RUNTIME_GATE_DIR);
+  for (const pkgRoot of discoverSheepdogRuntimeRoots(RUNTIME_GATE_DIR)) {
+    add(pkgRoot);
+  }
   if (profileStateDir !== undefined) {
     add(profileStateDir);
   }
@@ -425,9 +505,11 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           flushSnapshotNow(ctx);
         } catch (err) {
           // P2-1: If tightening flush fails, unlink stale snapshot so offline hooks fail closed!
-          removePolicySnapshotFile(ctx.dataDir);
+          const unlinkRes = removePolicySnapshotFile(ctx.dataDir);
           ctx.logger.error('policy_snapshot_tightening_flush_failed', {
             error: err instanceof Error ? err.message : String(err),
+            staleSnapshotRemoved: unlinkRes.removed,
+            ...(unlinkRes.error !== undefined ? { unlinkError: unlinkRes.error } : {}),
           });
         }
       } else {
@@ -1217,6 +1299,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               ? options.resolveChannelAudience?.(p.audience.channelId)
               : undefined;
           const isAuthoritative = authAudience !== undefined;
+          const effectiveChannelKind = isAuthoritative
+            ? authAudience.channelKind
+            : p.audience.channelKind;
           const mergedHasExternalOrg = isAuthoritative
             ? authAudience.hasExternalOrg === true || p.audience.hasExternalOrg === true
             : p.audience.hasExternalOrg;
@@ -1230,7 +1315,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             actor: partyId,
             enforcement: 'pre_hook',
             audience: {
-              channelKind: p.audience.channelKind,
+              channelKind: effectiveChannelKind,
               authoritative: isAuthoritative,
               ...(mergedMemberCount !== undefined ? { memberCount: mergedMemberCount } : {}),
               ...(mergedHasExternalOrg !== undefined

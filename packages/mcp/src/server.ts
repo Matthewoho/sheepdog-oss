@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { SheepdogClient, SheepdogRpcError } from '@sheepdog/client';
 import {
@@ -9,6 +11,7 @@ import {
 } from '@sheepdog/kernel';
 import { matchPrecedents, renderProfileRules } from '@sheepdog/policy';
 import type { CompiledProfile } from '@sheepdog/profile';
+import { loadProfileSnapshotByDigest } from '@sheepdog/profile/loader';
 import { z } from 'zod';
 
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
@@ -21,6 +24,7 @@ export interface McpServerOptions {
   readonly boundDeliveryId?: string;
   readonly profile?: CompiledProfile;
   readonly rulesText?: string;
+  readonly rulesPolicyVersion?: string;
   readonly compactRedlinesText?: string;
   readonly rpcTimeoutMs?: number;
   readonly sayRetryAttempts?: number;
@@ -259,9 +263,11 @@ export class SheepdogMcpServer {
   private readonly rpcTimeoutMs: number;
   private readonly sayRetryAttempts: number;
   private readonly ackedVersionsByDelivery = new Map<string, string>();
+  private activeProfile: CompiledProfile | undefined;
 
   constructor(options: McpServerOptions) {
     this.options = options;
+    this.activeProfile = options.profile;
     this.client = new SheepdogClient({
       dataDir: options.dataDir,
       token: options.token,
@@ -661,24 +667,113 @@ export class SheepdogMcpServer {
           );
         }
         const del = delParsed.data;
-        const policyVersion = ctxRes.policyVersion ?? 'unknown';
-
-        // P1-9: NEVER return placeholder rules or ack rules without a real loaded profile / explicit rulesText!
-        const renderedProfile =
-          this.options.profile !== undefined ? renderProfileRules(this.options.profile) : null;
-        const fullRules = this.options.rulesText ?? renderedProfile?.fullRules;
-        const compactRules = (
-          this.options.compactRedlinesText ??
-          renderedProfile?.compactRedlines ??
-          fullRules?.slice(0, 1000)
-        )?.slice(0, 1000);
-
-        if (fullRules === undefined || fullRules.trim().length === 0) {
+        const policyVersion = ctxRes.policyVersion;
+        if (
+          policyVersion === undefined ||
+          policyVersion === null ||
+          policyVersion.trim().length === 0
+        ) {
           return makeToolResult(
             {
               ok: false,
               error: 'rules_unavailable',
-              message: 'Cannot acknowledge rules: compiled profile is not loaded in sd2-mcp',
+              message: 'Cannot acknowledge rules: active policy version is not set in kernel',
+            },
+            true,
+          );
+        }
+
+        // P1-9: Verify rendered rules match the CURRENT kernel `policyVersion`!
+        // If our cached profile is stale after `policy.applied`, reload from `<dataDir>/profiles/<digest>.json`;
+        // if still missing or mismatched, refuse with `rules_unavailable` and NEVER write `delivery.ackRules`!
+        const matchesPolicyVersion = (prof: CompiledProfile, targetVer: string): boolean => {
+          if (/^[0-9a-f]{64}$/i.test(targetVer)) {
+            return prof.digest.toLowerCase() === targetVer.toLowerCase();
+          }
+          return prof.version === targetVer || prof.digest === targetVer;
+        };
+
+        let fullRules: string | undefined;
+        let compactRules: string | undefined;
+
+        if (this.options.rulesText !== undefined) {
+          if (
+            this.options.rulesPolicyVersion !== undefined &&
+            this.options.rulesPolicyVersion !== policyVersion
+          ) {
+            return makeToolResult(
+              {
+                ok: false,
+                error: 'rules_unavailable',
+                message: `Configured rulesText version '${this.options.rulesPolicyVersion}' does not match active policy version '${policyVersion}'`,
+              },
+              true,
+            );
+          }
+          fullRules = this.options.rulesText;
+          compactRules = (
+            this.options.compactRedlinesText ?? this.options.rulesText.slice(0, 1000)
+          ).slice(0, 1000);
+        } else {
+          let matchedProfile: CompiledProfile | null =
+            this.activeProfile !== undefined && matchesPolicyVersion(this.activeProfile, policyVersion)
+              ? this.activeProfile
+              : null;
+
+          if (matchedProfile === null) {
+            if (/^[0-9a-f]{64}$/i.test(policyVersion)) {
+              const reloaded = loadProfileSnapshotByDigest(this.options.dataDir, policyVersion);
+              if (reloaded !== null && matchesPolicyVersion(reloaded, policyVersion)) {
+                this.activeProfile = reloaded;
+                matchedProfile = reloaded;
+              }
+            } else {
+              // Check latest policy-snapshot.json to discover updated profileDigest matching `policyVersion`
+              const snapPath = join(resolve(this.options.dataDir), 'policy-snapshot.json');
+              if (existsSync(snapPath)) {
+                try {
+                  const snapRaw: unknown = JSON.parse(readFileSync(snapPath, 'utf8'));
+                  if (snapRaw !== null && typeof snapRaw === 'object') {
+                    const snapDigest: unknown = Reflect.get(snapRaw, 'profileDigest');
+                    if (typeof snapDigest === 'string' && /^[0-9a-f]{64}$/i.test(snapDigest)) {
+                      const reloaded = loadProfileSnapshotByDigest(this.options.dataDir, snapDigest);
+                      if (reloaded !== null && matchesPolicyVersion(reloaded, policyVersion)) {
+                        this.activeProfile = reloaded;
+                        matchedProfile = reloaded;
+                      }
+                    }
+                  }
+                } catch {
+                  // ignore snapshot read error
+                }
+              }
+            }
+          }
+
+          if (matchedProfile === null) {
+            return makeToolResult(
+              {
+                ok: false,
+                error: 'rules_unavailable',
+                message: `Cannot acknowledge rules: profile for active policy version '${policyVersion}' is unavailable`,
+              },
+              true,
+            );
+          }
+
+          const renderedProfile = renderProfileRules(matchedProfile);
+          fullRules = renderedProfile.fullRules;
+          compactRules = (
+            this.options.compactRedlinesText ?? renderedProfile.compactRedlines
+          ).slice(0, 1000);
+        }
+
+        if (fullRules.trim().length === 0) {
+          return makeToolResult(
+            {
+              ok: false,
+              error: 'rules_unavailable',
+              message: 'Cannot acknowledge rules: compiled profile rendered empty rules',
             },
             true,
           );
@@ -722,7 +817,7 @@ export class SheepdogMcpServer {
             true,
           );
         }
-        if (this.options.profile === undefined) {
+        if (this.activeProfile === undefined) {
           return makeToolResult({ precedents: [] });
         }
         const tags: readonly RiskTag[] | undefined = parsed.data.tags;
@@ -732,7 +827,7 @@ export class SheepdogMcpServer {
             ...(parsed.data.resources !== undefined ? { resources: parsed.data.resources } : {}),
             ...(parsed.data.parties !== undefined ? { parties: parsed.data.parties } : {}),
           },
-          this.options.profile,
+          this.activeProfile,
         );
         return makeToolResult({ precedents: hits });
       }

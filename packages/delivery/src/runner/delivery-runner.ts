@@ -50,6 +50,8 @@ export interface DeliveryRunnerOptions {
   readonly partyTokenFiles?: ReadonlyMap<string, string>;
   readonly maxConcurrentNewSessionsPerParty?: number;
   readonly verifyTimeoutMs?: number;
+  readonly autoStartEventWatcher?: boolean;
+  readonly eventWatcherPollMs?: number;
   readonly clock?: () => number;
   readonly onHostQuarantined?: (hostKind: HostKind, reason: string) => void;
 }
@@ -88,6 +90,8 @@ export class DeliveryRunner {
   private readonly partyTokenFiles: ReadonlyMap<string, string>;
   private readonly maxConcurrentNewSessionsPerParty: number;
   private readonly verifyTimeoutMs: number;
+  private readonly autoStartEventWatcher: boolean;
+  private readonly eventWatcherPollMs: number;
   private readonly clock: () => number;
   private readonly onHostQuarantined?: (hostKind: HostKind, reason: string) => void;
 
@@ -100,6 +104,7 @@ export class DeliveryRunner {
   private watcherTimer: NodeJS.Timeout | undefined;
   private watcherSeq = 0;
   private watcherRunning = false;
+  private watcherExplicit = false;
 
   constructor(options: DeliveryRunnerOptions) {
     this.client = options.client;
@@ -108,6 +113,8 @@ export class DeliveryRunner {
     this.partyTokenFiles = options.partyTokenFiles ?? new Map();
     this.maxConcurrentNewSessionsPerParty = options.maxConcurrentNewSessionsPerParty ?? 1;
     this.verifyTimeoutMs = options.verifyTimeoutMs ?? 300_000;
+    this.autoStartEventWatcher = options.autoStartEventWatcher ?? true;
+    this.eventWatcherPollMs = options.eventWatcherPollMs ?? 150;
     this.clock = options.clock ?? (() => Date.now());
     if (options.onHostQuarantined !== undefined) {
       this.onHostQuarantined = options.onHostQuarantined;
@@ -466,6 +473,12 @@ export class DeliveryRunner {
       throw err;
     }
 
+    // Auto-start event watcher while active runs exist so post-start `item.stop` / `delivery.cancel`
+    // is never missed even when the caller did not manually invoke `startEventWatcher()`!
+    if (this.autoStartEventWatcher && this.watcherTimer === undefined) {
+      await this.startEventWatcherInternal(this.eventWatcherPollMs, false);
+    }
+
     // Attach background completion settlement
     void run.finished
       .then(async (fin) => {
@@ -531,6 +544,10 @@ export class DeliveryRunner {
       this.activeBySession.delete(sessionRef);
     }
     removeRunPidRecord(this.dataDir, deliveryId);
+    if (!this.watcherExplicit && this.activeRuns.size === 0 && this.watcherTimer !== undefined) {
+      clearInterval(this.watcherTimer);
+      this.watcherTimer = undefined;
+    }
   }
 
   private async handlePostDispatchError(
@@ -684,7 +701,18 @@ export class DeliveryRunner {
    * and `delivery.cancelled` by cancelling running host process groups.
    */
   async startEventWatcher(pollIntervalMs = 150): Promise<void> {
+    this.watcherExplicit = true;
+    await this.startEventWatcherInternal(pollIntervalMs, true);
+  }
+
+  private async startEventWatcherInternal(
+    pollIntervalMs: number,
+    explicit: boolean,
+  ): Promise<void> {
     if (this.watcherTimer !== undefined) {
+      if (explicit) {
+        this.watcherExplicit = true;
+      }
       return;
     }
     const init = await this.client.queryState();
@@ -710,9 +738,11 @@ export class DeliveryRunner {
     this.watcherTimer = setInterval(() => {
       void pollOnce();
     }, Math.max(25, pollIntervalMs));
+    this.watcherTimer.unref();
   }
 
   stopEventWatcher(): void {
+    this.watcherExplicit = false;
     if (this.watcherTimer !== undefined) {
       clearInterval(this.watcherTimer);
       this.watcherTimer = undefined;

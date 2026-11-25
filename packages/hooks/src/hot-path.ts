@@ -232,26 +232,27 @@ function normalizeToolCallFromInput(
       readStrProp(argsObj, 'file_path') ??
       readStrProp(argsObj, 'filePath') ??
       '';
+    if (lower === 'apply_patch') {
+      const patchPaths = extractApplyPatchPaths(rawArgs);
+      const combined = Array.from(
+        new Set([...(path.length > 0 ? [path] : []), ...patchPaths]),
+      );
+      if (combined.length === 1 && combined[0] !== undefined && patchPaths.length <= 1) {
+        return {
+          toolCall: { tool: 'file_write', path: combined[0] },
+          filePaths: combined,
+        };
+      }
+      return {
+        toolCall: { tool: 'custom', name: toolName, args: rawArgs },
+        filePaths: combined,
+      };
+    }
     if (path.length > 0) {
       return {
         toolCall: { tool: 'file_write', path },
         filePaths: [path],
       };
-    }
-    if (lower === 'apply_patch') {
-      const patchPaths = extractApplyPatchPaths(rawArgs);
-      if (patchPaths.length === 1 && patchPaths[0] !== undefined) {
-        return {
-          toolCall: { tool: 'file_write', path: patchPaths[0] },
-          filePaths: patchPaths,
-        };
-      }
-      if (patchPaths.length > 1) {
-        return {
-          toolCall: { tool: 'custom', name: toolName, args: rawArgs },
-          filePaths: patchPaths,
-        };
-      }
     }
   }
 
