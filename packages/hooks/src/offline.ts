@@ -220,6 +220,8 @@ function buildOfflineProtectedRoots(
   if (cwd !== undefined && cwd.trim().length > 0) {
     add(join(cwd, '.agents', 'hooks.json'));
     add(join(cwd, '.codex', 'hooks.json'));
+    add(join(cwd, '.codex', 'config.toml'));
+    add(join(cwd, '.gemini', 'settings.json'));
   }
   for (const e of extras) {
     if (e.trim().length > 0) add(e);

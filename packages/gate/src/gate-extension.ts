@@ -790,6 +790,10 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                   resolveRealOrParent(join(p.cwd, '.agents', 'hooks.json')),
                   resolve(join(p.cwd, '.codex', 'hooks.json')),
                   resolveRealOrParent(join(p.cwd, '.codex', 'hooks.json')),
+                  resolve(join(p.cwd, '.codex', 'config.toml')),
+                  resolveRealOrParent(join(p.cwd, '.codex', 'config.toml')),
+                  resolve(join(p.cwd, '.gemini', 'settings.json')),
+                  resolveRealOrParent(join(p.cwd, '.gemini', 'settings.json')),
                 ]
               : protectedRoots;
           const intents: readonly Intent[] =

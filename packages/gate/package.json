@@ -27,6 +27,8 @@
     "zod": "^3.24.0"
   },
   "devDependencies": {
+    "@sheepdog/host-antigravity": "workspace:*",
+    "@sheepdog/host-codex": "workspace:*",
     "@sheepdog/store": "workspace:*"
   }
 }

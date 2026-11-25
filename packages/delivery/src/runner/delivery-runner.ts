@@ -432,8 +432,10 @@ export class DeliveryRunner {
     this.activeRuns.set(deliveryId, activeRec);
     this.activeBySession.set(accepted.hostSessionRef, activeRec);
 
-    // Check if rules ack can be inherited from an earlier delivery on the same hostSessionRef
-    const freshState = await this.fetchKernelState();
+    // Capture pre-start sequence BEFORE submitting `delivery.start` so an `item.stop` landing
+    // between `delivery.start` and watcher startup can NEVER be missed!
+    const preStartRes = await this.client.queryState();
+    const freshState = StateSchema.parse(preStartRes.state);
     const sessionIdx = rebuildSessionIndexFromState(freshState);
     const inheritFrom =
       freshState.policy !== null
@@ -473,10 +475,10 @@ export class DeliveryRunner {
       throw err;
     }
 
-    // Auto-start event watcher while active runs exist so post-start `item.stop` / `delivery.cancel`
-    // is never missed even when the caller did not manually invoke `startEventWatcher()`!
+    // Auto-start event watcher seeded from `preStartRes.seq` (BEFORE `delivery.start`) and run an
+    // immediate poll so zero `item.stop` / `delivery.cancel` events can slip through the startup gap!
     if (this.autoStartEventWatcher && this.watcherTimer === undefined) {
-      await this.startEventWatcherInternal(this.eventWatcherPollMs, false);
+      await this.startEventWatcherInternal(this.eventWatcherPollMs, false, preStartRes.seq);
     }
 
     // Attach background completion settlement
@@ -708,6 +710,7 @@ export class DeliveryRunner {
   private async startEventWatcherInternal(
     pollIntervalMs: number,
     explicit: boolean,
+    initialSeq?: number,
   ): Promise<void> {
     if (this.watcherTimer !== undefined) {
       if (explicit) {
@@ -715,8 +718,12 @@ export class DeliveryRunner {
       }
       return;
     }
-    const init = await this.client.queryState();
-    this.watcherSeq = init.seq;
+    if (initialSeq !== undefined) {
+      this.watcherSeq = initialSeq;
+    } else {
+      const init = await this.client.queryState();
+      this.watcherSeq = init.seq;
+    }
     const pollOnce = async (): Promise<void> => {
       if (this.watcherRunning) return;
       this.watcherRunning = true;
@@ -735,6 +742,7 @@ export class DeliveryRunner {
         this.watcherRunning = false;
       }
     };
+    await pollOnce();
     this.watcherTimer = setInterval(() => {
       void pollOnce();
     }, Math.max(25, pollIntervalMs));
