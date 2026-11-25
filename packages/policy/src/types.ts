@@ -20,6 +20,8 @@ export type HostDialect = 'antigravity' | 'codex';
 
 export interface SelfProtectionConfig {
   readonly protectedRoots: readonly string[];
+  readonly homeDir?: string;
+  readonly caseInsensitive?: boolean;
 }
 
 export type ToolCall =
@@ -80,6 +82,13 @@ export interface AudienceFacts {
   readonly memberCount?: number;
   readonly hasExternalOrg?: boolean;
   readonly massReachThreshold?: number;
+  /**
+   * When `false`, audience facts come from an untrusted/self-reported caller (e.g., MCP `say.submit`
+   * without verified channel metadata). Self-reported facts may ONLY add risk tags, NEVER omit them:
+   * non-internal channels conservatively receive `info_leaves_org`, and non-DM/non-internal channels
+   * conservatively receive `mass_reach`.
+   */
+  readonly authoritative?: boolean;
 }
 
 export interface MessageIntentInput {
@@ -189,4 +198,11 @@ export interface OfflineToolGateResult {
   readonly ownMcpTool?: boolean;
   readonly exitPlanMode?: boolean;
   readonly rawEffect?: Effect;
+}
+
+export interface RenderedProfileRules {
+  readonly policyVersion: string;
+  readonly profileDigest: string;
+  readonly fullRules: string;
+  readonly compactRedlines: string;
 }

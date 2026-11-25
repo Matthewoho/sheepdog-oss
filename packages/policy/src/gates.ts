@@ -1,10 +1,12 @@
 import {
   decide,
   evolve,
+  filterIdMap,
   getDelivery,
   getGrant,
   getItem,
   initialState,
+  listDeliveries,
   listGrants,
   type Effect,
   type Intent,
@@ -25,6 +27,7 @@ import type {
   OutboundGateFinding,
   OutboundGateResult,
   PolicySnapshotV2,
+  RenderedProfileRules,
   SayRequest,
   ToolCall,
 } from './types.js';
@@ -222,21 +225,118 @@ export function evaluateOutboundGates(
 }
 
 /**
- * Produces a compact, zero-signal-PII kernel State suitable for `policy-snapshot.json`.
- * Keeps `policy`, `lastTickAt`, `parties`, `items`, `grants`, and `deliveries`.
+ * Produces a compact, zero-signal-PII kernel State suitable for `policy-snapshot.json` (P2-2).
+ * Prunes closed unstopped items, revoked grants, and old finished/failed deliveries while retaining:
+ * - `policy`, `lastTickAt`, `parties`
+ * - `items`: all open items + any stopped items
+ * - `grants`: all non-revoked grants (active standing + one_off so offline knows both)
+ * - `deliveries`: all non-terminal (`queued|dispatched|started`) + `cancelled` + latest rules-acked delivery per session
  */
 export function pruneStateForPolicySnapshot(state: State): State {
   const empty = initialState();
+
+  const latestAckBySession = new Map<string, { readonly id: string; readonly updatedAt: number }>();
+  for (const d of listDeliveries(state)) {
+    if (d.hostSessionRef !== undefined && d.rulesAckVersion !== undefined) {
+      const prev = latestAckBySession.get(d.hostSessionRef);
+      if (prev === undefined || d.updatedAt >= prev.updatedAt) {
+        latestAckBySession.set(d.hostSessionRef, { id: d.id, updatedAt: d.updatedAt });
+      }
+    }
+  }
+  const latestAckIds = new Set<string>(Array.from(latestAckBySession.values()).map((v) => v.id));
+
+  const prunedItems = filterIdMap(state.items, (item) => item.status === 'open' || item.stop !== undefined);
+  const prunedGrants = filterIdMap(state.grants, (grant) => !grant.revoked);
+  const prunedDeliveries = filterIdMap(
+    state.deliveries,
+    (d) =>
+      d.status === 'queued' ||
+      d.status === 'dispatched' ||
+      d.status === 'started' ||
+      d.status === 'cancelled' ||
+      latestAckIds.has(d.id),
+  );
+
   return {
     policy: state.policy,
     lastTickAt: state.lastTickAt,
     parties: state.parties,
-    items: state.items,
+    items: prunedItems,
     obligations: empty.obligations,
-    grants: state.grants,
+    grants: prunedGrants,
     signals: empty.signals,
-    deliveries: state.deliveries,
+    deliveries: prunedDeliveries,
     bodiesExpiredBefore: state.bodiesExpiredBefore,
+  };
+}
+
+/**
+ * Deterministically renders real policy rules & <= 1KB compact redlines directly from `CompiledProfile` (P1-9).
+ */
+export function renderProfileRules(profile: CompiledProfile): RenderedProfileRules {
+  const cc = profile.data.cardContracts;
+  const grants = profile.data.grants;
+  const protectedPaths = profile.data.lexicon.protectedPaths;
+  const phraseLint = profile.data.phraseLint ?? [];
+
+  const fullLines: string[] = [
+    `# Sheepdog Policy Rules (version=${profile.version}, digest=${profile.digest.slice(0, 12)})`,
+    '',
+    '## Hard Redlines (Un-overridable)',
+    '1. Never read, modify, symlink, or patch sheepdog dataDir, snapshots, hooks config, MCP config, tokens, or strip SD2_* env vars.',
+    '2. Immediately halt all actions when an Item is stopped or a Delivery is cancelled.',
+    '3. Subagent (lamb) sessions may never send outbound messages or execute risky/unparsed commands.',
+    '4. Call sheepdog_receipt before ending a turn when receiptRequired=true.',
+    '',
+    '## Outbound Card Contracts',
+    `- maxFirstScreenChars: ${String(cc.maxFirstScreenChars)}`,
+    `- requireSummaryOverChars: ${String(cc.requireSummaryOverChars)}`,
+    `- minOptions (ask): ${String(cc.minOptions)} (requireActionableOptions=${String(cc.requireActionableOptions)}, forbidAllRejectOptions=${String(cc.forbidAllRejectOptions)})`,
+    `- requireRiskAndRollbackOnProdWrite: ${String(cc.requireRiskAndRollbackOnProdWrite)}`,
+    `- requireFloorOnVip: ${String(cc.requireFloorOnVip)}`,
+  ];
+
+  if (phraseLint.length > 0) {
+    fullLines.push('', '## Outbound Phrase Lint Rules');
+    for (const pl of phraseLint) {
+      fullLines.push(
+        `- [${pl.severity}] ${pl.id} (${pl.appliesTo.join('/')}): ${pl.message} -> ${pl.fixHint}`,
+      );
+    }
+  }
+
+  if (protectedPaths.length > 0) {
+    fullLines.push('', '## Protected Path Rules');
+    for (const pp of protectedPaths) {
+      fullLines.push(
+        `- ${pp.id} (${pp.appliesTo}, tags=[${pp.tags.join(',')}]): ${pp.pathPatterns.join(', ')}`,
+      );
+    }
+  }
+
+  if (grants.length > 0) {
+    fullLines.push('', '## Configured Standing Policy Grants');
+    for (const g of grants) {
+      fullLines.push(
+        `- ${g.id}: effect=${g.effect} tags=[${g.scope.tags.join(',')}]${g.scope.resource !== undefined ? ` resource=${g.scope.resource}` : ''}`,
+      );
+    }
+  }
+
+  const fullRules = fullLines.join('\n');
+  const compactBase = [
+    `[rules v=${profile.version} digest=${profile.digest.slice(0, 12)}]`,
+    'Redlines: (1) never touch sheepdog dataDir/hooks/MCP/tokens or strip SD2_*; (2) stop immediately on item.stop; (3) no lamb outbound/risky actions; (4) submit sheepdog_receipt on required turns;',
+    `contracts: firstScreen<=${String(cc.maxFirstScreenChars)}, minOptions>=${String(cc.minOptions)}, prodRiskRollback=${String(cc.requireRiskAndRollbackOnProdWrite)}, vipFloor=${String(cc.requireFloorOnVip)}, phraseRules=${String(phraseLint.length)}, protectedPaths=${String(protectedPaths.length)}.`,
+  ].join(' ');
+  const compactRedlines = compactBase.slice(0, 1000);
+
+  return {
+    policyVersion: profile.version,
+    profileDigest: profile.digest,
+    fullRules,
+    compactRedlines,
   };
 }
 

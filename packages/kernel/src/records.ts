@@ -236,6 +236,26 @@ export function valuesOf<V>(table: IdMap<V>): V[] {
   return values;
 }
 
+export function filterIdMap<V>(table: IdMap<V>, predicate: (value: V, id: string) => boolean): IdMap<V> {
+  const kept: Array<readonly [string, V]> = [];
+  for (const bk0 of Object.keys(table.buckets)) {
+    const l1 = readOwnProp(table.buckets, bk0);
+    if (l1 === undefined) continue;
+    for (const bk1 of Object.keys(l1)) {
+      const leaf = readOwnProp(l1, bk1);
+      if (leaf === undefined) continue;
+      for (const entryKey of Object.keys(leaf)) {
+        const val = readOwnProp(leaf, entryKey);
+        const id = decodeEntryKey(entryKey);
+        if (val !== undefined && predicate(val, id)) {
+          kept.push([id, val]);
+        }
+      }
+    }
+  }
+  return setManyById(emptyIdMap<V>(), kept);
+}
+
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
 }

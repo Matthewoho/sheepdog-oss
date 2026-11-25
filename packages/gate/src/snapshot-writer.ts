@@ -105,13 +105,39 @@ export function writePolicySnapshotAtomic(
   }
 }
 
+export function removePolicySnapshotFile(dataDir: string): void {
+  const targetPath = getPolicySnapshotPath(dataDir);
+  try {
+    if (existsSync(targetPath)) {
+      unlinkSync(targetPath);
+    }
+  } catch {
+    // Best-effort removal on tightening flush failure
+  }
+}
+
 /**
- * Safe reader verifying: regular file (not symlink), owner uid match, valid schema, and embedded sha256.
- * Returns `null` on missing, symlink, uid mismatch, corrupt JSON, or digest mismatch.
+ * Safe reader verifying: dataDir non-symlink/owner/not group-world-writable,
+ * file regular (not symlink), owner uid match, 0600 permissions, valid schema, and embedded sha256.
+ * Returns `null` on missing, symlink, uid/mode mismatch, corrupt JSON, or digest mismatch.
  */
 export function readPolicySnapshotFile(dataDir: string): PolicySnapshotV2 | null {
   try {
     const resolvedDir = resolve(dataDir);
+    if (!existsSync(resolvedDir)) {
+      return null;
+    }
+    const dirLst = lstatSync(resolvedDir);
+    if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) {
+      return null;
+    }
+    if (typeof process.getuid === 'function' && dirLst.uid !== process.getuid()) {
+      return null;
+    }
+    if ((dirLst.mode & 0o022) !== 0) {
+      return null;
+    }
+
     const targetPath = getPolicySnapshotPath(resolvedDir);
     if (!existsSync(targetPath)) {
       return null;
@@ -121,6 +147,9 @@ export function readPolicySnapshotFile(dataDir: string): PolicySnapshotV2 | null
       return null;
     }
     if (typeof process.getuid === 'function' && lst.uid !== process.getuid()) {
+      return null;
+    }
+    if ((lst.mode & 0o077) !== 0) {
       return null;
     }
     const raw: unknown = JSON.parse(readFileSync(targetPath, 'utf8'));

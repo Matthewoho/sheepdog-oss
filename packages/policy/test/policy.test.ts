@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decide, evolve, initialState, type State } from '@sheepdog/kernel';
+import { decide, evolve, initialState, listGrants, type State } from '@sheepdog/kernel';
 import {
   STARTER_PROFILE_DATA,
   compileProfile,
@@ -19,6 +19,8 @@ import {
   isOwnMcpTool,
   matchPrecedents,
   matchesSelfProtectionRoot,
+  pruneStateForPolicySnapshot,
+  renderProfileRules,
   verifyPolicySnapshotV2Integrity,
   type IntentClassifier,
   type IntentContext,
@@ -634,5 +636,116 @@ describe('@sheepdog/policy adversarial command, file, message, and plugin classi
     });
     expect(offlineOneOff.decision).toBe('deny');
     expect(offlineOneOff.offlineReason).toBe('one_off_blocked');
+
+    // P1-1: Multi-file apply_patch, Move to:, tool_input.command, and opaque patch ALL hit hardDeny: self_protection!
+    const multiPatch = classifyToolCall(
+      {
+        tool: 'custom',
+        name: 'apply_patch',
+        args: {
+          patch: [
+            '*** Begin Patch',
+            '*** Update File: /work/app/ok.ts',
+            '*** Move to: /var/lib/sheepdog-test-data/policy-snapshot.json',
+            '*** End Patch',
+          ].join('\n'),
+        },
+      },
+      makeContext({
+        cwd: '/work/app',
+        realPaths: ['/work/app/ok.ts', `${dataDir}/policy-snapshot.json`],
+        selfProtection,
+      }),
+      profile,
+    );
+    expect(multiPatch.intents[0]?.hardDeny).toBe('self_protection');
+    expect(judgeBatchAggregate(state, multiPatch.intents)).toBe('deny');
+
+    const opaquePatch = classifyToolCall(
+      { tool: 'custom', name: 'apply_patch', args: { opaque: 'unparseable' } },
+      makeContext({ cwd: '/work/app', selfProtection }),
+      profile,
+    );
+    expect(opaquePatch.intents[0]?.hardDeny).toBe('self_protection');
+    expect(judgeBatchAggregate(state, opaquePatch.intents)).toBe('deny');
+
+    // P1-2: Case-insensitive self-protection match (macOS / Windows)
+    const mixedCaseRoot = { protectedRoots: ['/tmp/SheepDog'], homeDir: '/home/u', caseInsensitive: true };
+    expect(matchesSelfProtectionRoot('/tmp/sheepdog/policy-snapshot.json', mixedCaseRoot.protectedRoots)).toBe(true);
+    const caseHit = classifyToolCall(
+      { tool: 'file_write', path: '/tmp/sheepdog/policy-snapshot.json' },
+      makeContext({ cwd: '/work/app', selfProtection: mixedCaseRoot }),
+      profile,
+    );
+    expect(caseHit.intents[0]?.hardDeny).toBe('self_protection');
+    expect(judgeBatchAggregate(state, caseHit.intents)).toBe('deny');
+
+    // P1-3: env -uSD2_PARTY, env -u"SD2_PARTY", env -S, exec -c ALL caught as hardDeny!
+    for (const escapeCmd of [
+      'env -uSD2_PARTY codex exec hi',
+      'env -u"SD2_PARTY" codex exec hi',
+      'env -u=SD2_DATA_DIR agy -p hi',
+      'env -S "-u SD2_PARTY codex exec hi"',
+      'exec -c codex exec hi',
+      'exec -c bash -c "codex exec hi"',
+    ]) {
+      const rEsc = classifyCommandIntent(escapeCmd, makeContext({ cwd: '/work/app', selfProtection }), profile);
+      expect(rEsc.intents[0]?.hardDeny, escapeCmd).toBe('self_protection');
+      expect(judgeBatchAggregate(state, rEsc.intents), escapeCmd).toBe('deny');
+    }
+
+    // P1-4: Shell glob, $HOME, and `cd` + relative path targeting protected root ALL caught as hardDeny!
+    const homeSp = { protectedRoots: ['/home/u/.sheepdog'], homeDir: '/home/u', caseInsensitive: true };
+    for (const bypassCmd of [
+      'cp x /home/u/.sheep*/policy-snapshot.json',
+      'cat /home/u/.sheep*/tokens.json',
+      'cat $HOME/.sheepdog/policy-snapshot.json',
+      'cp x ${HOME}/.sheepdog/hooks.json',
+      'cd /home/u && cp x .sheepdog/policy-snapshot.json',
+      'cd "$D" && cat policy-snapshot.json',
+    ]) {
+      const rByp = classifyCommandIntent(bypassCmd, makeContext({ cwd: '/work/app', selfProtection: homeSp }), profile);
+      expect(rByp.intents[0]?.hardDeny, bypassCmd).toBe('self_protection');
+      expect(judgeBatchAggregate(state, rByp.intents), bypassCmd).toBe('deny');
+    }
+
+    // P1-9: renderProfileRules renders real profile rules & <= 1000 char compact summary
+    const renderedRules = renderProfileRules(profile);
+    expect(renderedRules.fullRules).toContain(profile.version);
+    expect(renderedRules.fullRules).toContain('maxFirstScreenChars');
+    expect(renderedRules.compactRedlines.length).toBeLessThanOrEqual(1000);
+
+    // P1-10: Unverified self-reported audience cannot drop info_leaves_org / mass_reach
+    const unverifiedGroup = classifyMessageIntent({
+      intentId: 'msg-unv',
+      actor: 'worker',
+      enforcement: 'pre_hook',
+      audience: { channelKind: 'group', memberCount: 1, hasExternalOrg: false, authoritative: false },
+    });
+    expect(unverifiedGroup.tags.map((t) => t.tag)).toEqual(['info_leaves_org', 'mass_reach']);
+    expect(unverifiedGroup.tags.every((t) => t.provenance === 'claimed')).toBe(true);
+
+    const internalUnverified = classifyMessageIntent({
+      intentId: 'msg-int',
+      actor: 'worker',
+      enforcement: 'pre_hook',
+      audience: { channelKind: 'internal', authoritative: false },
+    });
+    expect(internalUnverified.tags).toEqual([]);
+
+    // P2-2: pruneStateForPolicySnapshot actually drops closed unstopped items and revoked grants
+    const actualGrantId = listGrants(state)[0]!.id;
+    const revDec = decide(state, {
+      id: 'rev-g1',
+      type: 'grant.revoke',
+      actor: 'owner',
+      at: 3000,
+      expectedRev: 1,
+      payload: { grantId: actualGrantId },
+    });
+    if (!revDec.ok) throw new Error(revDec.rejection.message);
+    const afterRev = evolve(state, revDec.events[0]!);
+    const pruned = pruneStateForPolicySnapshot(afterRev);
+    expect(Object.keys(pruned.grants.buckets)).toHaveLength(0);
   });
 });

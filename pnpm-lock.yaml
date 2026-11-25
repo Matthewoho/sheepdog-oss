@@ -65,6 +65,10 @@ importers:
       '@sheepdog/profile':
         specifier: workspace:*
         version: link:../profile
+    devDependencies:
+      '@sheepdog/daemon':
+        specifier: workspace:*
+        version: link:../daemon
 
   packages/gate:
     dependencies:

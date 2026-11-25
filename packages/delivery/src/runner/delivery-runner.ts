@@ -1,11 +1,13 @@
 import type { SheepdogClient } from '@sheepdog/client';
 import {
+  EventSchema,
   StateSchema,
   getDelivery,
   listDeliveries,
   type Delivery,
   type DeliveryFailCode,
   type DeliveryId,
+  type Event,
   type State,
 } from '@sheepdog/kernel';
 import {
@@ -95,6 +97,9 @@ export class DeliveryRunner {
   private readonly protocolErrorsByHost = new Map<HostKind, number>();
   private readonly unverifiableSince = new Map<DeliveryId, number>();
   private cmdCounter = 0;
+  private watcherTimer: NodeJS.Timeout | undefined;
+  private watcherSeq = 0;
+  private watcherRunning = false;
 
   constructor(options: DeliveryRunnerOptions) {
     this.client = options.client;
@@ -280,9 +285,9 @@ export class DeliveryRunner {
       }
     }
 
-    // Pre-dispatch session writability check (e.g. Codex Desktop `already has an active writer`
-    // detected BEFORE delivery.dispatch so Delivery stays queued with attempt unchanged!)
-    if (options.hostSessionRef !== undefined && host.prepareSession !== undefined) {
+    // Pre-dispatch session writability / availability check (e.g. Codex Desktop `already has an active writer`
+    // detected BEFORE delivery.dispatch so Delivery stays queued with attempt unchanged! P1-5)
+    if (host.prepareSession !== undefined) {
       try {
         await host.prepareSession(options.hostSessionRef);
       } catch (err: unknown) {
@@ -433,13 +438,33 @@ export class DeliveryRunner {
           )
         : undefined;
 
-    await this.submitSystemCommand(this.nextCmdId('start', deliveryId), 'delivery.start', {
-      deliveryId,
-      hostSessionRef: accepted.hostSessionRef,
-      ...(accepted.hostTurnRef !== undefined ? { hostTurnRef: accepted.hostTurnRef } : {}),
-      evidenceKind: 'host_ack',
-      ...(inheritFrom !== undefined ? { inheritRulesAckFrom: inheritFrom } : {}),
-    });
+    try {
+      await this.submitSystemCommand(this.nextCmdId('start', deliveryId), 'delivery.start', {
+        deliveryId,
+        hostSessionRef: accepted.hostSessionRef,
+        ...(accepted.hostTurnRef !== undefined ? { hostTurnRef: accepted.hostTurnRef } : {}),
+        evidenceKind: 'host_ack',
+        ...(inheritFrom !== undefined ? { inheritRulesAckFrom: inheritFrom } : {}),
+      });
+    } catch (err: unknown) {
+      // P1-6: If `item.stop` or `delivery.cancel` raced between `delivery.dispatch` and `delivery.start`,
+      // immediately abort + hard-cancel the live host Run and clean up activeRuns/PID records!
+      controller.abort();
+      await run.cancel({ hard: true }).catch(() => undefined);
+      this.cleanupActiveRun(deliveryId, accepted.hostSessionRef);
+
+      const postState = await this.fetchKernelState().catch(() => null);
+      const postDel = postState !== null ? getDelivery(postState, deliveryId) : undefined;
+      if (postDel?.status === 'cancelled') {
+        return {
+          status: 'cancelled',
+          deliveryId,
+          hostSessionRef: accepted.hostSessionRef,
+          detail: 'Delivery was cancelled (item.stop race) before delivery.start committed; host run cancelled',
+        };
+      }
+      throw err;
+    }
 
     // Attach background completion settlement
     void run.finished
@@ -519,6 +544,28 @@ export class DeliveryRunner {
         ? err
         : new HostPluginError('protocol_error', err instanceof Error ? err.message : String(err));
     const recovery = HOST_ERROR_RECOVERY[hostErr.code];
+
+    if (recovery === 'keep_queued_wait_idle' || recovery === 'backoff_retry_same_attempt') {
+      // P1-5: Host rejected before accepting (`writer_busy` / `unavailable`): transition `dispatched -> queued`
+      // via `delivery.verify(absent)` instead of failing with `protocol_error`!
+      const freshState = await this.fetchKernelState().catch(() => null);
+      const curDel = freshState !== null ? getDelivery(freshState, delivery.id) : undefined;
+      if (curDel?.status === 'dispatched') {
+        await this.submitSystemCommand(
+          this.nextCmdId('verify-absent-preaccept', delivery.id),
+          'delivery.verify',
+          {
+            deliveryId: delivery.id,
+            result: 'absent',
+          },
+        );
+      }
+      return {
+        status: 'queued_wait_idle',
+        deliveryId: delivery.id,
+        detail: hostErr.message,
+      };
+    }
 
     if (recovery === 'verify_transcript_first') {
       const freshState = await this.fetchKernelState();
@@ -616,7 +663,59 @@ export class DeliveryRunner {
     }
     rec.controller.abort();
     await rec.run.cancel({ hard }).catch(() => undefined);
-    this.cleanupActiveRun(rec.deliveryId, rec.hostSessionRef);
+    this.cleanupActiveRun(deliveryId, rec.hostSessionRef);
     return true;
+  }
+
+  /**
+   * Handles a committed kernel event (cancels active host Runs immediately on `item.stopped`
+   * or `delivery.cancelled` — P1-6).
+   */
+  async handleCommittedEvent(event: Event): Promise<void> {
+    if (event.type === 'item.stopped') {
+      await this.cancelRunsForItem(event.payload.itemId, true);
+    } else if (event.type === 'delivery.cancelled') {
+      await this.cancelRun(event.payload.deliveryId, true);
+    }
+  }
+
+  /**
+   * Starts polling committed daemon events (`events.read`) to react promptly to `item.stopped`
+   * and `delivery.cancelled` by cancelling running host process groups.
+   */
+  async startEventWatcher(pollIntervalMs = 150): Promise<void> {
+    if (this.watcherTimer !== undefined) {
+      return;
+    }
+    const init = await this.client.queryState();
+    this.watcherSeq = init.seq;
+    const pollOnce = async (): Promise<void> => {
+      if (this.watcherRunning) return;
+      this.watcherRunning = true;
+      try {
+        const res = await this.client.readEvents(this.watcherSeq, 200);
+        for (const entry of res.events) {
+          this.watcherSeq = Math.max(this.watcherSeq, entry.seq);
+          const parsed = EventSchema.safeParse(entry.event);
+          if (parsed.success) {
+            await this.handleCommittedEvent(parsed.data);
+          }
+        }
+      } catch {
+        // Ignore transient poll errors while daemon restarts
+      } finally {
+        this.watcherRunning = false;
+      }
+    };
+    this.watcherTimer = setInterval(() => {
+      void pollOnce();
+    }, Math.max(25, pollIntervalMs));
+  }
+
+  stopEventWatcher(): void {
+    if (this.watcherTimer !== undefined) {
+      clearInterval(this.watcherTimer);
+      this.watcherTimer = undefined;
+    }
   }
 }

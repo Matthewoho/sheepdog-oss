@@ -7,6 +7,7 @@ export { itemProgress } from './item.js';
 export { completionBasis, isCompleted } from './obligation.js';
 export { isSignalBodyAvailable } from './signal.js';
 export {
+  filterIdMap,
   getById,
   hasId,
   keysOf,

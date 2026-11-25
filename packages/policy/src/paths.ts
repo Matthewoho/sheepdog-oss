@@ -232,37 +232,274 @@ export function resolveLexicalAgainstCwd(rawPath: string, cwd?: string): string 
   return normalizeLexicalPath(unified);
 }
 
+export interface SelfProtectionMatchOptions {
+  readonly homeDir?: string;
+  readonly caseInsensitive?: boolean;
+}
+
+function expandHomeVars(rawPath: string, homeDir?: string): string {
+  const replacement = homeDir !== undefined && homeDir.trim().length > 0 ? homeDir.trim() : '~';
+  return rawPath
+    .replace(/^\$\{HOME\}(?=\/|$)/, replacement)
+    .replace(/^\$HOME(?=\/|$)/, replacement);
+}
+
+function maybeFoldCase(value: string, caseInsensitive: boolean): string {
+  return caseInsensitive ? value.toLowerCase() : value;
+}
+
+function matchGlobPatternSegment(patSeg: string, valSeg: string): boolean {
+  // Supports `*`, `?`, and `[...]` character classes in O(m * n) with zero regex backtracking
+  const m = patSeg.length;
+  const n = valSeg.length;
+  const dp: boolean[][] = Array.from({ length: m + 1 }, () => new Array<boolean>(n + 1).fill(false));
+  const row0 = dp[0];
+  if (row0 !== undefined) row0[0] = true;
+
+  let i = 0;
+  let pi = 0;
+  interface GlobToken {
+    readonly kind: 'star' | 'qmark' | 'class' | 'lit';
+    readonly ch?: string;
+    readonly chars?: string;
+    readonly negated?: boolean;
+  }
+  const tokens: GlobToken[] = [];
+  while (i < m) {
+    const ch = patSeg[i];
+    if (ch === '*') {
+      tokens.push({ kind: 'star' });
+      i += 1;
+    } else if (ch === '?') {
+      tokens.push({ kind: 'qmark' });
+      i += 1;
+    } else if (ch === '[') {
+      const closeIdx = patSeg.indexOf(']', i + 1);
+      if (closeIdx > i + 1) {
+        const inner = patSeg.slice(i + 1, closeIdx);
+        const negated = inner.startsWith('!') || inner.startsWith('^');
+        tokens.push({ kind: 'class', chars: negated ? inner.slice(1) : inner, negated });
+        i = closeIdx + 1;
+      } else {
+        tokens.push({ kind: 'lit', ch });
+        i += 1;
+      }
+    } else if (ch !== undefined) {
+      tokens.push({ kind: 'lit', ch });
+      i += 1;
+    }
+    pi += 1;
+    if (pi > 256) break;
+  }
+
+  let prev = new Array<boolean>(n + 1).fill(false);
+  prev[0] = true;
+  for (const tok of tokens) {
+    const curr = new Array<boolean>(n + 1).fill(false);
+    if (tok.kind === 'star') {
+      curr[0] = prev[0] === true;
+      for (let j = 1; j <= n; j += 1) {
+        curr[j] = prev[j] === true || curr[j - 1] === true;
+      }
+    } else {
+      for (let j = 1; j <= n; j += 1) {
+        if (prev[j - 1] !== true) continue;
+        const vc = valSeg[j - 1];
+        if (vc === undefined) continue;
+        if (tok.kind === 'qmark') {
+          curr[j] = true;
+        } else if (tok.kind === 'lit') {
+          curr[j] = tok.ch === vc;
+        } else if (tok.kind === 'class' && tok.chars !== undefined) {
+          let inClass = false;
+          for (let ci = 0; ci < tok.chars.length; ci += 1) {
+            const c0 = tok.chars[ci];
+            const c1 = tok.chars[ci + 1];
+            const c2 = tok.chars[ci + 2];
+            if (c0 !== undefined && c1 === '-' && c2 !== undefined) {
+              if (vc >= c0 && vc <= c2) inClass = true;
+              ci += 2;
+            } else if (c0 === vc) {
+              inClass = true;
+            }
+          }
+          curr[j] = tok.negated ? !inClass : inClass;
+        }
+      }
+    }
+    prev = curr;
+  }
+  return prev[n] === true;
+}
+
+function collectNormalizedRootCandidates(
+  protectedRoots: readonly string[],
+  homeDir: string | undefined,
+  caseInsensitive: boolean,
+): readonly string[] {
+  const out = new Set<string>();
+  for (const root of protectedRoots) {
+    if (root.trim().length === 0) continue;
+    const expanded = expandHomeVars(root, homeDir);
+    const normRoot = normalizeLexicalPath(expanded);
+    if (normRoot.length === 0 || normRoot === '/' || normRoot === '~') continue;
+    for (const rc of expandPathCandidates(normRoot)) {
+      out.add(maybeFoldCase(rc, caseInsensitive));
+    }
+    if (homeDir !== undefined && homeDir.trim().length > 0) {
+      const normHome = normalizeLexicalPath(homeDir.trim());
+      if (normRoot === normHome) continue;
+      if (normRoot.startsWith(`${normHome}/`)) {
+        out.add(maybeFoldCase(`~/${normRoot.slice(normHome.length + 1)}`, caseInsensitive));
+      }
+    }
+  }
+  return Array.from(out);
+}
+
 /**
  * Un-overridable self-protection check: returns true if `rawPath` (or any of its
  * home-expanded forms, optionally resolved against `cwd`) equals or sits beneath
  * any configured protected root directory/file.
+ * Case-insensitive by default (`caseInsensitive !== false`) to prevent macOS/Windows case bypasses (P1-2).
  */
 export function matchesSelfProtectionRoot(
   rawPath: string,
   protectedRoots: readonly string[] | undefined,
   cwd?: string,
+  opts?: SelfProtectionMatchOptions,
 ): boolean {
   if (rawPath.length === 0 || protectedRoots === undefined || protectedRoots.length === 0) {
     return false;
   }
-  const resolved = resolveLexicalAgainstCwd(rawPath, cwd);
-  const pathCands = expandPathCandidates(resolved);
-  for (const root of protectedRoots) {
-    if (root.trim().length === 0) {
-      continue;
+  const caseInsensitive = opts?.caseInsensitive ?? true;
+  const expanded = expandHomeVars(rawPath, opts?.homeDir);
+  const resolved = resolveLexicalAgainstCwd(expanded, cwd);
+  const pathCands = expandPathCandidates(resolved).map((c) => maybeFoldCase(c, caseInsensitive));
+  if (opts?.homeDir !== undefined && opts.homeDir.trim().length > 0) {
+    const normHome = maybeFoldCase(normalizeLexicalPath(opts.homeDir.trim()), caseInsensitive);
+    for (const pc of [...pathCands]) {
+      if (pc.startsWith(`${normHome}/`)) {
+        pathCands.push(`~/${pc.slice(normHome.length + 1)}`);
+      }
     }
-    const normRoot = normalizeLexicalPath(root);
-    if (normRoot.length === 0 || normRoot === '/' || normRoot === '~') {
-      continue;
+  }
+  const rootCands = collectNormalizedRootCandidates(protectedRoots, opts?.homeDir, caseInsensitive);
+  for (const pc of pathCands) {
+    for (const rc of rootCands) {
+      if (pc === rc || pc.startsWith(`${rc}/`)) {
+        return true;
+      }
     }
-    const rootCands = expandPathCandidates(normRoot);
-    for (const pc of pathCands) {
-      for (const rc of rootCands) {
-        if (pc === rc || pc.startsWith(`${rc}/`)) {
-          return true;
+  }
+  return false;
+}
+
+/**
+ * Detects shell path arguments using globs (`*`, `?`, `[...]`) or variable prefixes (`$VAR`, `${VAR}`)
+ * that could resolve onto or underneath any configured protected root (P1-4).
+ */
+export function matchesSelfProtectionGlobOrDynamic(
+  rawArg: string,
+  protectedRoots: readonly string[] | undefined,
+  cwd?: string,
+  opts?: SelfProtectionMatchOptions,
+): boolean {
+  if (rawArg.length === 0 || protectedRoots === undefined || protectedRoots.length === 0) {
+    return false;
+  }
+  const caseInsensitive = opts?.caseInsensitive ?? true;
+  const expanded = expandHomeVars(rawArg, opts?.homeDir);
+
+  // First try exact / $HOME-expanded match
+  if (matchesSelfProtectionRoot(expanded, protectedRoots, cwd, opts)) {
+    return true;
+  }
+
+  const hasGlob = /[*?[]/.test(expanded);
+  const hasVar = expanded.includes('$');
+  if (!hasGlob && !hasVar) {
+    return false;
+  }
+
+  const rootCands = collectNormalizedRootCandidates(protectedRoots, opts?.homeDir, caseInsensitive);
+  const resolved = resolveLexicalAgainstCwd(expanded, cwd);
+  const argCands = expandPathCandidates(resolved).map((c) => maybeFoldCase(c, caseInsensitive));
+
+  for (const argCand of argCands) {
+    const argSegs = argCand.split('/').filter((s) => s.length > 0);
+    if (argSegs.length === 0) continue;
+
+    for (const rc of rootCands) {
+      const rootSegs = rc.split('/').filter((s) => s.length > 0);
+      if (rootSegs.length === 0) continue;
+
+      // Case 1: Glob path matching prefix of a protected root or matching a path underneath a protected root
+      // e.g. `/home/u/.sheep*/policy-snapshot.json` -> first 3 segs match `/home/u/.sheepdog`!
+      // e.g. `/home/u/.sheep*` -> matches `/home/u/.sheepdog`!
+      if (hasGlob) {
+        const minLen = Math.min(argSegs.length, rootSegs.length);
+        let allPrefixMatch = minLen > 0;
+        for (let k = 0; k < minLen; k += 1) {
+          const aSeg = argSegs[k];
+          const rSeg = rootSegs[k];
+          if (aSeg === undefined || rSeg === undefined) {
+            allPrefixMatch = false;
+            break;
+          }
+          if (aSeg === '**') {
+            break;
+          }
+          if (!matchGlobPatternSegment(aSeg, rSeg)) {
+            allPrefixMatch = false;
+            break;
+          }
+        }
+        // Only treat argSegs shorter than rootSegs as a hit if argSegs actually ends with a glob/wildcard
+        // or targets a parent directory via glob (e.g. `cp *` isn't a hit unless glob matches rootSeg)
+        if (allPrefixMatch) {
+          if (argSegs.length >= rootSegs.length) {
+            return true;
+          }
+          const lastArgSeg = argSegs[argSegs.length - 1];
+          if (lastArgSeg !== undefined && /[*?[]/.test(lastArgSeg) && argSegs.length === rootSegs.length) {
+            return true;
+          }
+          if (argSegs.includes('**')) {
+            return true;
+          }
+        }
+      }
+
+      // Case 2: Dynamic variable prefix (`$DIR/.sheepdog/...`, `${X}/policy-snapshot.json`)
+      // Check if any literal suffix after a `$`-containing segment matches the leaf/tail of a protected root
+      if (hasVar) {
+        const lastVarIdx = argSegs.reduce((acc, s, idx) => (s.includes('$') ? idx : acc), -1);
+        const literalTail = argSegs.slice(lastVarIdx + 1);
+        if (literalTail.length > 0) {
+          const rootLeaf = rootSegs[rootSegs.length - 1];
+          // Check if literalTail starts with or contains the protected root's leaf segment or tail segments
+          for (let start = 0; start < rootSegs.length; start += 1) {
+            const rootSuffix = rootSegs.slice(start);
+            const cmpLen = Math.min(literalTail.length, rootSuffix.length);
+            if (cmpLen === 0) continue;
+            let suffixMatch = true;
+            for (let k = 0; k < cmpLen; k += 1) {
+              const ls = literalTail[k];
+              const rs = rootSuffix[k];
+              if (ls === undefined || rs === undefined || !matchGlobPatternSegment(ls, rs)) {
+                suffixMatch = false;
+                break;
+              }
+            }
+            if (suffixMatch && (cmpLen === rootSuffix.length || rootSuffix[0] === rootLeaf)) {
+              return true;
+            }
+          }
         }
       }
     }
   }
+
   return false;
 }

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { enqueueCommandToDisk } from '@sheepdog/client';
 import { rebuildSessionIndexFromState, resolveCallerSessionContext } from '@sheepdog/delivery';
 import { StateSchema } from '@sheepdog/kernel';
@@ -35,14 +37,28 @@ export interface OfflineHookDecision {
   readonly queuedAttestCommandId?: string;
 }
 
+function safeRealpath(p: string): string {
+  if (typeof realpathSync.native === 'function') {
+    return realpathSync.native(p);
+  }
+  return realpathSync(p);
+}
+
 function readSnapshotFileSafe(dataDir: string): PolicySnapshotV2 | null {
   try {
     const resolvedDir = resolve(dataDir);
+    if (!existsSync(resolvedDir)) return null;
+    const dirLst = lstatSync(resolvedDir);
+    if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) return null;
+    if (typeof process.getuid === 'function' && dirLst.uid !== process.getuid()) return null;
+    if ((dirLst.mode & 0o022) !== 0) return null;
+
     const snapPath = join(resolvedDir, 'policy-snapshot.json');
     if (!existsSync(snapPath)) return null;
     const lst = lstatSync(snapPath);
     if (lst.isSymbolicLink() || !lst.isFile()) return null;
     if (typeof process.getuid === 'function' && lst.uid !== process.getuid()) return null;
+    if ((lst.mode & 0o077) !== 0) return null;
     const raw: unknown = JSON.parse(readFileSync(snapPath, 'utf8'));
     if (raw === null || typeof raw !== 'object') return null;
     const schemaVersion: unknown = Reflect.get(raw, 'schemaVersion');
@@ -82,24 +98,43 @@ function readSnapshotFileSafe(dataDir: string): PolicySnapshotV2 | null {
   }
 }
 
-function buildOfflineProtectedRoots(dataDir: string, extras: readonly string[]): readonly string[] {
+const RUNTIME_HOOKS_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
+
+function buildOfflineProtectedRoots(
+  dataDir: string,
+  cwd: string | undefined,
+  extras: readonly string[],
+): { readonly protectedRoots: readonly string[]; readonly homeDir: string } {
+  const home = homedir();
   const roots = new Set<string>();
   const add = (p: string): void => {
     const abs = resolve(p);
     roots.add(abs);
     if (existsSync(abs)) {
       try {
-        roots.add(realpathSync(abs));
+        roots.add(safeRealpath(abs));
       } catch {
         // ignore realpath error
       }
     }
   };
   add(dataDir);
+  add(join(dataDir, 'antigravity_env.json'));
+  add(RUNTIME_HOOKS_DIR);
+  if (home.trim().length > 0) {
+    add(join(home, '.gemini', 'config', 'hooks.json'));
+    add(join(home, '.gemini', 'config', 'mcp_config.json'));
+    add(join(home, '.codex', 'hooks.json'));
+    add(join(home, '.codex', 'config.toml'));
+  }
+  if (cwd !== undefined && cwd.trim().length > 0) {
+    add(join(cwd, '.agents', 'hooks.json'));
+    add(join(cwd, '.codex', 'hooks.json'));
+  }
   for (const e of extras) {
     if (e.trim().length > 0) add(e);
   }
-  return Array.from(roots);
+  return { protectedRoots: Array.from(roots), homeDir: home };
 }
 
 export function evaluatePreToolUseOffline(input: OfflineHookInput): OfflineHookDecision {
@@ -128,7 +163,11 @@ export function evaluatePreToolUseOffline(input: OfflineHookInput): OfflineHookD
     sessionRole = 'main';
   }
 
-  const protectedRoots = buildOfflineProtectedRoots(input.dataDir, input.extraProtectedRoots);
+  const { protectedRoots, homeDir } = buildOfflineProtectedRoots(
+    input.dataDir,
+    input.cwd,
+    input.extraProtectedRoots,
+  );
   const evalResult = evaluateToolGateOffline({
     call: input.toolCall,
     ctx: {
@@ -142,7 +181,7 @@ export function evaluatePreToolUseOffline(input: OfflineHookInput): OfflineHookD
       ...(resolvedDeliveryId !== undefined ? { deliveryId: resolvedDeliveryId } : {}),
       sessionRole,
       realPaths: input.realPaths,
-      selfProtection: { protectedRoots },
+      selfProtection: { protectedRoots, homeDir, caseInsensitive: true },
     },
     profile,
     snapshot,

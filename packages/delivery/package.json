@@ -25,5 +25,8 @@
     "@sheepdog/client": "workspace:*",
     "@sheepdog/kernel": "workspace:*",
     "@sheepdog/profile": "workspace:*"
+  },
+  "devDependencies": {
+    "@sheepdog/daemon": "workspace:*"
   }
 }

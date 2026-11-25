@@ -67,6 +67,13 @@ function readBoolProp(obj: Record<string, unknown>, key: string): boolean | unde
   return typeof v === 'boolean' ? v : undefined;
 }
 
+function safeRealpath(p: string): string {
+  if (typeof realpathSync.native === 'function') {
+    return realpathSync.native(p);
+  }
+  return realpathSync(p);
+}
+
 export function resolveRealPathOrAncestor(rawPath: string, cwd?: string): string {
   const abs =
     rawPath.startsWith('/') || cwd === undefined || cwd.length === 0
@@ -74,7 +81,7 @@ export function resolveRealPathOrAncestor(rawPath: string, cwd?: string): string
       : resolve(cwd, rawPath);
   if (existsSync(abs)) {
     try {
-      return realpathSync(abs);
+      return safeRealpath(abs);
     } catch {
       return abs;
     }
@@ -91,7 +98,7 @@ export function resolveRealPathOrAncestor(rawPath: string, cwd?: string): string
     cur = parent;
     if (existsSync(cur)) {
       try {
-        return resolve(realpathSync(cur), ...trailing);
+        return resolve(safeRealpath(cur), ...trailing);
       } catch {
         return abs;
       }
@@ -157,23 +164,25 @@ function detectDialect(
 }
 
 function extractApplyPatchPaths(rawArgs: unknown): readonly string[] {
-  let text = '';
+  const texts: string[] = [];
   if (typeof rawArgs === 'string') {
-    text = rawArgs;
+    texts.push(rawArgs);
   } else if (isRecord(rawArgs)) {
-    const patch =
-      readStrProp(rawArgs, 'patch') ??
-      readStrProp(rawArgs, 'input') ??
-      readStrProp(rawArgs, 'Patch') ??
-      '';
-    text = patch;
+    for (const key of ['patch', 'input', 'Patch', 'command', 'CommandLine', 'diff']) {
+      const val = readStrProp(rawArgs, key);
+      if (val !== undefined) {
+        texts.push(val);
+      }
+    }
   }
-  if (text.length === 0) return [];
+  if (texts.length === 0) return [];
   const paths: string[] = [];
-  for (const line of text.split('\n')) {
-    const m = /^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/.exec(line.trim());
-    if (m !== null && m[1] !== undefined && m[1].trim().length > 0) {
-      paths.push(m[1].trim());
+  for (const text of texts) {
+    for (const line of text.split('\n')) {
+      const m = /^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+)$/i.exec(line.trim());
+      if (m !== null && m[1] !== undefined && m[1].trim().length > 0) {
+        paths.push(m[1].trim());
+      }
     }
   }
   return paths;

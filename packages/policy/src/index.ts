@@ -3,10 +3,12 @@ export {
   isNetworkDevicePath,
   matchPathPattern,
   matchProtectedPaths,
+  matchesSelfProtectionGlobOrDynamic,
   matchesSelfProtectionRoot,
   normalizeLexicalPath,
   resolveLexicalAgainstCwd,
   resolveTrustedWorkspaceRef,
+  type SelfProtectionMatchOptions,
 } from './paths.js';
 export { classifyCommandIntent } from './shell-classifier.js';
 export {
@@ -25,6 +27,7 @@ export {
   isAntigravityExitPlanMode,
   isOwnMcpTool,
   pruneStateForPolicySnapshot,
+  renderProfileRules,
   verifyPolicySnapshotV2Integrity,
 } from './gates.js';
 export type {
@@ -43,6 +46,7 @@ export type {
   PolicySnapshot,
   PolicySnapshotV2,
   PrecedentQuery,
+  RenderedProfileRules,
   SayRequest,
   SayRequestOption,
   SelfProtectionConfig,

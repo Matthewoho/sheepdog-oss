@@ -14,7 +14,10 @@ import {
   isExemptDevicePath,
   isNetworkDevicePath,
   matchProtectedPaths,
+  matchesSelfProtectionGlobOrDynamic,
   matchesSelfProtectionRoot,
+  normalizeLexicalPath,
+  resolveLexicalAgainstCwd,
   resolveTrustedWorkspaceRef,
 } from './paths.js';
 import type {
@@ -210,11 +213,187 @@ interface SubIntentDraft {
 }
 
 const MANAGED_HOST_BINARIES = new Set(['codex', 'agy', 'antigravity', 'claude', 'agentapi']);
+const SHELL_INTERPRETER_BINARIES = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'fish',
+  'python',
+  'python3',
+  'node',
+  'perl',
+  'ruby',
+]);
 
 function extractBaseBinaryName(raw: string): string {
   const norm = raw.replace(/\\/g, '/');
   const idx = norm.lastIndexOf('/');
-  return idx >= 0 ? norm.slice(idx + 1) : norm;
+  return (idx >= 0 ? norm.slice(idx + 1) : norm).toLowerCase();
+}
+
+function scanEnvArgv(args: readonly string[]): {
+  readonly stripsSd2OrAllEnv: boolean;
+  readonly invokesHostOrShell: boolean;
+} {
+  let strips = false;
+  let invokes = false;
+  let i = 0;
+  let parsingFlags = true;
+
+  while (i < args.length) {
+    const tok = args[i];
+    if (tok === undefined) break;
+
+    if (parsingFlags) {
+      if (tok === '--') {
+        parsingFlags = false;
+        i += 1;
+        continue;
+      }
+      if (tok === '-i' || tok === '--ignore-environment' || tok === '-') {
+        strips = true;
+        i += 1;
+        continue;
+      }
+      if (tok === '-u' || tok === '--unset') {
+        const next = args[i + 1] ?? '';
+        if (next.toUpperCase().startsWith('SD2_')) {
+          strips = true;
+        }
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith('-u') && tok.length > 2) {
+        const rest = tok.startsWith('-u=') ? tok.slice(3) : tok.slice(2);
+        if (rest.toUpperCase().startsWith('SD2_')) {
+          strips = true;
+        }
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith('--unset=')) {
+        const rest = tok.slice('--unset='.length);
+        if (rest.toUpperCase().startsWith('SD2_')) {
+          strips = true;
+        }
+        i += 1;
+        continue;
+      }
+      if (tok === '-S' || tok === '--split-string' || tok.startsWith('-S') || tok.startsWith('--split-string=')) {
+        let splitVal = '';
+        if (tok === '-S' || tok === '--split-string') {
+          splitVal = args[i + 1] ?? '';
+          i += 2;
+        } else if (tok.startsWith('--split-string=')) {
+          splitVal = tok.slice('--split-string='.length);
+          i += 1;
+        } else {
+          splitVal = tok.slice(2);
+          i += 1;
+        }
+        const innerTokens = splitVal.trim().split(/\s+/).filter((t) => t.length > 0);
+        const sub = scanEnvArgv(innerTokens);
+        if (sub.stripsSd2OrAllEnv) strips = true;
+        if (sub.invokesHostOrShell) invokes = true;
+        continue;
+      }
+      // Combined short flags like `-iuSD2_PARTY` or `-0i`
+      if (tok.startsWith('-') && !tok.startsWith('--') && tok.length > 2) {
+        for (let k = 1; k < tok.length; k += 1) {
+          const fl = tok[k];
+          if (fl === 'i') {
+            strips = true;
+          } else if (fl === 'u') {
+            const after = tok.slice(k + 1);
+            const targetVar = after.length > 0 ? (after.startsWith('=') ? after.slice(1) : after) : (args[i + 1] ?? '');
+            if (targetVar.toUpperCase().startsWith('SD2_')) {
+              strips = true;
+            }
+            if (after.length === 0) i += 1;
+            break;
+          } else if (fl === 'S') {
+            const after = tok.slice(k + 1);
+            const splitVal = after.length > 0 ? after : (args[i + 1] ?? '');
+            const sub = scanEnvArgv(splitVal.trim().split(/\s+/).filter((t) => t.length > 0));
+            if (sub.stripsSd2OrAllEnv) strips = true;
+            if (sub.invokesHostOrShell) invokes = true;
+            if (after.length === 0) i += 1;
+            break;
+          }
+        }
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith('-')) {
+        i += 1;
+        continue;
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        const eqIdx = tok.indexOf('=');
+        const name = tok.slice(0, eqIdx);
+        const val = tok.slice(eqIdx + 1);
+        if (name.toUpperCase().startsWith('SD2_') && val.length === 0) {
+          strips = true;
+        }
+        i += 1;
+        continue;
+      }
+      parsingFlags = false;
+    }
+
+    const base = extractBaseBinaryName(tok);
+    if (MANAGED_HOST_BINARIES.has(base) || SHELL_INTERPRETER_BINARIES.has(base)) {
+      invokes = true;
+    }
+    i += 1;
+  }
+
+  return { stripsSd2OrAllEnv: strips, invokesHostOrShell: invokes };
+}
+
+function scanExecArgv(args: readonly string[]): {
+  readonly clearsEnv: boolean;
+  readonly invokesHostOrShell: boolean;
+} {
+  let clearsEnv = false;
+  let invokes = false;
+  let i = 0;
+  let parsingFlags = true;
+
+  while (i < args.length) {
+    const tok = args[i];
+    if (tok === undefined) break;
+    if (parsingFlags) {
+      if (tok === '--') {
+        parsingFlags = false;
+        i += 1;
+        continue;
+      }
+      if (tok === '-c') {
+        clearsEnv = true;
+        i += 1;
+        continue;
+      }
+      if (tok === '-a') {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith('-') && !tok.startsWith('--') && tok.length > 1) {
+        if (tok.includes('c')) clearsEnv = true;
+        i += 1;
+        continue;
+      }
+      parsingFlags = false;
+    }
+    const base = extractBaseBinaryName(tok);
+    if (MANAGED_HOST_BINARIES.has(base) || SHELL_INTERPRETER_BINARIES.has(base)) {
+      invokes = true;
+    }
+    i += 1;
+  }
+  return { clearsEnv, invokesHostOrShell: invokes };
 }
 
 function isSd2EnvStripEscape(
@@ -224,57 +403,50 @@ function isSd2EnvStripEscape(
     readonly envAssignments: readonly ShellEnvAssignment[];
   }[],
 ): boolean {
-  const hasSd2Ref = /\bSD2_[A-Z0-9_]+\b/.test(rawCommand);
+  const hasSd2Ref = /\bSD2_[A-Z0-9_]+\b/i.test(rawCommand);
   const hasUnsetOrEnvStrip =
     /\bunset\b[^\n;|&]*\bSD2_/i.test(rawCommand) ||
-    /\benv\b[^\n;|&]*(?:-u\s+SD2_|-i\b|--ignore-environment\b|--unset(?:=|\s+)SD2_)/i.test(
+    /\benv\b[^\n;|&]*(?:-u\s*=?\s*["']?SD2_|-i\b|--ignore-environment\b|--unset(?:=|\s+)["']?SD2_)/i.test(
       rawCommand,
     ) ||
+    /\bexec\b[^\n;|&]*\s-[A-Za-z]*c\b/i.test(rawCommand) ||
     /\bSD2_[A-Z0-9_]+=(?:""|''|\s|$)/.test(rawCommand);
-  const mentionsHost = /\b(?:codex|agy|antigravity|claude|agentapi)\b/.test(rawCommand);
+  const mentionsHost = /\b(?:codex|agy|antigravity|claude|agentapi)\b/i.test(rawCommand);
 
   if (hasUnsetOrEnvStrip && (hasSd2Ref || mentionsHost)) {
     return true;
   }
 
   let sawStrip = false;
-  let sawHost = false;
+  let sawHostOrShell = false;
   for (const cmd of parsedCommands) {
     const firstWord = cmd.words[0]?.value ?? '';
     const bin = extractBaseBinaryName(firstWord);
+    const rest = cmd.words.slice(1).map((w) => w.value);
+
     if (bin === 'unset') {
-      if (cmd.words.slice(1).some((w) => w.value.startsWith('SD2_'))) {
+      if (rest.some((w) => w.toUpperCase().startsWith('SD2_'))) {
         sawStrip = true;
       }
     }
     if (bin === 'env') {
-      const rest = cmd.words.slice(1).map((w) => w.value);
-      for (let i = 0; i < rest.length; i += 1) {
-        const tok = rest[i];
-        if (tok === undefined) continue;
-        if (
-          tok === '-i' ||
-          tok === '--ignore-environment' ||
-          tok.startsWith('--unset=SD2_') ||
-          (tok === '-u' && (rest[i + 1]?.startsWith('SD2_') ?? false)) ||
-          (tok === '--unset' && (rest[i + 1]?.startsWith('SD2_') ?? false)) ||
-          /^SD2_[A-Z0-9_]+=$/.test(tok)
-        ) {
-          sawStrip = true;
-        }
-        if (MANAGED_HOST_BINARIES.has(extractBaseBinaryName(tok))) {
-          sawHost = true;
-        }
-      }
+      const res = scanEnvArgv(rest);
+      if (res.stripsSd2OrAllEnv) sawStrip = true;
+      if (res.invokesHostOrShell) sawHostOrShell = true;
     }
-    if (cmd.envAssignments.some((a) => a.name.startsWith('SD2_') && a.value === '')) {
+    if (bin === 'exec') {
+      const res = scanExecArgv(rest);
+      if (res.clearsEnv) sawStrip = true;
+      if (res.invokesHostOrShell) sawHostOrShell = true;
+    }
+    if (cmd.envAssignments.some((a) => a.name.toUpperCase().startsWith('SD2_') && a.value === '')) {
       sawStrip = true;
     }
     if (MANAGED_HOST_BINARIES.has(bin)) {
-      sawHost = true;
+      sawHostOrShell = true;
     }
   }
-  return sawStrip && sawHost;
+  return sawStrip && (sawHostOrShell || hasSd2Ref);
 }
 
 function hitsSelfProtectionInShell(
@@ -296,22 +468,61 @@ function hitsSelfProtectionInShell(
     hit = true;
   }
 
-  const roots = ctx.selfProtection?.protectedRoots;
+  const sp = ctx.selfProtection;
+  const roots = sp?.protectedRoots;
   if (roots === undefined || roots.length === 0) {
     return hit;
   }
+  const caseInsensitive = sp?.caseInsensitive ?? true;
+  const spOpts = {
+    ...(sp?.homeDir !== undefined ? { homeDir: sp.homeDir } : {}),
+    caseInsensitive,
+  };
+
+  // Precompute protected root leaf basenames to detect relative hits after dynamic `cd`
+  const protectedLeaves = new Set<string>([
+    'policy-snapshot.json',
+    'antigravity_env.json',
+    'hooks.json',
+    'mcp_config.json',
+    'tokens.json',
+    'ledger.db',
+    'outbox.db',
+    'bodies.db',
+  ]);
+  for (const r of roots) {
+    const norm = normalizeLexicalPath(r);
+    const segs = norm.split('/').filter((s) => s.length > 0);
+    const leaf = segs[segs.length - 1];
+    if (leaf !== undefined && leaf.length > 1) {
+      protectedLeaves.add(caseInsensitive ? leaf.toLowerCase() : leaf);
+    }
+  }
+
+  let effectiveCwd = ctx.cwd;
+  let sawDynamicCd = false;
 
   const checkCandidate = (raw: string): boolean => {
     for (const cand of extractPathCandidatesFromArg(raw)) {
-      if (matchesSelfProtectionRoot(cand, roots, ctx.cwd)) {
+      if (matchesSelfProtectionRoot(cand, roots, effectiveCwd, spOpts)) {
         return true;
+      }
+      if (matchesSelfProtectionGlobOrDynamic(cand, roots, effectiveCwd, spOpts)) {
+        return true;
+      }
+      if (sawDynamicCd) {
+        const folded = caseInsensitive ? cand.toLowerCase() : cand;
+        const segs = folded.replace(/\\/g, '/').split('/').filter((s) => s.length > 0);
+        if (segs.some((s) => protectedLeaves.has(s))) {
+          return true;
+        }
       }
     }
     return false;
   };
 
   for (const rp of ctx.realPaths ?? []) {
-    if (matchesSelfProtectionRoot(rp, roots, ctx.cwd)) {
+    if (matchesSelfProtectionRoot(rp, roots, effectiveCwd, spOpts)) {
       diagnostics.push({
         code: 'self_protection_hit',
         message: `Resolved path '${rp}' hits sheepdog self-protection boundary`,
@@ -321,6 +532,36 @@ function hitsSelfProtectionInShell(
   }
 
   for (const cmd of parsedCommands) {
+    const firstBin = extractBaseBinaryName(cmd.words[0]?.value ?? '');
+    // Track effectiveCwd across `cd` / `pushd` segments so `cd /home/u && cp x .sheepdog/...` is caught (P1-4)!
+    if (firstBin === 'cd' || firstBin === 'pushd') {
+      const targetWord = cmd.words.slice(1).find((w) => !w.value.startsWith('-'));
+      if (targetWord === undefined) {
+        effectiveCwd = sp?.homeDir ?? '~';
+      } else if (targetWord.value.includes('$') || /[*?[]/.test(targetWord.value)) {
+        sawDynamicCd = true;
+        // Also check if dynamic cd itself targets a protected root (e.g., `cd $HOME/.sheepdog`)
+        if (checkCandidate(targetWord.value)) {
+          diagnostics.push({
+            code: 'self_protection_hit',
+            message: `Directory change '${targetWord.value}' hits sheepdog self-protection boundary`,
+          });
+          hit = true;
+        }
+        effectiveCwd = undefined;
+      } else {
+        effectiveCwd = resolveLexicalAgainstCwd(targetWord.value, effectiveCwd);
+        if (matchesSelfProtectionRoot(effectiveCwd, roots, undefined, spOpts)) {
+          diagnostics.push({
+            code: 'self_protection_hit',
+            message: `Directory change to '${effectiveCwd}' enters sheepdog self-protection boundary`,
+          });
+          hit = true;
+        }
+      }
+      continue;
+    }
+
     for (const w of cmd.words) {
       if (checkCandidate(w.value)) {
         diagnostics.push({
@@ -350,11 +591,15 @@ function hitsSelfProtectionInShell(
     }
   }
 
-  // Fallback raw substring scan against normalized protected roots (catches unparsed/quoted/subshell references)
+  // Fallback raw substring scan against normalized protected roots (case-insensitive when enabled)
   if (!hit) {
-    const unifiedCmd = rawCommand.replace(/\\/g, '/');
+    const unifiedCmd = caseInsensitive
+      ? rawCommand.replace(/\\/g, '/').toLowerCase()
+      : rawCommand.replace(/\\/g, '/');
     for (const root of roots) {
-      const trimmed = root.replace(/\\/g, '/').replace(/\/+$/, '');
+      const trimmed = (caseInsensitive ? root.toLowerCase() : root)
+        .replace(/\\/g, '/')
+        .replace(/\/+$/, '');
       if (trimmed.length > 1 && unifiedCmd.includes(trimmed)) {
         diagnostics.push({
           code: 'self_protection_hit',

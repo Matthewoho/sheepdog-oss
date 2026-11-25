@@ -145,7 +145,7 @@ export interface HostPlugin {
    * Optional pre-dispatch writability/session acquisition check (e.g., Codex Desktop `thread/resume`
    * detecting `already has an active writer` BEFORE incrementing delivery attempt).
    */
-  prepareSession?(hostSessionRef: string): Promise<void>;
+  prepareSession?(hostSessionRef?: string): Promise<void>;
   dispatch(req: DispatchRequest, signal: AbortSignal): Promise<Run>;
   verify(sessionRef: string, marker: string): Promise<VerifyResult>;
 }

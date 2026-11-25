@@ -1,5 +1,7 @@
 import { existsSync, realpathSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   GateReceiptParamsSchema,
   GateStopParamsSchema,
@@ -53,7 +55,16 @@ import {
 import { canonicalJson, sha256Hex, type CompiledProfile } from '@sheepdog/profile';
 import { loadProfileSnapshotByDigest } from '@sheepdog/profile/loader';
 import { openOutboxStore, type OutboxStore } from './outbox-store.js';
-import { isTighteningEvent, writePolicySnapshotAtomic } from './snapshot-writer.js';
+import {
+  isTighteningEvent,
+  removePolicySnapshotFile,
+  writePolicySnapshotAtomic,
+} from './snapshot-writer.js';
+
+export interface AuthoritativeChannelAudience {
+  readonly hasExternalOrg?: boolean;
+  readonly memberCount?: number;
+}
 
 export interface GateExtensionOptions {
   readonly profile?: CompiledProfile;
@@ -65,6 +76,12 @@ export interface GateExtensionOptions {
   readonly extraProtectedRoots?: readonly string[];
   readonly trustedWorkspaceRoots?: readonly string[];
   readonly extraOutboundGates?: readonly OutboundGate[];
+  /**
+   * Optional authoritative channel metadata resolver (populated by channel adapters in Spec 006).
+   * When absent or returning `undefined`, `say.submit` treats caller-supplied audience fields as
+   * unverified self-reports that can only tighten risk tags, never remove them (P1-10).
+   */
+  readonly resolveChannelAudience?: (channelId: string) => AuthoritativeChannelAudience | undefined;
 }
 
 interface ToolCallCacheEntry {
@@ -84,11 +101,20 @@ const MAX_CACHE_ENTRIES = 4096;
 const DEFAULT_SIGNAL_CHUNK_BYTES = 8192;
 const MAX_SIGNAL_CHUNK_BYTES = 32_768;
 
+const RUNTIME_GATE_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
+
+function safeRealpath(p: string): string {
+  if (typeof realpathSync.native === 'function') {
+    return realpathSync.native(p);
+  }
+  return realpathSync(p);
+}
+
 function resolveRealOrParent(rawPath: string): string {
   const abs = resolve(rawPath);
   if (existsSync(abs)) {
     try {
-      return realpathSync(abs);
+      return safeRealpath(abs);
     } catch {
       return abs;
     }
@@ -96,7 +122,7 @@ function resolveRealOrParent(rawPath: string): string {
   const parent = dirname(abs);
   if (parent !== abs && existsSync(parent)) {
     try {
-      return resolve(realpathSync(parent), abs.slice(parent.length + 1));
+      return resolve(safeRealpath(parent), abs.slice(parent.length + 1));
     } catch {
       return abs;
     }
@@ -109,6 +135,7 @@ function buildProtectedRoots(
   profileStateDir: string | undefined,
   extraRoots: readonly string[],
 ): readonly string[] {
+  const home = homedir();
   const roots = new Set<string>();
   const add = (p: string): void => {
     const abs = resolve(p);
@@ -116,8 +143,16 @@ function buildProtectedRoots(
     roots.add(resolveRealOrParent(abs));
   };
   add(dataDir);
+  add(join(dataDir, 'antigravity_env.json'));
+  add(RUNTIME_GATE_DIR);
   if (profileStateDir !== undefined) {
     add(profileStateDir);
+  }
+  if (home.trim().length > 0) {
+    add(join(home, '.gemini', 'config', 'hooks.json'));
+    add(join(home, '.gemini', 'config', 'mcp_config.json'));
+    add(join(home, '.codex', 'hooks.json'));
+    add(join(home, '.codex', 'config.toml'));
   }
   for (const r of extraRoots) {
     if (r.trim().length > 0) {
@@ -338,6 +373,21 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     }
   };
 
+  const trimFpCountersIfNeeded = (): void => {
+    if (fpCounters.size <= MAX_CACHE_ENTRIES) {
+      return;
+    }
+    const excess = fpCounters.size - Math.floor(MAX_CACHE_ENTRIES * 0.75);
+    let removed = 0;
+    for (const k of fpCounters.keys()) {
+      fpCounters.delete(k);
+      removed += 1;
+      if (removed >= excess) {
+        break;
+      }
+    }
+  };
+
   return {
     methods: GATE_RPC_METHODS,
 
@@ -371,7 +421,15 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         }
       }
       if (shouldFlushSync) {
-        flushSnapshotNow(ctx);
+        try {
+          flushSnapshotNow(ctx);
+        } catch (err) {
+          // P2-1: If tightening flush fails, unlink stale snapshot so offline hooks fail closed!
+          removePolicySnapshotFile(ctx.dataDir);
+          ctx.logger.error('policy_snapshot_tightening_flush_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       } else {
         scheduleDebouncedSnapshot(ctx);
       }
@@ -480,6 +538,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             );
             const nextSeq = (fpCounters.get(fpScope) ?? 0) + 1;
             fpCounters.set(fpScope, nextSeq);
+            trimFpCountersIfNeeded();
             pairKey = sha256Hex(
               canonicalJson({
                 mode: 'fp',
@@ -641,6 +700,16 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
 
           // Classify tool call
           const prof = resolveActiveProfile(ctx);
+          const effectiveProtectedRoots =
+            p.cwd !== undefined && p.cwd.trim().length > 0
+              ? [
+                  ...protectedRoots,
+                  resolve(join(p.cwd, '.agents', 'hooks.json')),
+                  resolveRealOrParent(join(p.cwd, '.agents', 'hooks.json')),
+                  resolve(join(p.cwd, '.codex', 'hooks.json')),
+                  resolveRealOrParent(join(p.cwd, '.codex', 'hooks.json')),
+                ]
+              : protectedRoots;
           const intents: readonly Intent[] =
             prof !== null
               ? classifyToolCall(
@@ -661,7 +730,11 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                       : {}),
                     sessionRole: effectiveRole,
                     ...(p.realPaths !== undefined ? { realPaths: p.realPaths } : {}),
-                    selfProtection: { protectedRoots },
+                    selfProtection: {
+                      protectedRoots: effectiveProtectedRoots,
+                      homeDir: homedir(),
+                      caseInsensitive: true,
+                    },
                   },
                   prof,
                 ).intents
@@ -1138,18 +1211,30 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             }
           }
 
-          // Classify outbound intent & judge via kernel
+          // Classify outbound intent & judge via kernel (P1-10: self-reported audience can ONLY tighten, never loosen!)
+          const authAudience =
+            p.audience.channelId !== undefined
+              ? options.resolveChannelAudience?.(p.audience.channelId)
+              : undefined;
+          const isAuthoritative = authAudience !== undefined;
+          const mergedHasExternalOrg = isAuthoritative
+            ? authAudience.hasExternalOrg === true || p.audience.hasExternalOrg === true
+            : p.audience.hasExternalOrg;
+          const mergedMemberCount = isAuthoritative
+            ? authAudience.memberCount !== undefined && p.audience.memberCount !== undefined
+              ? Math.max(authAudience.memberCount, p.audience.memberCount)
+              : (authAudience.memberCount ?? p.audience.memberCount)
+            : p.audience.memberCount;
           const intent = classifyMessageIntent({
             intentId: outboxId,
             actor: partyId,
             enforcement: 'pre_hook',
             audience: {
               channelKind: p.audience.channelKind,
-              ...(p.audience.memberCount !== undefined
-                ? { memberCount: p.audience.memberCount }
-                : {}),
-              ...(p.audience.hasExternalOrg !== undefined
-                ? { hasExternalOrg: p.audience.hasExternalOrg }
+              authoritative: isAuthoritative,
+              ...(mergedMemberCount !== undefined ? { memberCount: mergedMemberCount } : {}),
+              ...(mergedHasExternalOrg !== undefined
+                ? { hasExternalOrg: mergedHasExternalOrg }
                 : {}),
               ...(p.audience.massReachThreshold !== undefined
                 ? { massReachThreshold: p.audience.massReachThreshold }

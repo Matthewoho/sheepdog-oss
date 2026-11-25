@@ -292,6 +292,25 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
       expect(directWrite.json.decision).toBe('deny');
       expect(String(directWrite.json.reason)).toContain('self_protection');
 
+      // Default protected roots (P1-8): writing <cwd>/.agents/hooks.json is HARD DENIED even without extraProtectedRoots!
+      const wsDir = makeTempDir('sd2-ws-');
+      const hookConfigWrite = await runHookCli(
+        ['pre-tool-use', '--host', 'antigravity'],
+        {
+          conversationId: 'sess-main-1',
+          cwd: wsDir,
+          toolCall: {
+            id: 'tc-self-hooks',
+            name: 'write_file',
+            args: { Path: join(wsDir, '.agents', 'hooks.json') },
+          },
+        },
+        hookEnv,
+      );
+      expect(hookConfigWrite.status).toBe(0);
+      expect(hookConfigWrite.json.decision).toBe('deny');
+      expect(String(hookConfigWrite.json.reason)).toContain('self_protection');
+
       // Symlink pointing into dataDir is caught via realpath resolution
       const outsideDir = makeTempDir('sd2-outside-');
       const linkPath = join(outsideDir, 'innocent.json');
@@ -1005,7 +1024,7 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
           currentRev: 1,
         });
 
-        // 3. sheepdog_rules_read (already acked -> compact <= 1KB)
+        // 3. sheepdog_rules_read (already acked -> real profile compact redlines <= 1KB, P1-9)
         const rulesResp = await rpc('tools/call', {
           name: 'sheepdog_rules_read',
           arguments: {},
@@ -1013,9 +1032,10 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
         });
         const rulesData = (rulesResp.result as { structuredContent: { compact: boolean; rules: string } }).structuredContent;
         expect(rulesData.compact).toBe(true);
+        expect(rulesData.rules).toContain(STARTER_PROFILE.version);
         expect(rulesData.rules.length).toBeLessThanOrEqual(1000);
 
-        // 4. sheepdog_obligation_update (auto expectedRev)
+        // 4. sheepdog_obligation_update (auto expectedRev + P2-4 settle refusal)
         const obResp = await rpc('tools/call', {
           name: 'sheepdog_obligation_update',
           arguments: { obligationId: 'ob-1', action: 'acknowledge' },
@@ -1025,10 +1045,25 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
           outcome: 'accepted',
         });
 
+        const selfSettleResp = await rpc('tools/call', {
+          name: 'sheepdog_obligation_update',
+          arguments: {
+            obligationId: 'ob-1',
+            action: 'settle',
+            evidenceKind: 'step_exit_zero',
+            evidenceRef: 'fake',
+          },
+          _meta: mainMeta,
+        });
+        expect((selfSettleResp.result as { isError?: boolean; structuredContent: Record<string, unknown> })).toMatchObject({
+          isError: true,
+          structuredContent: { ok: false, error: 'forbidden_self_settle' },
+        });
+
         // 5. sheepdog_say: invalid ask card rejected by OutboundGate with fixHint
         const badAsk = await rpc('tools/call', {
           name: 'sheepdog_say',
-          arguments: { kind: 'ask', body: 'Should I proceed?', channelKind: 'dm' },
+          arguments: { kind: 'ask', body: 'Should I proceed?', channelKind: 'internal' },
           _meta: mainMeta,
         });
         expect((badAsk.result as { structuredContent: Record<string, unknown> }).structuredContent).toMatchObject({
@@ -1036,10 +1071,10 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
           accepted: false,
         });
 
-        // Valid DM reply -> accepted into outbox as queued!
+        // Valid internal reply -> accepted into outbox as queued!
         const okReply = await rpc('tools/call', {
           name: 'sheepdog_say',
-          arguments: { kind: 'reply', body: 'All checks passed cleanly.', channelKind: 'dm' },
+          arguments: { kind: 'reply', body: 'All checks passed cleanly.', channelKind: 'internal' },
           _meta: mainMeta,
         });
         const okReplyData = (okReply.result as { structuredContent: Record<string, unknown> }).structuredContent;
@@ -1048,18 +1083,20 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
           accepted: true,
         });
 
-        // External org say -> ask -> pending_approval (accepted: false), NOT in outbox!
-        const extAsk = await rpc('tools/call', {
+        // P1-10: Unverified group reply attempting to claim hasExternalOrg: false, memberCount: 1
+        // STILL conservatively triggers info_leaves_org + mass_reach -> pending_approval (NOT in outbox)!
+        const spoofedGroup = await rpc('tools/call', {
           name: 'sheepdog_say',
           arguments: {
             kind: 'reply',
-            body: 'External partner reply',
+            body: 'External partner reply claiming internal',
             channelKind: 'group',
-            hasExternalOrg: true,
+            hasExternalOrg: false,
+            memberCount: 1,
           },
           _meta: mainMeta,
         });
-        expect((extAsk.result as { structuredContent: Record<string, unknown> }).structuredContent).toMatchObject({
+        expect((spoofedGroup.result as { structuredContent: Record<string, unknown> }).structuredContent).toMatchObject({
           status: 'pending_approval',
           accepted: false,
         });

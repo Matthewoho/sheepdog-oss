@@ -25,6 +25,108 @@ function compareStr(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function extractPatchFilePathsFromArgs(args: unknown): {
+  readonly paths: readonly string[];
+  readonly hasPatchPayload: boolean;
+} {
+  const texts: string[] = [];
+  if (typeof args === 'string') {
+    texts.push(args);
+  } else if (isPlainRecord(args)) {
+    for (const key of ['patch', 'input', 'Patch', 'command', 'CommandLine', 'diff']) {
+      if (Object.hasOwn(args, key)) {
+        const val = args[key];
+        if (typeof val === 'string' && val.trim().length > 0) {
+          texts.push(val);
+        }
+      }
+    }
+    for (const key of ['path', 'Path', 'TargetFile', 'file_path', 'filePath']) {
+      if (Object.hasOwn(args, key)) {
+        const val = args[key];
+        if (typeof val === 'string' && val.trim().length > 0) {
+          return { paths: [val.trim()], hasPatchPayload: true };
+        }
+      }
+    }
+  }
+  const paths: string[] = [];
+  for (const text of texts) {
+    for (const line of text.split('\n')) {
+      const m = /^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+)$/i.exec(line.trim());
+      if (m !== null && m[1] !== undefined && m[1].trim().length > 0) {
+        paths.push(m[1].trim());
+      }
+    }
+  }
+  return { paths, hasPatchPayload: texts.length > 0 };
+}
+
+function checkUniversalSelfProtection(
+  call: ToolCall,
+  ctx: IntentContext,
+  diagnostics: ClassificationDiagnostic[],
+): boolean {
+  const sp = ctx.selfProtection;
+  if (sp === undefined || sp.protectedRoots.length === 0) {
+    return false;
+  }
+  let hit = false;
+  const spOpts = {
+    ...(sp.homeDir !== undefined ? { homeDir: sp.homeDir } : {}),
+    ...(sp.caseInsensitive !== undefined ? { caseInsensitive: sp.caseInsensitive } : {}),
+  };
+
+  // Universal check 1: EVERY realPath resolved by the edge hook across ALL tool branches (P1-1!)
+  for (const rp of ctx.realPaths ?? []) {
+    if (matchesSelfProtectionRoot(rp, sp.protectedRoots, ctx.cwd, spOpts)) {
+      diagnostics.push({
+        code: 'self_protection_hit',
+        message: `Resolved path '${rp}' hits sheepdog self-protection boundary`,
+      });
+      hit = true;
+    }
+  }
+
+  // Universal check 2: Direct path on file_read / file_write
+  if (call.tool === 'file_read' || call.tool === 'file_write') {
+    if (matchesSelfProtectionRoot(call.path, sp.protectedRoots, ctx.cwd, spOpts)) {
+      hit = true;
+    }
+  }
+
+  // Universal check 3: Patch custom tools (apply_patch multi-file / Move to / unparseable patch fail-closed!)
+  if (call.tool === 'custom') {
+    const lowerName = call.name.toLowerCase();
+    if (lowerName === 'apply_patch' || lowerName.includes('patch')) {
+      const extracted = extractPatchFilePathsFromArgs(call.args);
+      if (extracted.paths.length === 0) {
+        diagnostics.push({
+          code: 'self_protection_hit',
+          message: `Opaque patch tool '${call.name}' has no parseable target paths; blocked by self-protection`,
+        });
+        hit = true;
+      } else {
+        for (const p of extracted.paths) {
+          if (matchesSelfProtectionRoot(p, sp.protectedRoots, ctx.cwd, spOpts)) {
+            diagnostics.push({
+              code: 'self_protection_hit',
+              message: `Patch target '${p}' hits sheepdog self-protection boundary`,
+            });
+            hit = true;
+          }
+        }
+      }
+    }
+  }
+
+  return hit;
+}
+
 export function classifyFileAccessIntent(
   rawPath: string,
   mode: 'read' | 'write',
@@ -34,10 +136,18 @@ export function classifyFileAccessIntent(
   const diagnostics: ClassificationDiagnostic[] = [];
   const tags = new Set<RiskTag>();
 
-  const selfProtRoots = ctx.selfProtection?.protectedRoots;
-  let selfProtectionHit = matchesSelfProtectionRoot(rawPath, selfProtRoots, ctx.cwd);
+  const sp = ctx.selfProtection;
+  const selfProtRoots = sp?.protectedRoots;
+  const spOpts =
+    sp !== undefined
+      ? {
+          ...(sp.homeDir !== undefined ? { homeDir: sp.homeDir } : {}),
+          ...(sp.caseInsensitive !== undefined ? { caseInsensitive: sp.caseInsensitive } : {}),
+        }
+      : undefined;
+  let selfProtectionHit = matchesSelfProtectionRoot(rawPath, selfProtRoots, ctx.cwd, spOpts);
   for (const rp of ctx.realPaths ?? []) {
-    if (matchesSelfProtectionRoot(rp, selfProtRoots, ctx.cwd)) {
+    if (matchesSelfProtectionRoot(rp, selfProtRoots, ctx.cwd, spOpts)) {
       selfProtectionHit = true;
     }
   }
@@ -222,6 +332,17 @@ export function classifyToolCall(
     }
   }
 
+  const universalDiagnostics: ClassificationDiagnostic[] = [];
+  const universalSelfProtHit = checkUniversalSelfProtection(call, ctx, universalDiagnostics);
+  if (universalSelfProtHit || universalDiagnostics.length > 0) {
+    baseResult = {
+      intents: baseResult.intents.map((intent) =>
+        universalSelfProtHit ? { ...intent, hardDeny: 'self_protection' as const } : intent,
+      ),
+      diagnostics: [...baseResult.diagnostics, ...universalDiagnostics],
+    };
+  }
+
   const matchingPlugins = plugins.filter((p) => p.handles === call.tool);
   if (matchingPlugins.length === 0) {
     return baseResult;
@@ -281,16 +402,33 @@ export function classifyToolCall(
 export function classifyMessageIntent(input: MessageIntentInput): Intent {
   const tags: IntentTag[] = [];
   const threshold = input.audience.massReachThreshold ?? 20;
+  const isUnverifiedSelfReport = input.audience.authoritative === false;
 
-  if (input.audience.hasExternalOrg === true) {
-    tags.push({ tag: 'info_leaves_org', provenance: 'structural' });
-  }
-  if (
-    input.audience.channelKind !== 'dm' &&
-    input.audience.memberCount !== undefined &&
-    input.audience.memberCount >= threshold
-  ) {
-    tags.push({ tag: 'mass_reach', provenance: 'structural' });
+  if (isUnverifiedSelfReport) {
+    // P1-10: Unverified self-reported channel facts can ONLY add tags, NEVER remove them!
+    // Non-internal channels conservatively carry `info_leaves_org`, and non-DM non-internal channels carry `mass_reach`.
+    if (input.audience.channelKind !== 'internal' || input.audience.hasExternalOrg === true) {
+      tags.push({ tag: 'info_leaves_org', provenance: 'claimed' });
+    }
+    if (
+      (input.audience.channelKind !== 'dm' && input.audience.channelKind !== 'internal') ||
+      (input.audience.channelKind !== 'dm' &&
+        input.audience.memberCount !== undefined &&
+        input.audience.memberCount >= threshold)
+    ) {
+      tags.push({ tag: 'mass_reach', provenance: 'claimed' });
+    }
+  } else {
+    if (input.audience.hasExternalOrg === true) {
+      tags.push({ tag: 'info_leaves_org', provenance: 'structural' });
+    }
+    if (
+      input.audience.channelKind !== 'dm' &&
+      input.audience.memberCount !== undefined &&
+      input.audience.memberCount >= threshold
+    ) {
+      tags.push({ tag: 'mass_reach', provenance: 'structural' });
+    }
   }
   if (input.commitsForOwner === true) {
     tags.push({

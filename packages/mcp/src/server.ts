@@ -7,7 +7,7 @@ import {
   RiskTagSchema,
   type RiskTag,
 } from '@sheepdog/kernel';
-import { matchPrecedents } from '@sheepdog/policy';
+import { matchPrecedents, renderProfileRules } from '@sheepdog/policy';
 import type { CompiledProfile } from '@sheepdog/profile';
 import { z } from 'zod';
 
@@ -57,12 +57,16 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'sheepdog_obligation_update',
-    description: 'Update an obligation (acknowledge, claim, settle, drop, delegate). Server manages expectedRev.',
+    description:
+      'Update an obligation (acknowledge, claim, confirm, dispute, drop, delegate). Server manages expectedRev.',
     inputSchema: {
       type: 'object',
       properties: {
         obligationId: { type: 'string' },
-        action: { type: 'string', enum: ['acknowledge', 'claim', 'settle', 'drop', 'delegate'] },
+        action: {
+          type: 'string',
+          enum: ['acknowledge', 'claim', 'confirm', 'dispute', 'settle', 'drop', 'delegate'],
+        },
         note: { type: 'string' },
         reason: { type: 'string' },
         to: { type: 'string' },
@@ -163,7 +167,7 @@ const SignalGetArgsSchema = z
 const ObligationUpdateArgsSchema = z
   .object({
     obligationId: z.string().min(1),
-    action: z.enum(['acknowledge', 'claim', 'settle', 'drop', 'delegate']),
+    action: z.enum(['acknowledge', 'claim', 'confirm', 'dispute', 'settle', 'drop', 'delegate']),
     note: z.string().optional(),
     reason: z.string().min(1).optional(),
     to: z.string().min(1).optional(),
@@ -223,11 +227,6 @@ const SayArgsSchema = z
     floor: z.string().optional(),
   })
   .strict();
-
-const DEFAULT_RULES_TEXT =
-  'Sheepdog managed session rules: (1) Acknowledge rules before risky or outbound actions. (2) Never touch sheepdog dataDir, hooks, tokens, or snapshots. (3) Stop immediately when an item is stopped. (4) Submit sheepdog_receipt before finishing a required turn.';
-const DEFAULT_COMPACT_REDLINES =
-  'Redlines unchanged: never modify sheepdog state/hooks/tokens; obey item stop; submit receipt before exit.';
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -489,19 +488,30 @@ export class SheepdogMcpServer {
               ...(p.note !== undefined ? { note: p.note } : {}),
             };
             break;
-          case 'settle':
-            if (p.evidenceKind === undefined || p.evidenceRef === undefined) {
+          case 'confirm':
+            cmdType = 'obligation.confirm';
+            cmdPayload = { obligationId: p.obligationId };
+            break;
+          case 'dispute':
+            if (p.reason === undefined) {
               return makeToolResult(
-                { ok: false, error: 'invalid_arguments', message: 'settle requires evidenceKind and evidenceRef' },
+                { ok: false, error: 'invalid_arguments', message: 'dispute requires reason' },
                 true,
               );
             }
-            cmdType = 'obligation.settle';
-            cmdPayload = {
-              obligationId: p.obligationId,
-              evidence: { kind: p.evidenceKind, ref: p.evidenceRef },
-            };
+            cmdType = 'obligation.dispute';
+            cmdPayload = { obligationId: p.obligationId, reason: p.reason };
             break;
+          case 'settle':
+            return makeToolResult(
+              {
+                ok: false,
+                error: 'forbidden_self_settle',
+                message:
+                  "Only 'system' may settle obligations with verified evidence; use action='claim' (debtor) or action='confirm' (creditor).",
+              },
+              true,
+            );
           case 'drop':
             if (p.reason === undefined) {
               return makeToolResult(
@@ -652,6 +662,28 @@ export class SheepdogMcpServer {
         }
         const del = delParsed.data;
         const policyVersion = ctxRes.policyVersion ?? 'unknown';
+
+        // P1-9: NEVER return placeholder rules or ack rules without a real loaded profile / explicit rulesText!
+        const renderedProfile =
+          this.options.profile !== undefined ? renderProfileRules(this.options.profile) : null;
+        const fullRules = this.options.rulesText ?? renderedProfile?.fullRules;
+        const compactRules = (
+          this.options.compactRedlinesText ??
+          renderedProfile?.compactRedlines ??
+          fullRules?.slice(0, 1000)
+        )?.slice(0, 1000);
+
+        if (fullRules === undefined || fullRules.trim().length === 0) {
+          return makeToolResult(
+            {
+              ok: false,
+              error: 'rules_unavailable',
+              message: 'Cannot acknowledge rules: compiled profile is not loaded in sd2-mcp',
+            },
+            true,
+          );
+        }
+
         const alreadyAckedSameVersion =
           ctxRes.rulesAcked || this.ackedVersionsByDelivery.get(del.id) === policyVersion;
 
@@ -671,9 +703,7 @@ export class SheepdogMcpServer {
           }
         }
         this.ackedVersionsByDelivery.set(del.id, policyVersion);
-        const rules = alreadyAckedSameVersion
-          ? (this.options.compactRedlinesText ?? DEFAULT_COMPACT_REDLINES).slice(0, 1000)
-          : (this.options.rulesText ?? DEFAULT_RULES_TEXT);
+        const rules = alreadyAckedSameVersion ? (compactRules ?? fullRules.slice(0, 1000)) : fullRules;
 
         return makeToolResult({
           ok: true,
