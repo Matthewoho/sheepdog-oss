@@ -358,6 +358,12 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
               requiredFlags: ['--never-matches'],
               tags: ['prod_write'], // must UNION with base 'destructive', never strip!
             },
+            {
+              id: 'cmd-gcloud-run-write',
+              program: 'gcloud',
+              tags: ['prod_write'],
+              resourceExtract: { flags: ['--fake'], requireExplicit: false }, // must NOT replace base requireExplicit: true!
+            },
           ],
           inertPrograms: [
             {
@@ -384,6 +390,9 @@ describe('@sheepdog/profile core, SHA-256, sync A->B->A->B, prefix crashes, and 
     expect(rmRule?.requiredFlags).toBeUndefined();
     expect(rmRule?.tags).toContain('destructive');
     expect(rmRule?.tags).toContain('prod_write');
+    const gcloudRule = merged.lexicon.commandRules.find((r) => r.id === 'cmd-gcloud-run-write');
+    expect(gcloudRule?.resourceExtract?.requireExplicit).toBe(true);
+    expect(gcloudRule?.resourceExtract?.flags).toContain('--project');
     const gitInert = merged.lexicon.inertPrograms.find((r) => r.id === 'inert-git-ro');
     expect(gitInert?.disqualifyingFlags).toContain('--output');
     expect(gitInert?.disqualifyingFlags).toContain('-c');

@@ -145,7 +145,8 @@ const SQL_SAFE_READONLY_FUNCTIONS = new Set([
  * and ONLY allowlisted pure aggregate/scalar functions (rejects arbitrary/side-effecting calls like `pg_terminate_backend` or `nextval`).
  */
 function isStrictlyReadOnlySql(sql: string): boolean {
-  // Reject comments, psql meta-commands (\!), quoted/backtick/unicode identifiers (", `, U&), and dollar-quoting ($)
+  // Reject comments, psql meta-commands (\!), quoted/backtick/unicode identifiers (", `, U&),
+  // dollar-quoting/identifiers ($), and any non-ASCII character (e.g., `drop_everything_é()`).
   if (
     sql.includes('/*') ||
     sql.includes('--') ||
@@ -153,7 +154,8 @@ function isStrictlyReadOnlySql(sql: string): boolean {
     sql.includes('"') ||
     sql.includes('`') ||
     sql.includes('$') ||
-    /U&/i.test(sql)
+    /U&/i.test(sql) ||
+    /[^\x20-\x7e\r\n\t]/.test(sql)
   ) {
     return false;
   }

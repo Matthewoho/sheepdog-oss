@@ -180,6 +180,9 @@ describe('@sheepdog/policy adversarial command, file, message, and plugin classi
       `psql -h db1 -c 'SELECT "nextval"('\\''s'\\'')'`,
       `psql -h db1 -c 'SELECT "pg_catalog"."setval"('\\''s'\\'',1)'`,
       `psql -h db1 -c 'SELECT U&"nextval"('\\''s'\\'')'`,
+      `psql -h db1 -c 'SELECT drop_everything$()'`,
+      `psql -h db1 -c 'SELECT drop_everything_é()'`,
+      `psql -h db1 -c 'SELECT 日本語()'`,
       `mysql -h db1 -e 'SELECT \`sleep\`(100)'`,
       'mysql -h db1 -e "INSERT INTO users VALUES (1)"',
     ]) {
