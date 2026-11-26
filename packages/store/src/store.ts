@@ -735,6 +735,165 @@ export function openStore(options: OpenStoreOptions): EventStore {
       };
     },
 
+    appendCommandBatch(inputs: readonly AppendCommandInput[]): readonly StoredCommandRecord[] {
+      assertOpen();
+      if (readOnly || insertCmdStmt === null || insertEvtStmt === null) {
+        throw new StoreError('read_only', 'Cannot append commands on a read-only store');
+      }
+      if (inputs.length === 0) {
+        return [];
+      }
+
+      let runningSeq = head.lastSeq;
+      let runningLastAt = head.lastAt;
+      const seenIds = new Set<string>();
+
+      interface PreparedBatchEntry {
+        readonly input: AppendCommandInput;
+        readonly bodyText: string;
+        readonly queuedAt: number | null;
+        readonly firstSeq: number | null;
+        readonly lastSeq: number | null;
+        readonly rejectionJson: string | null;
+        readonly preparedEvents: ReadonlyArray<{
+          readonly seq: number;
+          readonly idx: number;
+          readonly event: StoredEventEnvelope;
+          readonly json: string;
+        }>;
+      }
+
+      const preparedBatch: PreparedBatchEntry[] = [];
+      for (const input of inputs) {
+        if (seenIds.has(input.id)) {
+          throw new StoreError(
+            'invariant_violation',
+            `Duplicate command id '${input.id}' inside appendCommandBatch`,
+          );
+        }
+        seenIds.add(input.id);
+
+        const bodyText = verifyPreconditions(input);
+        const queuedAt = input.queuedAt ?? null;
+
+        if (input.outcome === 'accepted') {
+          const preparedEvents = validateAcceptedEvents(
+            input.id,
+            input.events,
+            runningSeq,
+            runningLastAt,
+          );
+          const firstSeq = preparedEvents.length > 0 ? runningSeq + 1 : null;
+          const lastSeq =
+            preparedEvents.length > 0 ? runningSeq + preparedEvents.length : null;
+          if (lastSeq !== null) {
+            runningSeq = lastSeq;
+          }
+          const lastEv = preparedEvents[preparedEvents.length - 1];
+          runningLastAt = Math.max(runningLastAt, input.at, lastEv?.event.at ?? 0);
+          preparedBatch.push({
+            input,
+            bodyText,
+            queuedAt,
+            firstSeq,
+            lastSeq,
+            rejectionJson: null,
+            preparedEvents,
+          });
+        } else {
+          runningLastAt = Math.max(runningLastAt, input.at);
+          preparedBatch.push({
+            input,
+            bodyText,
+            queuedAt,
+            firstSeq: null,
+            lastSeq: null,
+            rejectionJson: JSON.stringify(input.rejection),
+            preparedEvents: [],
+          });
+        }
+      }
+
+      withWriteTxn(db, () => {
+        for (const entry of preparedBatch) {
+          insertCmdStmt.run(
+            entry.input.id,
+            entry.input.bodyHash,
+            entry.bodyText,
+            entry.input.principal,
+            entry.input.at,
+            entry.queuedAt,
+            entry.input.outcome,
+            entry.rejectionJson,
+            entry.firstSeq,
+            entry.lastSeq,
+          );
+          for (const ev of entry.preparedEvents) {
+            insertEvtStmt.run(
+              ev.seq,
+              entry.input.id,
+              ev.idx,
+              ev.event.type,
+              ev.event.v,
+              ev.event.at,
+              ev.event.actor,
+              ev.json,
+            );
+          }
+        }
+        hooks?.onBeforeCommit?.();
+      });
+
+      ensureDbFiles0600(dbPath);
+      head = {
+        lastSeq: runningSeq,
+        lastAt: runningLastAt,
+        commandCount: head.commandCount + preparedBatch.length,
+      };
+
+      return preparedBatch.map((entry): StoredCommandRecord => {
+        if (entry.input.outcome === 'accepted') {
+          const storedEvents: StoredEventRecord[] = entry.preparedEvents.map((item) => ({
+            seq: item.seq,
+            commandId: entry.input.id,
+            idx: item.idx,
+            type: item.event.type,
+            v: item.event.v,
+            at: item.event.at,
+            actor: item.event.actor,
+            body: item.json,
+            event: item.event,
+          }));
+          return {
+            id: entry.input.id,
+            bodyHash: entry.input.bodyHash,
+            body: entry.bodyText,
+            principal: entry.input.principal,
+            at: entry.input.at,
+            queuedAt: entry.queuedAt,
+            outcome: 'accepted',
+            rejection: null,
+            firstSeq: entry.firstSeq,
+            lastSeq: entry.lastSeq,
+            events: storedEvents,
+          };
+        }
+        return {
+          id: entry.input.id,
+          bodyHash: entry.input.bodyHash,
+          body: entry.bodyText,
+          principal: entry.input.principal,
+          at: entry.input.at,
+          queuedAt: entry.queuedAt,
+          outcome: 'rejected',
+          rejection: entry.input.rejection,
+          firstSeq: null,
+          lastSeq: null,
+          events: [],
+        };
+      });
+    },
+
     getCommand(commandId: string): StoredCommandRecord | undefined {
       assertOpen();
       return withReadTxn(db, () => {

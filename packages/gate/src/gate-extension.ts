@@ -3,15 +3,29 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ActionExecuteParamsSchema,
+  AudienceUpsertParamsSchema,
   GateReceiptParamsSchema,
   GateStopParamsSchema,
   GateToolCallParamsSchema,
+  OutboxAckParamsSchema,
+  OutboxClaimParamsSchema,
+  OutboxFailParamsSchema,
+  OutboxInspectParamsSchema,
   OutboxListParamsSchema,
+  OutboxMarkShadowSuppressedParamsSchema,
+  OutboxOpenEpochParamsSchema,
+  OutboxResolveAmbiguousParamsSchema,
   QueryContextParamsSchema,
   QuerySignalBodyParamsSchema,
   SaySubmitParamsSchema,
   parsePrincipal,
+  type ActionExecuteResult,
+  type OutboxActionButton,
+  type OutboxClaimedEntry,
   type OutboxEntryProtocol,
+  type PendingAskSummary,
+  type SaySubmitParams,
   type SaySubmitResult,
 } from '@sheepdog/client/protocol';
 import type {
@@ -33,6 +47,7 @@ import {
   getDelivery,
   getGrant,
   getItem,
+  getParty,
   getSignal,
   isSignalBodyAvailable,
   listObligations,
@@ -40,6 +55,7 @@ import {
   type Event,
   type Intent,
   type IntentDenyReason,
+  type RiskTag,
   type SignalChannelKind,
   type State,
 } from '@sheepdog/kernel';
@@ -55,7 +71,24 @@ import {
 } from '@sheepdog/policy';
 import { canonicalJson, sha256Hex, type CompiledProfile } from '@sheepdog/profile';
 import { loadProfileSnapshotByDigest } from '@sheepdog/profile/loader';
-import { openOutboxStore, type OutboxStore } from './outbox-store.js';
+import {
+  DEFAULT_MASS_REACH_THRESHOLD,
+  checkAudienceTightening,
+  collectIntentRiskTags,
+  extractJudgedSummary,
+  getDefaultIdempotencyWindowMs,
+  isValidCanonicalChannelId,
+  prepareApprovalDisplayText,
+  resolveAuthorizedOwnerParty,
+  type AudienceSnapshot,
+  type LiveAudienceFact,
+} from './approval-helpers.js';
+import {
+  openOutboxStore,
+  type OutboxRow,
+  type OutboxStore,
+  type PendingAskRow,
+} from './outbox-store.js';
 import {
   isTighteningEvent,
   removePolicySnapshotFile,
@@ -64,8 +97,8 @@ import {
 
 export interface AuthoritativeChannelAudience {
   readonly channelKind: SignalChannelKind;
-  readonly hasExternalOrg?: boolean;
-  readonly memberCount?: number;
+  readonly hasExternalOrg: boolean;
+  readonly memberCount: number;
 }
 
 export interface GateExtensionOptions {
@@ -79,11 +112,21 @@ export interface GateExtensionOptions {
   readonly trustedWorkspaceRoots?: readonly string[];
   readonly extraOutboundGates?: readonly OutboundGate[];
   /**
-   * Optional authoritative channel metadata resolver (populated by channel adapters in Spec 006).
-   * When absent or returning `undefined`, `say.submit` treats caller-supplied audience fields as
-   * unverified self-reports that can only tighten risk tags, never remove them (P1-10).
+   * Optional authoritative channel metadata resolver (populated programmatically or via `audience.upsert`).
+   * When absent, expired, or returning `undefined`, `say.submit` treats caller-supplied audience fields as
+   * unverified self-reports that can only tighten risk tags, never remove them (P1-10 / Source D).
    */
   readonly resolveChannelAudience?: (channelId: string) => AuthoritativeChannelAudience | undefined;
+  /** Verified owner-only approval channels (always includes `web:control`). */
+  readonly approvalChannelIds?: readonly string[];
+  /** Profile-level mass-reach threshold (caller cannot raise above this value). */
+  readonly massReachThreshold?: number;
+  /** Defense-in-depth loopback ports blocked for managed-agent http tool calls. */
+  readonly protectedLoopbackPorts?: readonly number[];
+  /** TTL for pending ask approval tokens (default 15 minutes). */
+  readonly askTtlMs?: number;
+  /** Retention period for terminal outbox & pending_asks payloads (default 7 days). */
+  readonly outboxRetentionMs?: number;
 }
 
 interface ToolCallCacheEntry {
@@ -338,13 +381,111 @@ export const GATE_RPC_METHODS: readonly string[] = [
   'query.context',
   'query.signalBody',
   'outbox.list',
+  'outbox.openEpoch',
+  'outbox.claim',
+  'outbox.ack',
+  'outbox.fail',
+  'outbox.markShadowSuppressed',
+  'outbox.resolveAmbiguous',
+  'outbox.inspect',
+  'audience.upsert',
+  'action.execute',
 ];
+
+const DEFAULT_ASK_TTL_MS = 15 * 60_000;
+const DEFAULT_OUTBOX_RETENTION_MS = 7 * 24 * 60 * 60_000;
+
+function parseJsonStringArray(raw: string): readonly string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === 'string');
+  } catch {
+    return [];
+  }
+}
+
+function parseRiskTagsArray(raw: string): readonly RiskTag[] {
+  const valid = new Set<string>([
+    'destructive',
+    'prod_write',
+    'prod_sensitive_read',
+    'spend',
+    'owner_credential',
+    'commit_for_owner',
+    'info_leaves_org',
+    'others_property',
+    'mass_reach',
+  ]);
+  const out: RiskTag[] = [];
+  for (const s of parseJsonStringArray(raw)) {
+    if (
+      valid.has(s) &&
+      (s === 'destructive' ||
+        s === 'prod_write' ||
+        s === 'prod_sensitive_read' ||
+        s === 'spend' ||
+        s === 'owner_credential' ||
+        s === 'commit_for_owner' ||
+        s === 'info_leaves_org' ||
+        s === 'others_property' ||
+        s === 'mass_reach')
+    ) {
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+function parseAudienceSnapshot(raw: string | null): AudienceSnapshot | null {
+  if (raw === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== 'object') return null;
+    const wasAuthoritative: unknown = Reflect.get(parsed, 'wasAuthoritative');
+    const channelId: unknown = Reflect.get(parsed, 'channelId');
+    const channelKind: unknown = Reflect.get(parsed, 'channelKind');
+    const hasExternalOrg: unknown = Reflect.get(parsed, 'hasExternalOrg');
+    const memberCount: unknown = Reflect.get(parsed, 'memberCount');
+    const massReachThreshold: unknown = Reflect.get(parsed, 'massReachThreshold');
+    if (
+      typeof wasAuthoritative !== 'boolean' ||
+      (channelId !== null && typeof channelId !== 'string') ||
+      (channelKind !== 'dm' &&
+        channelKind !== 'group' &&
+        channelKind !== 'topic_group' &&
+        channelKind !== 'internal' &&
+        channelKind !== 'other') ||
+      typeof hasExternalOrg !== 'boolean' ||
+      (memberCount !== null && typeof memberCount !== 'number') ||
+      typeof massReachThreshold !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      wasAuthoritative,
+      channelId,
+      channelKind,
+      hasExternalOrg,
+      memberCount,
+      massReachThreshold,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function createGateExtension(options: GateExtensionOptions = {}): DaemonRpcExtension {
   const snapshotTtlMs = options.snapshotTtlMs ?? DEFAULT_SNAPSHOT_TTL_MS;
   const snapshotDebounceMs = options.snapshotDebounceMs ?? DEFAULT_SNAPSHOT_DEBOUNCE_MS;
   const maxStopBlocks = options.maxStopBlocks ?? DEFAULT_MAX_STOP_BLOCKS;
   const defaultMcpServerName = options.defaultMcpServerName ?? 'sheepdog';
+  const profileMassReachThreshold = options.massReachThreshold ?? DEFAULT_MASS_REACH_THRESHOLD;
+  const askTtlMs = options.askTtlMs ?? DEFAULT_ASK_TTL_MS;
+  const outboxRetentionMs = options.outboxRetentionMs ?? DEFAULT_OUTBOX_RETENTION_MS;
+  const approvalChannelIds: readonly string[] = Array.from(
+    new Set(['web:control', ...(options.approvalChannelIds ?? [])]),
+  );
 
   let sessionIndex: SessionIndex = createEmptySessionIndex();
   let outboxStore: OutboxStore | null = null;
@@ -356,6 +497,213 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
   const callCache = new Map<string, ToolCallCacheEntry>();
   const fpCounters = new Map<string, number>();
   const stopBlockCounts = new Map<string, number>();
+
+  const resolveLiveAudience = (
+    channelId: string | undefined,
+    now: number,
+  ): LiveAudienceFact | undefined => {
+    if (channelId === undefined) return undefined;
+    const direct = options.resolveChannelAudience?.(channelId);
+    if (direct !== undefined) {
+      return {
+        channelKind: direct.channelKind,
+        hasExternalOrg: direct.hasExternalOrg,
+        memberCount: direct.memberCount,
+      };
+    }
+    const cached = outboxStore?.getAudienceCache(channelId);
+    if (cached === undefined) return undefined;
+    if (now - cached.observedAt > cached.ttlMs) {
+      return undefined;
+    }
+    return {
+      channelKind: cached.channelKind,
+      hasExternalOrg: cached.hasExternalOrg,
+      memberCount: cached.memberCount,
+    };
+  };
+
+  const formatOutboxEntry = (row: OutboxRow): OutboxClaimedEntry => {
+    const tokens = outboxStore?.listActionTokensForOutbox(row.outboxId) ?? [];
+    const actionButtons: OutboxActionButton[] = tokens.map((t) => ({
+      tokenId: t.tokenId,
+      actionKind: t.actionKind,
+      label: t.label,
+    }));
+    return {
+      outboxId: row.outboxId,
+      origin: row.origin,
+      intentId: row.intentId,
+      commandId: row.commandId,
+      partyId: row.partyId,
+      deliveryId: row.deliveryId,
+      itemId: row.itemId,
+      kind: row.kind,
+      channelId: row.channelId,
+      payloadJson: row.payloadJson,
+      idempotencyKey: row.idempotencyKey,
+      idempotencyWindowMs: row.idempotencyWindowMs,
+      status: row.status,
+      attempt: row.attempt,
+      fencingEpoch: row.fencingEpoch,
+      externalChannelId: row.externalChannelId,
+      externalMessageId: row.externalMessageId,
+      externalThreadId: row.externalThreadId,
+      lastError: row.lastError,
+      ...(actionButtons.length > 0 ? { actionButtons } : {}),
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      sentAt: row.sentAt,
+    };
+  };
+
+  const formatPendingAskSummary = (ask: PendingAskRow): PendingAskSummary => {
+    const tokens = outboxStore?.listActionTokensForAsk(ask.askRef) ?? [];
+    // Deduplicate buttons preferring web:control tokens for Web workbench display
+    const byKind = new Map<'approve' | 'deny' | 'stop', OutboxActionButton>();
+    for (const tok of tokens) {
+      if (!byKind.has(tok.actionKind) || tok.expectedChannelId === 'web:control') {
+        byKind.set(tok.actionKind, {
+          tokenId: tok.tokenId,
+          actionKind: tok.actionKind,
+          label: tok.label,
+        });
+      }
+    }
+    return {
+      askRef: ask.askRef,
+      askKind: ask.askKind,
+      partyId: ask.partyId,
+      itemId: ask.itemId,
+      status: ask.status,
+      truncatedForExternal: ask.truncatedForExternal,
+      previewText: ask.previewText,
+      fullText: ask.fullText,
+      allowedTags: [...parseJsonStringArray(ask.allowedTagsJson)],
+      targetChannelId: ask.targetChannelId,
+      resolutionSummary: ask.resolutionSummary,
+      resolvedBy: ask.resolvedBy,
+      expiresAt: ask.expiresAt,
+      createdAt: ask.createdAt,
+      actionButtons: Array.from(byKind.values()),
+    };
+  };
+
+  const emitWebAuditNotice = (
+    noticeId: string,
+    partyId: string,
+    title: string,
+    body: string,
+    itemId: string | null,
+    now: number,
+  ): void => {
+    if (outboxStore === null) return;
+    if (outboxStore.getOutbox(noticeId) !== undefined) return;
+    outboxStore.stageOutbox({
+      outboxId: noticeId,
+      origin: 'system_notice',
+      intentId: noticeId,
+      commandId: noticeId,
+      partyId,
+      ...(itemId !== null ? { itemId } : {}),
+      kind: 'notice',
+      channelId: 'web:control',
+      payloadJson: JSON.stringify({
+        kind: 'notice',
+        title,
+        body: body.slice(0, 1000),
+      }),
+      idempotencyKey: noticeId,
+      idempotencyWindowMs: getDefaultIdempotencyWindowMs('web:control'),
+      initialStatus: 'pending',
+      createdAt: now,
+    });
+  };
+
+  const enqueueApprovalCards = (
+    ask: PendingAskRow,
+    canApproveOneOff: boolean,
+    now: number,
+  ): void => {
+    if (outboxStore === null) return;
+    const tags = parseJsonStringArray(ask.allowedTagsJson);
+    for (const targetCh of approvalChannelIds) {
+      const isWeb = targetCh === 'web:control';
+      const cardOutboxId = `card:${ask.askRef}:${targetCh}`;
+      if (outboxStore.getOutbox(cardOutboxId) !== undefined) {
+        continue;
+      }
+      const allowApproveOnChannel =
+        canApproveOneOff && (isWeb || !ask.truncatedForExternal);
+      const displayText = isWeb ? ask.fullText : ask.previewText;
+      const reasonNote = !canApproveOneOff
+        ? 'No verified item binding; one-off approval unavailable (Deny only).'
+        : !isWeb && ask.truncatedForExternal
+          ? 'Content exceeds 500 chars; inspect full text in Web workbench to approve.'
+          : undefined;
+
+      outboxStore.stageOutbox({
+        outboxId: cardOutboxId,
+        origin: 'system_notice',
+        intentId: cardOutboxId,
+        commandId: cardOutboxId,
+        partyId: ask.partyId,
+        ...(ask.deliveryId !== null ? { deliveryId: ask.deliveryId } : {}),
+        ...(ask.itemId !== null ? { itemId: ask.itemId } : {}),
+        kind: 'approval_card',
+        channelId: targetCh,
+        payloadJson: JSON.stringify({
+          kind: 'approval_card',
+          askRef: ask.askRef,
+          askKind: ask.askKind,
+          partyId: ask.partyId,
+          itemId: ask.itemId,
+          targetChannelId: ask.targetChannelId,
+          tags,
+          truncatedForExternal: ask.truncatedForExternal,
+          body: displayText,
+          ...(reasonNote !== undefined ? { notice: reasonNote } : {}),
+          expiresAt: ask.expiresAt,
+        }),
+        idempotencyKey: cardOutboxId,
+        idempotencyWindowMs: getDefaultIdempotencyWindowMs(targetCh),
+        initialStatus: 'pending',
+        createdAt: now,
+      });
+
+      if (allowApproveOnChannel) {
+        outboxStore.createActionToken({
+          askRef: ask.askRef,
+          outboxId: cardOutboxId,
+          actionKind: 'approve',
+          label: 'Approve once',
+          expectedChannelId: targetCh,
+          expiresAt: ask.expiresAt,
+          createdAt: now,
+        });
+      }
+      outboxStore.createActionToken({
+        askRef: ask.askRef,
+        outboxId: cardOutboxId,
+        actionKind: 'deny',
+        label: 'Deny',
+        expectedChannelId: targetCh,
+        expiresAt: ask.expiresAt,
+        createdAt: now,
+      });
+      if (ask.itemId !== null) {
+        outboxStore.createActionToken({
+          askRef: ask.askRef,
+          outboxId: cardOutboxId,
+          actionKind: 'stop',
+          label: 'Stop item',
+          expectedChannelId: targetCh,
+          expiresAt: ask.expiresAt,
+          createdAt: now,
+        });
+      }
+    }
+  };
 
   const resolveActiveProfile = (ctx: DaemonExtensionContext): CompiledProfile | null => {
     const state = ctx.getState();
@@ -421,7 +769,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     if (outboxStore === null) {
       return;
     }
-    for (const row of outboxStore.listStagedOutbox()) {
+    // Reconcile ONLY origin='judged' staged rows; system_notice cards are never deleted by ledger check (Source C).
+    for (const row of outboxStore.listStagedOutbox('judged')) {
       const cmdRec = ctx.getCommandRecord(row.commandId);
       if (cmdRec === undefined) {
         outboxStore.deleteOutbox(row.outboxId);
@@ -430,11 +779,46 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
       if (cmdRec.outcome === 'accepted') {
         const judged = extractJudgedOutcomeFromEvents(cmdRec.events.map((e) => e.event));
         if (judged.decision === 'allow' || judged.decision === 'allow_report') {
-          outboxStore.promoteOutbox(row.outboxId);
+          outboxStore.promoteOutbox(row.outboxId, ctx.clock());
           continue;
         }
       }
       outboxStore.deleteOutbox(row.outboxId);
+    }
+  };
+
+  const reconcileExecutingAsks = (ctx: DaemonExtensionContext): void => {
+    if (outboxStore === null) {
+      return;
+    }
+    const now = ctx.clock();
+    for (const ask of outboxStore.listExecutingPendingAsks()) {
+      const targetCmdId =
+        ask.askKind === 'say_submit' ? `cmd_appr_${ask.askRef}` : `gate_jit_${ask.askRef}`;
+      const cmdRec = ctx.getCommandRecord(targetCmdId);
+      if (cmdRec !== undefined && cmdRec.outcome === 'accepted') {
+        const judged = extractJudgedOutcomeFromEvents(cmdRec.events.map((e) => e.event));
+        if (judged.decision === 'allow' || judged.decision === 'allow_report') {
+          if (ask.askKind === 'say_submit') {
+            outboxStore.promoteOutbox(`ob_appr_${ask.askRef}`, now);
+          }
+          outboxStore.updatePendingAskState({
+            askRef: ask.askRef,
+            status: 'approved_completed',
+            resolutionSummary: 'Recovered completed approval after restart',
+            ...(ask.askKind === 'say_submit' ? { newOutboxId: `ob_appr_${ask.askRef}` } : {}),
+            now,
+          });
+          continue;
+        }
+      }
+      // Crash occurred before ledger commit: revert cleanly so owner can re-approve or retry
+      outboxStore.updatePendingAskState({
+        askRef: ask.askRef,
+        status: ask.askKind === 'tool_call' ? 'approved_ticket' : 'open',
+        resolutionSummary: 'Recovered interrupted execution after restart',
+        now,
+      });
     }
   };
 
@@ -481,6 +865,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
       outboxStore = openOutboxStore(ctx.dataDir);
       sessionIndex = rebuildSessionIndexFromState(ctx.getState());
       reconcileStagedOutbox(ctx);
+      reconcileExecutingAsks(ctx);
+      outboxStore.scrubExpiredPayloads(ctx.clock(), outboxRetentionMs);
       flushSnapshotNow(ctx);
     },
 
@@ -596,6 +982,278 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               : p.toolCall;
           const mcpServerName = p.mcpServerName ?? defaultMcpServerName;
           const normHash = sha256Hex(canonicalJson(toolCall));
+          // P1-1: Content-bound approval ticket hash includes toolCall + cwd + sorted realPaths!
+          const approvalContentHash = sha256Hex(
+            canonicalJson({
+              toolCall,
+              cwd: p.cwd ?? '',
+              realPaths: [...(p.realPaths ?? [])].sort(),
+            }),
+          );
+          const now = ctx.clock();
+
+          const baseCallKey =
+            p.callId !== undefined
+              ? sha256Hex(
+                  canonicalJson({
+                    mode: 'callId',
+                    partyId,
+                    sessionId: p.sessionId ?? '',
+                    turnId: p.turnId ?? '',
+                    callId: p.callId,
+                  }),
+                )
+              : sha256Hex(
+                  canonicalJson({
+                    mode: 'fp',
+                    partyId,
+                    sessionId: p.sessionId ?? '',
+                    turnId: p.turnId ?? '',
+                    contentHash: approvalContentHash,
+                  }),
+                );
+
+          // Check for existing approved content-bound ticket BEFORE callCache & priorRec (Spec 006 §3.3)!
+          const matchingTicket =
+            outboxStore !== null && resolved.itemId !== undefined
+              ? outboxStore.findOpenApprovedTicket(partyId, resolved.itemId, approvalContentHash, now)
+              : undefined;
+
+          if (matchingTicket !== undefined && outboxStore !== null && resolved.itemId !== undefined) {
+            // Re-classify fresh intents with live cwd & realPaths to block substitution or newly introduced hardDeny/tags (P1-1)
+            const profForTicket = resolveActiveProfile(ctx);
+            const ticketProtectedRoots =
+              p.cwd !== undefined && p.cwd.trim().length > 0
+                ? [
+                    ...protectedRoots,
+                    resolve(join(p.cwd, '.agents', 'hooks.json')),
+                    resolveRealOrParent(join(p.cwd, '.agents', 'hooks.json')),
+                    resolve(join(p.cwd, '.codex', 'hooks.json')),
+                    resolveRealOrParent(join(p.cwd, '.codex', 'hooks.json')),
+                    resolve(join(p.cwd, '.codex', 'config.toml')),
+                    resolveRealOrParent(join(p.cwd, '.codex', 'config.toml')),
+                    resolve(join(p.cwd, '.gemini', 'settings.json')),
+                    resolveRealOrParent(join(p.cwd, '.gemini', 'settings.json')),
+                  ]
+                : protectedRoots;
+            const jitJudgeCmdId = `gate_jit_${matchingTicket.askRef}`;
+            const ticketIntents: readonly Intent[] =
+              profForTicket !== null
+                ? classifyToolCall(
+                    toolCall,
+                    {
+                      intentIdPrefix: jitJudgeCmdId,
+                      actor: partyId,
+                      enforcement: 'pre_hook',
+                      ...(p.cwd !== undefined ? { cwd: p.cwd } : {}),
+                      ...(options.trustedWorkspaceRoots !== undefined
+                        ? { trustedWorkspaceRoots: options.trustedWorkspaceRoots }
+                        : {}),
+                      itemId: resolved.itemId,
+                      itemIdProvenance: 'structural',
+                      ...(resolved.delivery !== undefined
+                        ? { deliveryId: resolved.delivery.deliveryId }
+                        : {}),
+                      sessionRole: effectiveRole,
+                      ...(p.realPaths !== undefined ? { realPaths: p.realPaths } : {}),
+                      selfProtection: {
+                        protectedRoots: ticketProtectedRoots,
+                        homeDir: homedir(),
+                        caseInsensitive: true,
+                        ...(options.protectedLoopbackPorts !== undefined
+                          ? { protectedLoopbackPorts: options.protectedLoopbackPorts }
+                          : {}),
+                      },
+                    },
+                    profForTicket,
+                  ).intents
+                : [
+                    {
+                      intentId: `${jitJudgeCmdId}:0`,
+                      actor: partyId,
+                      itemId: resolved.itemId,
+                      itemIdProvenance: 'structural',
+                      ...(resolved.delivery !== undefined
+                        ? { deliveryId: resolved.delivery.deliveryId }
+                        : {}),
+                      sessionRole: effectiveRole,
+                      kind: 'do',
+                      resolution: 'unparsed',
+                      tags: [],
+                      enforcement: 'pre_hook',
+                    },
+                  ];
+            const freshHardDeny = ticketIntents.some((i) => i.hardDeny === 'self_protection');
+            const freshTags = collectIntentRiskTags(ticketIntents);
+            const allowedTags = parseRiskTagsArray(matchingTicket.allowedTagsJson);
+            const allowedTagSet = new Set<RiskTag>(allowedTags);
+            const tagsWithinApproved =
+              allowedTags.length > 0 && freshTags.every((t) => allowedTagSet.has(t));
+
+            if (
+              !freshHardDeny &&
+              tagsWithinApproved &&
+              matchingTicket.contentHash === approvalContentHash &&
+              matchingTicket.resolvedBy !== null
+            ) {
+              const claimedTicket = outboxStore.casPendingAskStatus({
+                askRef: matchingTicket.askRef,
+                fromStatus: 'approved_ticket',
+                toStatus: 'executing',
+                requireUnexpiredAt: now,
+                now,
+              });
+              if (claimedTicket) {
+                const jitGrantId = `g_jit_${matchingTicket.askRef}`;
+                const batchRes = await ctx.submitBatchInternal(
+                  [
+                    {
+                      id: `cmd_grant_${matchingTicket.askRef}`,
+                      type: 'grant.issue',
+                      actor: 'system',
+                      principal: 'system:gate',
+                      payload: {
+                        grantId: jitGrantId,
+                        kind: 'one_off',
+                        effect: 'allow',
+                        scope: {
+                          tags: [...allowedTags],
+                          actor: [partyId],
+                          itemId: resolved.itemId,
+                        },
+                        usesLeft: 1,
+                        grantedBy: matchingTicket.resolvedBy,
+                        origin: 'click',
+                      },
+                    },
+                    {
+                      id: jitJudgeCmdId,
+                      type: 'intent.judgeBatch',
+                      actor: 'system',
+                      principal: 'system:gate',
+                      payload: {
+                        batchId: jitJudgeCmdId,
+                        intents: [...ticketIntents],
+                      },
+                    },
+                  ],
+                  {
+                    verifyBatch: (_draftState, draftEventsPerCmd) => {
+                      const judgeEvs = draftEventsPerCmd[1] ?? [];
+                      const summary = extractJudgedSummary(judgeEvs);
+                      if (summary.decision !== 'allow' && summary.decision !== 'allow_report') {
+                        return {
+                          ok: false,
+                          reason: summary.denyReason ?? `judge_returned_${summary.decision ?? 'none'}`,
+                        };
+                      }
+                      if (!summary.consumedGrants.includes(jitGrantId)) {
+                        return {
+                          ok: false,
+                          reason: 'jit_grant_not_consumed',
+                        };
+                      }
+                      return { ok: true };
+                    },
+                  },
+                );
+
+                if (batchRes.ok) {
+                  const judgeRes = batchRes.results[1];
+                  const judged =
+                    judgeRes !== undefined && judgeRes.outcome === 'accepted'
+                      ? extractJudgedOutcomeFromEvents(judgeRes.events)
+                      : {};
+                  const finalDec: Effect = judged.decision ?? 'allow';
+                  outboxStore.updatePendingAskState({
+                    askRef: matchingTicket.askRef,
+                    status: 'approved_completed',
+                    resolutionSummary: `JIT approved & consumed (${finalDec})`,
+                    now: ctx.clock(),
+                  });
+                  return {
+                    ok: true,
+                    result: {
+                      decision: finalDec,
+                      reason: `Allowed via content-bound owner approval ticket (${matchingTicket.askRef})`,
+                      commandId: jitJudgeCmdId,
+                      cached: false,
+                      seq: ctx.getSeq(),
+                    },
+                  };
+                }
+
+                // Batch aborted: ZERO grant written to ledger.db! (P0-2)
+                outboxStore.updatePendingAskState({
+                  askRef: matchingTicket.askRef,
+                  status: 'approved_but_blocked',
+                  resolutionSummary: `Approved by owner, but blocked on execution: ${batchRes.reason}`,
+                  now: ctx.clock(),
+                });
+                return {
+                  ok: true,
+                  result: {
+                    decision: 'deny',
+                    reason: `Approval ticket could not execute: ${batchRes.reason}`,
+                    commandId: jitJudgeCmdId,
+                    cached: false,
+                    seq: ctx.getSeq(),
+                  },
+                };
+              }
+            }
+          }
+
+          // P1-3: Pending ask replay table for callId mode (handles open / denied / expired / terminal generations)
+          let generationSuffix = '';
+          let askGeneration = 1;
+          if (p.callId !== undefined && outboxStore !== null) {
+            const latestAsk = outboxStore.getLatestPendingAskByCallKey(baseCallKey);
+            if (latestAsk !== undefined) {
+              if (latestAsk.status === 'open') {
+                if (latestAsk.expiresAt > now) {
+                  return {
+                    ok: true,
+                    result: {
+                      decision: 'ask',
+                      reason: `Requires owner approval (ref: ${latestAsk.askRef})`,
+                      askRef: latestAsk.askRef,
+                      commandId: latestAsk.askRef,
+                      cached: true,
+                      seq,
+                    },
+                  };
+                }
+                outboxStore.casPendingAskStatus({
+                  askRef: latestAsk.askRef,
+                  fromStatus: 'open',
+                  toStatus: 'expired',
+                  resolutionSummary: 'Approval request expired',
+                  now,
+                });
+                askGeneration = latestAsk.generation + 1;
+                generationSuffix = `:g${String(askGeneration)}`;
+              } else if (latestAsk.status === 'denied') {
+                return {
+                  ok: true,
+                  result: {
+                    decision: 'deny',
+                    reason: `Denied by owner (${latestAsk.askRef})`,
+                    commandId: latestAsk.askRef,
+                    cached: true,
+                    seq,
+                  },
+                };
+              } else if (
+                latestAsk.status === 'expired' ||
+                latestAsk.status === 'approved_completed' ||
+                latestAsk.status === 'approved_but_blocked'
+              ) {
+                askGeneration = latestAsk.generation + 1;
+                generationSuffix = `:g${String(askGeneration)}`;
+              }
+            }
+          }
 
           let pairKey: string;
           if (p.callId !== undefined) {
@@ -606,6 +1264,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 sessionId: p.sessionId ?? '',
                 turnId: p.turnId ?? '',
                 callId: p.callId,
+                ...(generationSuffix.length > 0 ? { gen: askGeneration } : {}),
               }),
             );
           } else {
@@ -618,9 +1277,13 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 normHash,
               }),
             );
-            const nextSeq = (fpCounters.get(fpScope) ?? 0) + 1;
+            const nextSeq =
+              outboxStore !== null
+                ? outboxStore.nextCounter(`fp:${fpScope}`)
+                : (fpCounters.get(fpScope) ?? 0) + 1;
             fpCounters.set(fpScope, nextSeq);
             trimFpCountersIfNeeded();
+            askGeneration = nextSeq;
             pairKey = sha256Hex(
               canonicalJson({
                 mode: 'fp',
@@ -820,6 +1483,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                       protectedRoots: effectiveProtectedRoots,
                       homeDir: homedir(),
                       caseInsensitive: true,
+                      ...(options.protectedLoopbackPorts !== undefined
+                        ? { protectedLoopbackPorts: options.protectedLoopbackPorts }
+                        : {}),
                     },
                   },
                   prof,
@@ -1014,6 +1680,49 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           callCache.set(pairKey, cacheEntry);
           trimCallCacheIfNeeded();
 
+          if (finalDec === 'ask' && outboxStore !== null && outboxStore.getPendingAsk(commandId) === undefined) {
+            const askTags = collectIntentRiskTags(intents);
+            const rawDisplay =
+              toolCall.tool === 'shell'
+                ? `shell (cwd: ${p.cwd ?? '.'}):\n${toolCall.command}`
+                : toolCall.tool === 'file_write' || toolCall.tool === 'file_read'
+                  ? `${toolCall.tool}: ${toolCall.path}`
+                  : toolCall.tool === 'http'
+                    ? `http ${toolCall.method} ${toolCall.url}`
+                    : `custom ${toolCall.name}: ${JSON.stringify(toolCall.args)}`;
+            const display = prepareApprovalDisplayText(rawDisplay);
+            const canApproveOneOff = resolved.itemId !== undefined && askTags.length > 0;
+            const askCreatedAt = ctx.clock();
+            outboxStore.createPendingAsk({
+              askRef: commandId,
+              askKind: 'tool_call',
+              generation: askGeneration,
+              callKey: baseCallKey,
+              partyId,
+              sessionId: p.sessionId ?? null,
+              deliveryId: resolved.delivery?.deliveryId ?? null,
+              itemId: resolved.itemId ?? null,
+              itemIdProvenance: resolved.itemId !== undefined ? 'structural' : null,
+              contentHash: approvalContentHash,
+              allowedTagsJson: JSON.stringify(askTags),
+              frozenPayloadJson: JSON.stringify({
+                toolCall,
+                cwd: p.cwd ?? null,
+                realPaths: p.realPaths ?? [],
+              }),
+              targetChannelId: null,
+              previewText: display.previewText,
+              fullText: display.fullText,
+              truncatedForExternal: display.truncatedForExternal,
+              expiresAt: askCreatedAt + askTtlMs,
+              createdAt: askCreatedAt,
+            });
+            const createdAsk = outboxStore.getPendingAsk(commandId);
+            if (createdAsk !== undefined) {
+              enqueueApprovalCards(createdAsk, canApproveOneOff, askCreatedAt);
+            }
+          }
+
           return {
             ok: true,
             result: {
@@ -1202,15 +1911,16 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
 
           const commandId = `say:${sha256Hex(canonicalJson({ partyId, requestId: p.requestId })).slice(0, 40)}`;
           const outboxId = commandId;
+          const now = ctx.clock();
 
-          // Deterministic idempotency replay for MCP internal retries (Fable R2 §3)
+          // Deterministic idempotency replay for MCP internal retries (Fable R2 §3 + Spec 006 P0 fix: NEVER delete approved outbox rows!)
           const existingRec = ctx.getCommandRecord(commandId);
           if (existingRec !== undefined && existingRec.outcome === 'accepted') {
             const priorJudged = extractJudgedOutcomeFromEvents(
               existingRec.events.map((e) => e.event),
             );
             if (priorJudged.decision === 'allow' || priorJudged.decision === 'allow_report') {
-              outboxStore?.promoteOutbox(outboxId);
+              outboxStore?.promoteOutbox(outboxId, now);
               const resp: SaySubmitResult = {
                 status: priorJudged.decision === 'allow_report' ? 'queued_and_reported' : 'queued',
                 accepted: true,
@@ -1219,8 +1929,35 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               };
               return { ok: true, result: resp };
             }
-            outboxStore?.deleteOutbox(outboxId);
             if (priorJudged.decision === 'ask') {
+              const existingAsk = outboxStore?.getPendingAsk(commandId);
+              if (existingAsk !== undefined && existingAsk.status === 'approved_completed' && existingAsk.newOutboxId !== null) {
+                const resp: SaySubmitResult = {
+                  status: 'queued',
+                  accepted: true,
+                  outboxId: existingAsk.newOutboxId,
+                  guidance: 'Owner approved this message; it is already queued in outbox. Do not resend.',
+                };
+                return { ok: true, result: resp };
+              }
+              if (existingAsk !== undefined && existingAsk.status === 'denied') {
+                const resp: SaySubmitResult = {
+                  status: 'denied',
+                  accepted: false,
+                  reason: 'ask_denied',
+                  guidance: 'Owner denied this outbound message; do not retry.',
+                };
+                return { ok: true, result: resp };
+              }
+              if (existingAsk !== undefined && existingAsk.status === 'approved_but_blocked') {
+                const resp: SaySubmitResult = {
+                  status: 'denied',
+                  accepted: false,
+                  reason: existingAsk.resolutionSummary ?? 'approved_but_blocked',
+                  guidance: 'Message was approved by owner but blocked by current safety state.',
+                };
+                return { ok: true, result: resp };
+              }
               const resp: SaySubmitResult = {
                 status: 'pending_approval',
                 accepted: false,
@@ -1229,6 +1966,10 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                   'Message was NOT sent and is awaiting owner approval. Do not reword or resend.',
               };
               return { ok: true, result: resp };
+            }
+            const stagedRow = outboxStore?.getOutbox(outboxId);
+            if (stagedRow !== undefined && stagedRow.status === 'staged') {
+              outboxStore?.deleteOutbox(outboxId);
             }
             const resp: SaySubmitResult = {
               status: 'denied',
@@ -1297,11 +2038,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             }
           }
 
-          // Classify outbound intent & judge via kernel (P1-10: self-reported audience can ONLY tighten, never loosen!)
-          const authAudience =
-            p.audience.channelId !== undefined
-              ? options.resolveChannelAudience?.(p.audience.channelId)
-              : undefined;
+          // Classify outbound intent & judge via kernel (P1-10 + Spec 006 Source D: self-reported audience & threshold can ONLY tighten, NEVER loosen!)
+          const authAudience = resolveLiveAudience(p.audience.channelId, now);
           const isAuthoritative = authAudience !== undefined;
           const effectiveChannelKind = isAuthoritative
             ? authAudience.channelKind
@@ -1310,10 +2048,26 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             ? authAudience.hasExternalOrg === true || p.audience.hasExternalOrg === true
             : p.audience.hasExternalOrg;
           const mergedMemberCount = isAuthoritative
-            ? authAudience.memberCount !== undefined && p.audience.memberCount !== undefined
+            ? p.audience.memberCount !== undefined
               ? Math.max(authAudience.memberCount, p.audience.memberCount)
-              : (authAudience.memberCount ?? p.audience.memberCount)
+              : authAudience.memberCount
             : p.audience.memberCount;
+          // Spec 006 P0 fix: caller CANNOT raise massReachThreshold above profile threshold!
+          const effectiveMassReachThreshold =
+            p.audience.massReachThreshold !== undefined
+              ? Math.min(profileMassReachThreshold, p.audience.massReachThreshold)
+              : profileMassReachThreshold;
+
+          const audienceSnapshot: AudienceSnapshot = {
+            wasAuthoritative: isAuthoritative,
+            channelId: p.audience.channelId ?? null,
+            channelKind: effectiveChannelKind,
+            hasExternalOrg: isAuthoritative ? mergedHasExternalOrg === true : true,
+            memberCount: mergedMemberCount ?? null,
+            massReachThreshold: effectiveMassReachThreshold,
+          };
+          const audienceSnapshotJson = JSON.stringify(audienceSnapshot);
+
           const intent = classifyMessageIntent({
             intentId: outboxId,
             actor: partyId,
@@ -1325,9 +2079,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               ...(mergedHasExternalOrg !== undefined
                 ? { hasExternalOrg: mergedHasExternalOrg }
                 : {}),
-              ...(p.audience.massReachThreshold !== undefined
-                ? { massReachThreshold: p.audience.massReachThreshold }
-                : {}),
+              massReachThreshold: effectiveMassReachThreshold,
             },
             ...(p.commitsForOwner !== undefined ? { commitsForOwner: p.commitsForOwner } : {}),
             ...(resolved.itemId !== undefined
@@ -1339,9 +2091,21 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             sessionRole: resolved.sessionRole,
           });
 
+          const sayPayloadObj = {
+            kind: p.kind,
+            summary: p.summary,
+            body: p.body,
+            audience: p.audience,
+            options: p.options,
+            risk: p.risk,
+            rollback: p.rollback,
+            floor: p.floor,
+          };
+
           // Stage in outbox.db BEFORE committing intent.judge to ledger.db!
           outboxStore?.stageOutbox({
             outboxId,
+            origin: 'judged',
             intentId: outboxId,
             commandId,
             partyId,
@@ -1350,17 +2114,12 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               : {}),
             ...(resolved.itemId !== undefined ? { itemId: resolved.itemId } : {}),
             kind: p.kind,
-            payloadJson: JSON.stringify({
-              kind: p.kind,
-              summary: p.summary,
-              body: p.body,
-              audience: p.audience,
-              options: p.options,
-              risk: p.risk,
-              rollback: p.rollback,
-              floor: p.floor,
-            }),
-            createdAt: ctx.clock(),
+            channelId: p.audience.channelId ?? null,
+            payloadJson: JSON.stringify(sayPayloadObj),
+            idempotencyKey: outboxId,
+            idempotencyWindowMs: getDefaultIdempotencyWindowMs(p.audience.channelId ?? null),
+            audienceSnapshotJson,
+            createdAt: now,
           });
 
           let submitRes;
@@ -1373,7 +2132,10 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               payload: { intent },
             });
           } catch (err) {
-            outboxStore?.deleteOutbox(outboxId);
+            const existingAfterErr = ctx.getCommandRecord(commandId);
+            if (existingAfterErr === undefined) {
+              outboxStore?.deleteOutbox(outboxId);
+            }
             throw err;
           }
 
@@ -1390,7 +2152,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
 
           const judged = extractJudgedOutcomeFromEvents(submitRes.events);
           if (judged.decision === 'allow' || judged.decision === 'allow_report') {
-            outboxStore?.promoteOutbox(outboxId);
+            outboxStore?.promoteOutbox(outboxId, ctx.clock());
             const resp: SaySubmitResult = {
               status: judged.decision === 'allow_report' ? 'queued_and_reported' : 'queued',
               accepted: true,
@@ -1402,6 +2164,45 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
 
           outboxStore?.deleteOutbox(outboxId);
           if (judged.decision === 'ask') {
+            if (outboxStore !== null && outboxStore.getPendingAsk(commandId) === undefined) {
+              const askTags = collectIntentRiskTags([intent]);
+              const sayContentHash = sha256Hex(canonicalJson(sayPayloadObj));
+              const audienceNote = isAuthoritative
+                ? `${effectiveChannelKind} (external=${String(mergedHasExternalOrg === true)}, members=${String(mergedMemberCount ?? 'unknown')})`
+                : `UNVERIFIED audience (${p.audience.channelId ?? p.audience.channelKind})`;
+              const rawDisplay = `[${p.kind} -> ${p.audience.channelId ?? p.audience.channelKind} | ${audienceNote}]\n${p.body}`;
+              const display = prepareApprovalDisplayText(rawDisplay);
+              const canApproveOneOff = resolved.itemId !== undefined && askTags.length > 0;
+              const askCreatedAt = ctx.clock();
+              outboxStore.createPendingAsk({
+                askRef: commandId,
+                askKind: 'say_submit',
+                generation: 1,
+                callKey: commandId,
+                partyId,
+                sessionId: p.sessionId ?? null,
+                deliveryId: resolved.delivery?.deliveryId ?? null,
+                itemId: resolved.itemId ?? null,
+                itemIdProvenance: resolved.itemId !== undefined ? 'structural' : null,
+                contentHash: sayContentHash,
+                allowedTagsJson: JSON.stringify(askTags),
+                frozenPayloadJson: JSON.stringify({
+                  params: p,
+                  intent,
+                }),
+                audienceSnapshotJson,
+                targetChannelId: p.audience.channelId ?? null,
+                previewText: display.previewText,
+                fullText: display.fullText,
+                truncatedForExternal: display.truncatedForExternal,
+                expiresAt: askCreatedAt + askTtlMs,
+                createdAt: askCreatedAt,
+              });
+              const createdAsk = outboxStore.getPendingAsk(commandId);
+              if (createdAsk !== undefined) {
+                enqueueApprovalCards(createdAsk, canApproveOneOff, askCreatedAt);
+              }
+            }
             const resp: SaySubmitResult = {
               status: 'pending_approval',
               accepted: false,
@@ -1581,7 +2382,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           reconcileStagedOutbox(ctx);
           const rows = outboxStore?.listPendingOutbox(parsed.data.limit ?? 100) ?? [];
           const entries: OutboxEntryProtocol[] = rows.flatMap((row) =>
-            row.status === 'pending'
+            row.status === 'pending' &&
+            row.origin === 'judged' &&
+            (row.kind === 'ask' || row.kind === 'report' || row.kind === 'reply')
               ? [
                   {
                     outboxId: row.outboxId,
@@ -1602,6 +2405,964 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             ok: true,
             result: { entries, seq: ctx.getSeq() },
           };
+        }
+
+        case 'outbox.openEpoch': {
+          if (parsedPrincipal.kind !== 'system') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'outbox.openEpoch' is restricted to system:* principals",
+            };
+          }
+          const parsed = OutboxOpenEpochParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for outbox.openEpoch',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          reconcileStagedOutbox(ctx);
+          const res = outboxStore.openEpoch(parsed.data.workerId, ctx.clock());
+          return {
+            ok: true,
+            result: {
+              epoch: res.epoch,
+              recoveredPending: res.recoveredPending,
+              transitionedAmbiguous: res.transitionedAmbiguous,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'outbox.claim': {
+          if (parsedPrincipal.kind !== 'system') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'outbox.claim' is restricted to system:* principals",
+            };
+          }
+          const parsed = OutboxClaimParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for outbox.claim',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          reconcileStagedOutbox(ctx);
+          const now = ctx.clock();
+          let claimRes;
+          try {
+            claimRes = outboxStore.claimOutboxBatch({
+              epoch: parsed.data.epoch,
+              now,
+              ...(parsed.data.limit !== undefined ? { limit: parsed.data.limit } : {}),
+              ...(parsed.data.channelPrefixes !== undefined
+                ? { channelPrefixes: parsed.data.channelPrefixes }
+                : {}),
+              checkAudience: (row) => {
+                if (row.origin !== 'judged') {
+                  return { kind: 'ok' };
+                }
+                const snap = parseAudienceSnapshot(row.audienceSnapshotJson);
+                if (snap === null || snap.channelId === null || snap.channelId.startsWith('web:')) {
+                  return { kind: 'ok' };
+                }
+                const live = resolveLiveAudience(snap.channelId, now);
+                if (live === undefined) {
+                  // P1-4: Missing or expired cache triggers refresh rather than killing the row!
+                  if (snap.wasAuthoritative) {
+                    return { kind: 'needs_refresh', channelId: snap.channelId };
+                  }
+                  return { kind: 'ok' };
+                }
+                const tightening = checkAudienceTightening(snap, live);
+                if (tightening !== null) {
+                  return { kind: 'drifted', reason: tightening };
+                }
+                return { kind: 'ok' };
+              },
+            });
+          } catch (err) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: err instanceof Error ? err.message : String(err),
+            };
+          }
+          for (const drifted of claimRes.driftedRows) {
+            emitWebAuditNotice(
+              `notice:drift:${drifted.row.outboxId}`,
+              drifted.row.partyId,
+              'Outbound message held: audience tightened',
+              `Outbox ${drifted.row.outboxId} to ${drifted.row.channelId ?? 'unknown'} was held (${drifted.reason}). Re-submit after review.`,
+              drifted.row.itemId,
+              now,
+            );
+          }
+          return {
+            ok: true,
+            result: {
+              entries: claimRes.claimed.map(formatOutboxEntry),
+              needsAudienceRefresh: [...claimRes.needsAudienceRefresh],
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'outbox.ack': {
+          if (parsedPrincipal.kind !== 'system') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'outbox.ack' is restricted to system:* principals",
+            };
+          }
+          const parsed = OutboxAckParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for outbox.ack',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          const res = outboxStore.ackOutbox({
+            outboxId: parsed.data.outboxId,
+            epoch: parsed.data.epoch,
+            externalChannelId: parsed.data.externalChannelId,
+            externalMessageId: parsed.data.externalMessageId,
+            ...(parsed.data.externalThreadId !== undefined
+              ? { externalThreadId: parsed.data.externalThreadId }
+              : {}),
+            now: ctx.clock(),
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              code: res.reason === 'not_found' ? 'not_found' : 'bad_request',
+              message: res.reason,
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              ok: true as const,
+              status: 'sent' as const,
+              staleEpochAccepted: res.staleEpochAccepted,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'outbox.fail': {
+          if (parsedPrincipal.kind !== 'system') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'outbox.fail' is restricted to system:* principals",
+            };
+          }
+          const parsed = OutboxFailParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for outbox.fail',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          const res = outboxStore.failOutbox({
+            outboxId: parsed.data.outboxId,
+            epoch: parsed.data.epoch,
+            errorKind: parsed.data.errorKind,
+            errorMessage: parsed.data.errorMessage,
+            ...(parsed.data.retryAfterMs !== undefined
+              ? { retryAfterMs: parsed.data.retryAfterMs }
+              : {}),
+            now: ctx.clock(),
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              code: res.reason === 'not_found' ? 'not_found' : 'bad_request',
+              message: res.reason,
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              ok: true as const,
+              status: res.status,
+              nextRetryAt: res.nextRetryAt,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'outbox.markShadowSuppressed': {
+          if (parsedPrincipal.kind !== 'system') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'outbox.markShadowSuppressed' is restricted to system:* principals",
+            };
+          }
+          const parsed = OutboxMarkShadowSuppressedParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message:
+                parsed.error.issues[0]?.message ??
+                'Invalid params for outbox.markShadowSuppressed',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          const res = outboxStore.markShadowSuppressed({
+            outboxId: parsed.data.outboxId,
+            epoch: parsed.data.epoch,
+            renderedPreview: parsed.data.renderedPreview,
+            now: ctx.clock(),
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              code: res.reason === 'not_found' ? 'not_found' : 'bad_request',
+              message: res.reason,
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              ok: true as const,
+              status: 'shadow_suppressed' as const,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'outbox.resolveAmbiguous': {
+          const isOwnerParty =
+            parsedPrincipal.kind === 'party' &&
+            (getParty(ctx.getState(), parsedPrincipal.partyId)?.roles.includes('owner') ?? false);
+          if (parsedPrincipal.kind !== 'system' && !isOwnerParty) {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message:
+                "Method 'outbox.resolveAmbiguous' is restricted to system:* or owner principals",
+            };
+          }
+          const parsed = OutboxResolveAmbiguousParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message:
+                parsed.error.issues[0]?.message ?? 'Invalid params for outbox.resolveAmbiguous',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          const res = outboxStore.resolveAmbiguous({
+            outboxId: parsed.data.outboxId,
+            resolution: parsed.data.resolution,
+            ...(parsed.data.externalChannelId !== undefined
+              ? { externalChannelId: parsed.data.externalChannelId }
+              : {}),
+            ...(parsed.data.externalMessageId !== undefined
+              ? { externalMessageId: parsed.data.externalMessageId }
+              : {}),
+            ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
+            now: ctx.clock(),
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              code: res.reason === 'not_found' ? 'not_found' : 'bad_request',
+              message: res.reason,
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              ok: true as const,
+              status: res.status,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'outbox.inspect': {
+          if (parsedPrincipal.kind !== 'system') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'outbox.inspect' is restricted to system:* principals",
+            };
+          }
+          const parsed = OutboxInspectParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for outbox.inspect',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          reconcileStagedOutbox(ctx);
+          const limit = parsed.data.limit ?? 100;
+          const rows = outboxStore.listOutbox(parsed.data.statuses, limit);
+          const asks = outboxStore.listPendingAsks(limit);
+          const counts = outboxStore.countByStatus();
+          return {
+            ok: true,
+            result: {
+              entries: rows.map(formatOutboxEntry),
+              pendingAsks: asks.map(formatPendingAskSummary),
+              counts,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'audience.upsert': {
+          if (parsedPrincipal.kind !== 'system') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'audience.upsert' is restricted to system:* principals",
+            };
+          }
+          const parsed = AudienceUpsertParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for audience.upsert',
+            };
+          }
+          const p = parsed.data;
+          if (!isValidCanonicalChannelId(p.channelId)) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: `Invalid canonical channelId '${p.channelId}'`,
+            };
+          }
+          // Spec 006 §1.1 sanity invariants on audience.upsert
+          if (!p.channelId.startsWith('web:') && p.channelKind === 'internal') {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: `Non-web channel '${p.channelId}' cannot claim channelKind 'internal'`,
+            };
+          }
+          if (p.channelKind === 'dm' && p.memberCount > 2) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: `DM channel '${p.channelId}' cannot declare memberCount > 2`,
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          outboxStore.upsertAudienceCache({
+            channelId: p.channelId,
+            channelKind: p.channelKind,
+            hasExternalOrg: p.hasExternalOrg,
+            memberCount: p.memberCount,
+            observedAt: p.observedAt,
+            ttlMs: p.ttlMs,
+          });
+          return {
+            ok: true,
+            result: {
+              ok: true as const,
+              channelId: p.channelId,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'action.execute': {
+          const isOwnerParty =
+            parsedPrincipal.kind === 'party' &&
+            (getParty(ctx.getState(), parsedPrincipal.partyId)?.roles.includes('owner') ?? false);
+          if (parsedPrincipal.kind !== 'system' && !isOwnerParty) {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'action.execute' is restricted to system:* or owner principals",
+            };
+          }
+          const parsed = ActionExecuteParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for action.execute',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          const p = parsed.data;
+          const now = ctx.clock();
+          const token = outboxStore.getActionToken(p.tokenId);
+          if (token === undefined) {
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'not_found',
+              summary: 'Unknown or invalid action token',
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          const ask = outboxStore.getPendingAsk(token.askRef);
+          if (ask === undefined) {
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'not_found',
+              summary: 'Approval request no longer exists',
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          // Verify channel & message binding for external callbacks (handles click-before-ack race!)
+          if (p.senderSource !== 'web') {
+            const cardOutbox = outboxStore.getOutbox(token.outboxId);
+            if (cardOutbox !== undefined) {
+              if (cardOutbox.status === 'sending' && cardOutbox.externalMessageId === null) {
+                const resp: ActionExecuteResult = {
+                  ok: true,
+                  outcome: 'retry_later',
+                  askRef: ask.askRef,
+                  outboxId: token.outboxId,
+                  summary: 'Approval card delivery is still finalizing; please retry in a moment.',
+                  seq: ctx.getSeq(),
+                };
+                return { ok: true, result: resp };
+              }
+              if (
+                p.externalChannelId !== undefined &&
+                cardOutbox.externalChannelId !== null &&
+                p.externalChannelId !== cardOutbox.externalChannelId
+              ) {
+                const resp: ActionExecuteResult = {
+                  ok: true,
+                  outcome: 'channel_mismatch',
+                  askRef: ask.askRef,
+                  summary: 'Action callback channel does not match the issued approval card',
+                  seq: ctx.getSeq(),
+                };
+                return { ok: true, result: resp };
+              }
+              if (
+                p.externalMessageId !== undefined &&
+                cardOutbox.externalMessageId !== null &&
+                p.externalMessageId !== cardOutbox.externalMessageId
+              ) {
+                const resp: ActionExecuteResult = {
+                  ok: true,
+                  outcome: 'channel_mismatch',
+                  askRef: ask.askRef,
+                  summary: 'Action callback message ID does not match the issued approval card',
+                  seq: ctx.getSeq(),
+                };
+                return { ok: true, result: resp };
+              }
+            }
+          }
+
+          // Authoritatively resolve platform sender identity -> owner PartyId (NEVER trust self-reported partyId!)
+          const prof = resolveActiveProfile(ctx);
+          const ownerCheck = resolveAuthorizedOwnerParty(
+            prof,
+            ctx.getState(),
+            p.senderSource,
+            p.senderRef,
+          );
+          if (!ownerCheck.ok) {
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'forbidden_actor',
+              askRef: ask.askRef,
+              summary: `Only the owner can act on this approval (${ownerCheck.reason})`,
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+          const ownerPartyId = ownerCheck.partyId;
+
+          // P1-2: Truncated external cards cannot be approved from external platforms (Web only!)
+          if (
+            token.actionKind === 'approve' &&
+            ask.truncatedForExternal &&
+            p.senderSource !== 'web'
+          ) {
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'truncated_web_only',
+              askRef: ask.askRef,
+              summary:
+                'Content was truncated for external channels; inspect full text and approve in the Web workbench.',
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          if (token.expiresAt <= now || ask.expiresAt <= now) {
+            outboxStore.casPendingAskStatus({
+              askRef: ask.askRef,
+              fromStatus: 'open',
+              toStatus: 'expired',
+              resolutionSummary: 'Approval request expired',
+              now,
+            });
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'expired',
+              askRef: ask.askRef,
+              summary: 'Approval request has expired',
+              cardStatusLabel: 'Expired',
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          if (token.actionKind === 'deny') {
+            const won = outboxStore.casPendingAskStatus({
+              askRef: ask.askRef,
+              fromStatus: 'open',
+              toStatus: 'denied',
+              resolvedBy: ownerPartyId,
+              resolutionSummary: `Denied by ${ownerPartyId} via ${p.senderSource}`,
+              requireUnexpiredAt: now,
+              now,
+            });
+            if (!won) {
+              const resp: ActionExecuteResult = {
+                ok: true,
+                outcome: 'already_resolved',
+                askRef: ask.askRef,
+                summary: `Approval already resolved (${outboxStore.getPendingAsk(ask.askRef)?.status ?? 'unknown'})`,
+                seq: ctx.getSeq(),
+              };
+              return { ok: true, result: resp };
+            }
+            emitWebAuditNotice(
+              `notice:deny:${ask.askRef}`,
+              ownerPartyId,
+              'Approval denied',
+              `Owner ${ownerPartyId} denied ${ask.askRef} via ${p.senderSource}.`,
+              ask.itemId,
+              now,
+            );
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'denied',
+              askRef: ask.askRef,
+              outboxId: token.outboxId,
+              summary: `Denied by ${ownerPartyId}`,
+              cardStatusLabel: `Denied by ${ownerPartyId}`,
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          if (token.actionKind === 'stop') {
+            if (ask.itemId === null) {
+              const resp: ActionExecuteResult = {
+                ok: true,
+                outcome: 'approved_but_blocked',
+                askRef: ask.askRef,
+                summary: 'No item bound to this approval request',
+                seq: ctx.getSeq(),
+              };
+              return { ok: true, result: resp };
+            }
+            const won = outboxStore.casPendingAskStatus({
+              askRef: ask.askRef,
+              fromStatus: 'open',
+              toStatus: 'denied',
+              resolvedBy: ownerPartyId,
+              resolutionSummary: `Item stopped by ${ownerPartyId} via ${p.senderSource}`,
+              requireUnexpiredAt: now,
+              now,
+            });
+            if (!won) {
+              const resp: ActionExecuteResult = {
+                ok: true,
+                outcome: 'already_resolved',
+                askRef: ask.askRef,
+                summary: `Approval already resolved (${outboxStore.getPendingAsk(ask.askRef)?.status ?? 'unknown'})`,
+                seq: ctx.getSeq(),
+              };
+              return { ok: true, result: resp };
+            }
+            await ctx.submitInternal({
+              id: `stop:${ask.askRef}`,
+              type: 'item.stop',
+              actor: 'system',
+              principal: 'system:gate',
+              payload: {
+                itemId: ask.itemId,
+                reasonCode: 'owner_stop',
+              },
+            });
+            emitWebAuditNotice(
+              `notice:stop:${ask.askRef}`,
+              ownerPartyId,
+              'Item stopped by owner',
+              `Owner ${ownerPartyId} stopped item ${ask.itemId} via ${p.senderSource}.`,
+              ask.itemId,
+              now,
+            );
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'stopped',
+              askRef: ask.askRef,
+              outboxId: token.outboxId,
+              summary: `Stopped item ${ask.itemId}`,
+              cardStatusLabel: `Stopped by ${ownerPartyId}`,
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          // token.actionKind === 'approve'
+          if (
+            ask.itemId === null ||
+            (ask.itemIdProvenance !== 'structural' && ask.itemIdProvenance !== 'parsed')
+          ) {
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'approved_but_blocked',
+              askRef: ask.askRef,
+              summary:
+                'One-off approval requires a verified structural/parsed itemId (kernel invariant)',
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          const allowedTags = parseRiskTagsArray(ask.allowedTagsJson);
+          if (allowedTags.length === 0) {
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'approved_but_blocked',
+              askRef: ask.askRef,
+              summary: 'Approval request has no bound risk tags',
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          if (ask.askKind === 'tool_call') {
+            const won = outboxStore.casPendingAskStatus({
+              askRef: ask.askRef,
+              fromStatus: 'open',
+              toStatus: 'approved_ticket',
+              resolvedBy: ownerPartyId,
+              approvedAt: now,
+              resolutionSummary: `Approved once by ${ownerPartyId} via ${p.senderSource}; awaiting exact command retry`,
+              requireUnexpiredAt: now,
+              now,
+            });
+            if (!won) {
+              const resp: ActionExecuteResult = {
+                ok: true,
+                outcome: 'already_resolved',
+                askRef: ask.askRef,
+                summary: `Approval already resolved (${outboxStore.getPendingAsk(ask.askRef)?.status ?? 'unknown'})`,
+                seq: ctx.getSeq(),
+              };
+              return { ok: true, result: resp };
+            }
+            emitWebAuditNotice(
+              `notice:appr:${ask.askRef}`,
+              ownerPartyId,
+              'Tool call approved (content-bound ticket)',
+              `Owner ${ownerPartyId} approved ${ask.askRef} via ${p.senderSource}. Retry the exact blocked tool call to consume once.`,
+              ask.itemId,
+              now,
+            );
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'approved_ticket',
+              askRef: ask.askRef,
+              outboxId: token.outboxId,
+              summary: `Approved once by ${ownerPartyId}; retry exact tool call to execute`,
+              cardStatusLabel: `Approved by ${ownerPartyId} (awaiting retry)`,
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          // ask.askKind === 'say_submit': re-check audience tightening, then JIT atomic [grant.issue, intent.judge]
+          const snap = parseAudienceSnapshot(ask.audienceSnapshotJson);
+          if (snap !== null && snap.channelId !== null && !snap.channelId.startsWith('web:')) {
+            const liveAud = resolveLiveAudience(snap.channelId, now);
+            if (liveAud !== undefined) {
+              const tightened = checkAudienceTightening(snap, liveAud);
+              if (tightened !== null) {
+                const won = outboxStore.casPendingAskStatus({
+                  askRef: ask.askRef,
+                  fromStatus: 'open',
+                  toStatus: 'approved_but_blocked',
+                  resolvedBy: ownerPartyId,
+                  approvedAt: now,
+                  resolutionSummary: `Approved by ${ownerPartyId}, but blocked: ${tightened}`,
+                  requireUnexpiredAt: now,
+                  now,
+                });
+                if (!won) {
+                  const resp: ActionExecuteResult = {
+                    ok: true,
+                    outcome: 'already_resolved',
+                    askRef: ask.askRef,
+                    summary: 'Approval already resolved',
+                    seq: ctx.getSeq(),
+                  };
+                  return { ok: true, result: resp };
+                }
+                const resp: ActionExecuteResult = {
+                  ok: true,
+                  outcome: 'approved_but_blocked',
+                  askRef: ask.askRef,
+                  outboxId: token.outboxId,
+                  summary: `Approved by owner, but blocked because audience tightened (${tightened})`,
+                  cardStatusLabel: `Blocked (${tightened})`,
+                  seq: ctx.getSeq(),
+                };
+                return { ok: true, result: resp };
+              }
+            }
+          }
+
+          const wonExec = outboxStore.casPendingAskStatus({
+            askRef: ask.askRef,
+            fromStatus: 'open',
+            toStatus: 'executing',
+            resolvedBy: ownerPartyId,
+            approvedAt: now,
+            requireUnexpiredAt: now,
+            now,
+          });
+          if (!wonExec) {
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'already_resolved',
+              askRef: ask.askRef,
+              summary: `Approval already resolved (${outboxStore.getPendingAsk(ask.askRef)?.status ?? 'unknown'})`,
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          // Parse frozen say payload
+          let frozenSayParams: SaySubmitParams | null = null;
+          try {
+            const parsedFrozen: unknown = JSON.parse(ask.frozenPayloadJson);
+            if (parsedFrozen !== null && typeof parsedFrozen === 'object' && Object.hasOwn(parsedFrozen, 'params')) {
+              const sp = SaySubmitParamsSchema.safeParse(Reflect.get(parsedFrozen, 'params'));
+              if (sp.success) {
+                frozenSayParams = sp.data;
+              }
+            }
+          } catch {
+            frozenSayParams = null;
+          }
+
+          if (frozenSayParams === null) {
+            outboxStore.updatePendingAskState({
+              askRef: ask.askRef,
+              status: 'approved_but_blocked',
+              resolutionSummary: 'Frozen say payload missing or expired',
+              now: ctx.clock(),
+            });
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'approved_but_blocked',
+              askRef: ask.askRef,
+              summary: 'Frozen outbound payload is no longer available',
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          // Brand-new outbox_id & command_id (fixes Spec 006 P0 deletion & UNIQUE collision!)
+          const newOutboxId = `ob_appr_${ask.askRef}`;
+          const newJudgeCmdId = `cmd_appr_${ask.askRef}`;
+          const jitGrantId = `g_jit_${ask.askRef}`;
+
+          const sayIntent: Intent = {
+            intentId: newOutboxId,
+            actor: ask.partyId,
+            itemId: ask.itemId,
+            itemIdProvenance: ask.itemIdProvenance,
+            ...(ask.deliveryId !== null ? { deliveryId: ask.deliveryId } : {}),
+            sessionRole: 'main',
+            kind: 'say',
+            resolution: 'parsed',
+            tags: allowedTags.map((tag) => ({ tag, provenance: 'structural' as const })),
+            enforcement: 'pre_hook',
+          };
+
+          const approvedPayloadJson = JSON.stringify({
+            kind: frozenSayParams.kind,
+            summary: frozenSayParams.summary,
+            body: frozenSayParams.body,
+            audience: frozenSayParams.audience,
+            options: frozenSayParams.options,
+            risk: frozenSayParams.risk,
+            rollback: frozenSayParams.rollback,
+            floor: frozenSayParams.floor,
+          });
+
+          // Stage NEW judged outbox row BEFORE atomic ledger commit!
+          outboxStore.stageOutbox({
+            outboxId: newOutboxId,
+            origin: 'judged',
+            intentId: newOutboxId,
+            commandId: newJudgeCmdId,
+            partyId: ask.partyId,
+            ...(ask.deliveryId !== null ? { deliveryId: ask.deliveryId } : {}),
+            itemId: ask.itemId,
+            kind: frozenSayParams.kind,
+            channelId: frozenSayParams.audience.channelId ?? null,
+            payloadJson: approvedPayloadJson,
+            idempotencyKey: newOutboxId,
+            idempotencyWindowMs: getDefaultIdempotencyWindowMs(
+              frozenSayParams.audience.channelId ?? null,
+            ),
+            audienceSnapshotJson: ask.audienceSnapshotJson,
+            createdAt: now,
+          });
+
+          const batchRes = await ctx.submitBatchInternal(
+            [
+              {
+                id: `cmd_grant_${ask.askRef}`,
+                type: 'grant.issue',
+                actor: 'system',
+                principal: 'system:gate',
+                payload: {
+                  grantId: jitGrantId,
+                  kind: 'one_off',
+                  effect: 'allow',
+                  scope: {
+                    tags: [...allowedTags],
+                    actor: [ask.partyId],
+                    itemId: ask.itemId,
+                  },
+                  usesLeft: 1,
+                  grantedBy: ownerPartyId,
+                  origin: 'click',
+                },
+              },
+              {
+                id: newJudgeCmdId,
+                type: 'intent.judge',
+                actor: 'system',
+                principal: 'system:gate',
+                payload: {
+                  intent: sayIntent,
+                },
+              },
+            ],
+            {
+              verifyBatch: (_draftState, draftEventsPerCmd) => {
+                const judgeEvs = draftEventsPerCmd[1] ?? [];
+                const summary = extractJudgedSummary(judgeEvs);
+                if (summary.decision !== 'allow' && summary.decision !== 'allow_report') {
+                  return {
+                    ok: false,
+                    reason: summary.denyReason ?? `judge_returned_${summary.decision ?? 'none'}`,
+                  };
+                }
+                if (!summary.consumedGrants.includes(jitGrantId)) {
+                  return {
+                    ok: false,
+                    reason: 'jit_grant_not_consumed',
+                  };
+                }
+                return { ok: true };
+              },
+            },
+          );
+
+          if (!batchRes.ok) {
+            // ZERO grant written to ledger.db! Clean up only our newly staged row.
+            outboxStore.deleteOutbox(newOutboxId);
+            outboxStore.updatePendingAskState({
+              askRef: ask.askRef,
+              status: 'approved_but_blocked',
+              resolutionSummary: `Approved by ${ownerPartyId}, but blocked: ${batchRes.reason}`,
+              now: ctx.clock(),
+            });
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'approved_but_blocked',
+              askRef: ask.askRef,
+              outboxId: token.outboxId,
+              summary: `Approved by ${ownerPartyId}, but blocked (${batchRes.reason})`,
+              cardStatusLabel: `Blocked (${batchRes.reason})`,
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          outboxStore.promoteOutbox(newOutboxId, ctx.clock());
+          outboxStore.updatePendingAskState({
+            askRef: ask.askRef,
+            status: 'approved_completed',
+            resolutionSummary: `Approved by ${ownerPartyId} via ${p.senderSource}; queued as ${newOutboxId}`,
+            newOutboxId,
+            now: ctx.clock(),
+          });
+          emitWebAuditNotice(
+            `notice:appr:${ask.askRef}`,
+            ownerPartyId,
+            'Outbound message approved & queued',
+            `Owner ${ownerPartyId} approved ${ask.askRef} via ${p.senderSource}; queued as ${newOutboxId}.`,
+            ask.itemId,
+            ctx.clock(),
+          );
+          const resp: ActionExecuteResult = {
+            ok: true,
+            outcome: 'approved',
+            askRef: ask.askRef,
+            outboxId: token.outboxId,
+            newOutboxId,
+            summary: `Approved by ${ownerPartyId} and queued for delivery`,
+            cardStatusLabel: `Approved by ${ownerPartyId}`,
+            seq: ctx.getSeq(),
+          };
+          return { ok: true, result: resp };
         }
 
         default:

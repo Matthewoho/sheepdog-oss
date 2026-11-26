@@ -2,6 +2,8 @@ import { createConnection, type Socket } from 'node:net';
 import { join, resolve } from 'node:path';
 import { NdjsonLineReader } from './ndjson.js';
 import {
+  ActionExecuteResultSchema,
+  AudienceUpsertResultSchema,
   EventsReadResultSchema,
   GateReceiptResultSchema,
   GateStopResultSchema,
@@ -9,7 +11,14 @@ import {
   HealthResultSchema,
   HelloResultSchema,
   IpcResponseSchema,
+  OutboxAckResultSchema,
+  OutboxClaimResultSchema,
+  OutboxFailResultSchema,
+  OutboxInspectResultSchema,
   OutboxListResultSchema,
+  OutboxMarkShadowSuppressedResultSchema,
+  OutboxOpenEpochResultSchema,
+  OutboxResolveAmbiguousResultSchema,
   QueryContextResultSchema,
   QueryItemResultSchema,
   QueryObligationResultSchema,
@@ -22,6 +31,10 @@ import {
   SubmittedCommandEnvelopeSchema,
   hasDuplicateJsonKeys,
   validateSocketPath,
+  type ActionExecuteParams,
+  type ActionExecuteResult,
+  type AudienceUpsertParams,
+  type AudienceUpsertResult,
   type EventsReadResult,
   type GateReceiptParams,
   type GateReceiptResult,
@@ -31,7 +44,21 @@ import {
   type GateToolCallResult,
   type HealthResult,
   type IpcErrorCode,
+  type OutboxAckParams,
+  type OutboxAckResult,
+  type OutboxClaimParams,
+  type OutboxClaimResult,
+  type OutboxFailParams,
+  type OutboxFailResult,
+  type OutboxInspectParams,
+  type OutboxInspectResult,
   type OutboxListResult,
+  type OutboxMarkShadowSuppressedParams,
+  type OutboxMarkShadowSuppressedResult,
+  type OutboxOpenEpochParams,
+  type OutboxOpenEpochResult,
+  type OutboxResolveAmbiguousParams,
+  type OutboxResolveAmbiguousResult,
   type QueryContextParams,
   type QueryContextResult,
   type QueryItemResult,
@@ -378,6 +405,72 @@ export class SheepdogConnection {
     }
     const raw = await this.call('outbox.list', params, timeoutMs);
     return OutboxListResultSchema.parse(raw);
+  }
+
+  async outboxOpenEpoch(
+    params: OutboxOpenEpochParams,
+    timeoutMs?: number,
+  ): Promise<OutboxOpenEpochResult> {
+    const raw = await this.call('outbox.openEpoch', { ...params }, timeoutMs);
+    return OutboxOpenEpochResultSchema.parse(raw);
+  }
+
+  async outboxClaim(
+    params: OutboxClaimParams,
+    timeoutMs?: number,
+  ): Promise<OutboxClaimResult> {
+    const raw = await this.call('outbox.claim', { ...params }, timeoutMs);
+    return OutboxClaimResultSchema.parse(raw);
+  }
+
+  async outboxAck(params: OutboxAckParams, timeoutMs?: number): Promise<OutboxAckResult> {
+    const raw = await this.call('outbox.ack', { ...params }, timeoutMs);
+    return OutboxAckResultSchema.parse(raw);
+  }
+
+  async outboxFail(params: OutboxFailParams, timeoutMs?: number): Promise<OutboxFailResult> {
+    const raw = await this.call('outbox.fail', { ...params }, timeoutMs);
+    return OutboxFailResultSchema.parse(raw);
+  }
+
+  async outboxMarkShadowSuppressed(
+    params: OutboxMarkShadowSuppressedParams,
+    timeoutMs?: number,
+  ): Promise<OutboxMarkShadowSuppressedResult> {
+    const raw = await this.call('outbox.markShadowSuppressed', { ...params }, timeoutMs);
+    return OutboxMarkShadowSuppressedResultSchema.parse(raw);
+  }
+
+  async outboxResolveAmbiguous(
+    params: OutboxResolveAmbiguousParams,
+    timeoutMs?: number,
+  ): Promise<OutboxResolveAmbiguousResult> {
+    const raw = await this.call('outbox.resolveAmbiguous', { ...params }, timeoutMs);
+    return OutboxResolveAmbiguousResultSchema.parse(raw);
+  }
+
+  async outboxInspect(
+    params: OutboxInspectParams = {},
+    timeoutMs?: number,
+  ): Promise<OutboxInspectResult> {
+    const raw = await this.call('outbox.inspect', { ...params }, timeoutMs);
+    return OutboxInspectResultSchema.parse(raw);
+  }
+
+  async audienceUpsert(
+    params: AudienceUpsertParams,
+    timeoutMs?: number,
+  ): Promise<AudienceUpsertResult> {
+    const raw = await this.call('audience.upsert', { ...params }, timeoutMs);
+    return AudienceUpsertResultSchema.parse(raw);
+  }
+
+  async actionExecute(
+    params: ActionExecuteParams,
+    timeoutMs?: number,
+  ): Promise<ActionExecuteResult> {
+    const raw = await this.call('action.execute', { ...params }, timeoutMs);
+    return ActionExecuteResultSchema.parse(raw);
   }
 
   async close(): Promise<void> {

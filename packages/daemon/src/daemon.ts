@@ -33,7 +33,7 @@ import {
   hasDuplicateJsonKeys,
   parsePrincipal,
   validateSocketPath,
-  verifyQueueHmacWithTokens,
+  verifyQueueHmacEntryWithTokens,
   type IpcErrorCode,
   type SubmitResult,
   type SubmittedCommandEnvelope,
@@ -59,6 +59,7 @@ import {
 import {
   openStore,
   sha256Hex,
+  type AppendCommandInput,
   type EventStore,
   type StorePersistenceHooks,
   type StoredCommandRecord,
@@ -70,8 +71,16 @@ import {
   type BodiesBusyRetryCallback,
   type BodiesStore,
 } from './bodies-store.js';
+import {
+  isCommandAuthorizedForPrincipal,
+  isMethodAuthorizedForPrincipal,
+} from './capabilities.js';
 import { createStderrLogger, type JsonLogger } from './logger.js';
-import { authenticateToken, readTokens } from './tokens.js';
+import {
+  authenticateTokenEntry,
+  isReservedInternalPrincipal,
+  readTokens,
+} from './tokens.js';
 import { EXPECTED_SNAPSHOT_FINGERPRINT } from './verify.js';
 import { acquireWriterLock, isProcessAlive, type WriterLockHandle } from './writer-lock.js';
 
@@ -82,6 +91,32 @@ export interface PersistenceHooks extends StorePersistenceHooks {
   readonly onAfterBodyWriteBeforeCommit?: () => void;
   readonly onAfterEventCommitBeforeBodyDelete?: () => void;
 }
+
+export interface DaemonBatchCommandInput {
+  readonly id: string;
+  readonly type: string;
+  readonly actor: string;
+  readonly expectedRev?: number;
+  readonly payload: unknown;
+  readonly principal: string;
+}
+
+export type DaemonBatchVerifyResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string };
+
+export type DaemonBatchSubmitOutcome =
+  | {
+      readonly ok: true;
+      readonly committed: boolean;
+      readonly results: readonly SubmitResult[];
+    }
+  | {
+      readonly ok: false;
+      readonly committed: false;
+      readonly reason: string;
+      readonly results: readonly SubmitResult[];
+    };
 
 export interface DaemonExtensionContext {
   readonly dataDir: string;
@@ -94,14 +129,16 @@ export interface DaemonExtensionContext {
     signalId: string,
     rev?: number,
   ): { readonly body: string; readonly rev: number } | undefined;
-  submitInternal(input: {
-    readonly id: string;
-    readonly type: string;
-    readonly actor: string;
-    readonly expectedRev?: number;
-    readonly payload: unknown;
-    readonly principal: string;
-  }): Promise<SubmitResult>;
+  submitInternal(input: DaemonBatchCommandInput): Promise<SubmitResult>;
+  submitBatchInternal(
+    inputs: readonly DaemonBatchCommandInput[],
+    options?: {
+      readonly verifyBatch?: (
+        draftState: State,
+        draftEventsPerCommand: ReadonlyArray<readonly Event[]>,
+      ) => DaemonBatchVerifyResult;
+    },
+  ): Promise<DaemonBatchSubmitOutcome>;
 }
 
 export type DaemonExtensionRpcResponse =
@@ -153,6 +190,7 @@ interface ParsedQueueEntry {
   readonly rawCommandText: string;
   readonly queuedAt: number;
   readonly principal: string;
+  readonly capabilities?: readonly string[];
   readonly envelope: SubmittedCommandEnvelope;
 }
 
@@ -990,6 +1028,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
             envelope: envelopeObj,
             rawCommandBytes: rawBytes,
             principal: input.principal,
+            isInternalCall: true,
           });
           if (res.kind === 'ok' && res.newlyCommitted) {
             maybeWritePeriodicSnapshot();
@@ -1013,12 +1052,215 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         }
         throw new Error(`Internal submit fatal evolve error: ${outcome.message}`);
       },
+      submitBatchInternal: async (inputs, batchOptions) => {
+        if (inputs.length === 0) {
+          return { ok: true, committed: false, results: [] };
+        }
+        return runExclusive(() => {
+          if (store === null) {
+            throw new Error('Store is closed');
+          }
+          const envelopes: Array<{
+            readonly input: DaemonBatchCommandInput;
+            readonly envelope: SubmittedCommandEnvelope;
+            readonly rawBytes: Buffer;
+            readonly bodyHash: string;
+          }> = inputs.map((item) => {
+            const envelope: SubmittedCommandEnvelope = {
+              id: item.id,
+              type: item.type,
+              actor: item.actor,
+              ...(item.expectedRev !== undefined ? { expectedRev: item.expectedRev } : {}),
+              payload: item.payload,
+            };
+            const rawBytes = Buffer.from(JSON.stringify(envelope), 'utf8');
+            return {
+              input: item,
+              envelope,
+              rawBytes,
+              bodyHash: sha256Hex(rawBytes),
+            };
+          });
+
+          // Check idempotent replay first across the whole batch
+          const existingRecords = envelopes.map((e) => store?.getCommand(e.envelope.id));
+          const existingCount = existingRecords.filter((r) => r !== undefined).length;
+          if (existingCount === envelopes.length) {
+            const results: SubmitResult[] = [];
+            for (let i = 0; i < envelopes.length; i += 1) {
+              const env = envelopes[i];
+              const rec = existingRecords[i];
+              if (env === undefined || rec === undefined) {
+                throw new Error('Unexpected missing replay record');
+              }
+              if (rec.bodyHash !== env.bodyHash) {
+                return {
+                  ok: false,
+                  committed: false,
+                  reason: `duplicate_id_mismatch: '${env.envelope.id}'`,
+                  results: [],
+                };
+              }
+              results.push(storedCommandToSubmitResult(rec));
+            }
+            const allAccepted = results.every((r) => r.outcome === 'accepted');
+            if (!allAccepted) {
+              return {
+                ok: false,
+                committed: false,
+                reason: 'batch_replayed_rejected',
+                results,
+              };
+            }
+            return { ok: true, committed: false, results };
+          }
+          if (existingCount > 0) {
+            return {
+              ok: false,
+              committed: false,
+              reason: 'partial_batch_id_conflict',
+              results: [],
+            };
+          }
+
+          // Dry-run decide + evolve on draft state before touching ledger.db!
+          const at = Math.max(clock(), lastStampedAt);
+          let draftState: State = state;
+          const draftResults: SubmitResult[] = [];
+          const draftEventsPerCommand: Array<readonly Event[]> = [];
+          const appendInputs: AppendCommandInput[] = [];
+
+          for (const env of envelopes) {
+            if (!isActorAuthorizedForPrincipal(env.input.principal, env.envelope.actor)) {
+              return {
+                ok: false,
+                committed: false,
+                reason: `forbidden_actor: '${env.input.principal}' cannot act as '${env.envelope.actor}'`,
+                results: draftResults,
+              };
+            }
+            if (
+              !isCommandAuthorizedForPrincipal(
+                env.input.principal,
+                env.envelope.type,
+                undefined,
+                true,
+              )
+            ) {
+              return {
+                ok: false,
+                committed: false,
+                reason: `forbidden_command: '${env.input.principal}' cannot submit '${env.envelope.type}'`,
+                results: draftResults,
+              };
+            }
+            const candidate: Record<string, unknown> = {
+              id: env.envelope.id,
+              type: env.envelope.type,
+              actor: env.envelope.actor,
+              at,
+              payload: env.envelope.payload,
+            };
+            if (
+              Object.hasOwn(env.envelope, 'expectedRev') &&
+              env.envelope.expectedRev !== undefined
+            ) {
+              candidate.expectedRev = env.envelope.expectedRev;
+            }
+            const parsedCmd = CommandSchema.safeParse(candidate);
+            if (!parsedCmd.success) {
+              draftResults.push({
+                outcome: 'rejected',
+                rejection: {
+                  code: 'invalid_payload',
+                  message: 'Command failed schema validation',
+                  details: { issues: parsedCmd.error.issues },
+                },
+                at,
+              });
+              return {
+                ok: false,
+                committed: false,
+                reason: `invalid_payload: ${parsedCmd.error.issues[0]?.message ?? 'invalid'}`,
+                results: draftResults,
+              };
+            }
+            const decision = decide(draftState, parsedCmd.data);
+            if (!decision.ok) {
+              draftResults.push({
+                outcome: 'rejected',
+                rejection: decision.rejection,
+                at,
+              });
+              return {
+                ok: false,
+                committed: false,
+                reason: `${decision.rejection.code}: ${decision.rejection.message}`,
+                results: draftResults,
+              };
+            }
+            for (const ev of decision.events) {
+              draftState = evolve(draftState, ev);
+            }
+            draftEventsPerCommand.push(decision.events);
+            draftResults.push({
+              outcome: 'accepted',
+              events: decision.events.map((e) => ProtocolEventSchema.parse(e)),
+              at,
+            });
+            appendInputs.push({
+              outcome: 'accepted',
+              id: env.envelope.id,
+              bodyBytes: env.rawBytes,
+              bodyHash: env.bodyHash,
+              principal: env.input.principal,
+              at,
+              events: decision.events.map(toStoredEnvelope),
+            });
+          }
+
+          if (batchOptions?.verifyBatch !== undefined) {
+            const check = batchOptions.verifyBatch(draftState, draftEventsPerCommand);
+            if (!check.ok) {
+              return {
+                ok: false,
+                committed: false,
+                reason: check.reason,
+                results: draftResults,
+              };
+            }
+          }
+
+          // Commit ALL commands in ONE SQLite transaction (zero orphan grants on crash or reject!)
+          const storedRecords = store.appendCommandBatch(appendInputs);
+          consecutiveStorageFailures = 0;
+          lastStampedAt = Math.max(lastStampedAt, at);
+
+          const finalResults: SubmitResult[] = [];
+          for (let i = 0; i < storedRecords.length; i += 1) {
+            const rec = storedRecords[i];
+            const evs = draftEventsPerCommand[i];
+            if (rec === undefined || evs === undefined) {
+              continue;
+            }
+            const evolved = applyCommittedEvents(rec, evs);
+            if (!evolved.ok) {
+              throw new Error(`Internal batch fatal evolve error: ${evolved.message}`);
+            }
+            finalResults.push(storedCommandToSubmitResult(rec));
+          }
+          maybeWritePeriodicSnapshot();
+          return { ok: true, committed: true, results: finalResults };
+        });
+      },
     };
 
     const executeAndPersistCommand = async (input: {
       readonly envelope: SubmittedCommandEnvelope;
       readonly rawCommandBytes: Uint8Array;
       readonly principal: string;
+      readonly capabilities?: readonly string[];
+      readonly isInternalCall?: boolean;
       readonly queuedAt?: number;
       readonly ingestBody?: IngestBodyContext;
     }): Promise<CommandPipelineOutcome> => {
@@ -1031,6 +1273,21 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           kind: 'rpc_error',
           code: 'forbidden_actor',
           message: `Principal '${input.principal}' cannot act as '${input.envelope.actor}'`,
+        };
+      }
+
+      if (
+        !isCommandAuthorizedForPrincipal(
+          input.principal,
+          input.envelope.type,
+          input.capabilities,
+          input.isInternalCall === true,
+        )
+      ) {
+        return {
+          kind: 'rpc_error',
+          code: 'forbidden_method',
+          message: `Principal '${input.principal}' is not permitted to submit command '${input.envelope.type}'`,
         };
       }
 
@@ -1321,8 +1578,8 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           continue;
         }
 
-        const matchedPrincipal = verifyQueueHmacWithTokens(parsedQueueFile.data, tokens);
-        if (matchedPrincipal === null) {
+        const matchedEntry = verifyQueueHmacEntryWithTokens(parsedQueueFile.data, tokens);
+        if (matchedEntry === null || isReservedInternalPrincipal(matchedEntry.principal)) {
           moveQueueFileToRejected(filePath, rejectedDir);
           logger.warn('queue_hmac_invalid', { file: entry.name });
           continue;
@@ -1367,7 +1624,10 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           commandId: parsedEnv.data.id,
           rawCommandText: parsedQueueFile.data.command,
           queuedAt: parsedQueueFile.data.queuedAt,
-          principal: matchedPrincipal,
+          principal: matchedEntry.principal,
+          ...(matchedEntry.capabilities !== undefined
+            ? { capabilities: matchedEntry.capabilities }
+            : {}),
           envelope: parsedEnv.data,
         });
       }
@@ -1388,6 +1648,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           envelope: item.envelope,
           rawCommandBytes: rawBytes,
           principal: item.principal,
+          ...(item.capabilities !== undefined ? { capabilities: item.capabilities } : {}),
           queuedAt: item.queuedAt,
         });
 
@@ -1615,6 +1876,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         readonly envelope: SubmittedCommandEnvelope;
         readonly rawCommandBytes: Uint8Array;
         readonly principal: string;
+        readonly capabilities?: readonly string[];
         readonly ingestBody?: IngestBodyContext;
       },
     ): Promise<void> => {
@@ -1797,8 +2059,8 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           });
           return;
         }
-        const principal = authenticateToken(dataDir, parsedHello.data.token);
-        if (principal === null) {
+        const authEntry = authenticateTokenEntry(dataDir, parsedHello.data.token);
+        if (authEntry === null) {
           sendResponse(socket, reqId, {
             ok: false,
             code: 'unauthenticated',
@@ -1809,7 +2071,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         connState.authenticatedToken = parsedHello.data.token;
         sendResponse(socket, reqId, {
           ok: true,
-          result: { principal },
+          result: { principal: authEntry.principal },
         });
         return;
       }
@@ -1823,13 +2085,24 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         return;
       }
 
-      const livePrincipal = authenticateToken(dataDir, connState.authenticatedToken);
-      if (livePrincipal === null) {
+      const liveAuth = authenticateTokenEntry(dataDir, connState.authenticatedToken);
+      if (liveAuth === null) {
         connState.authenticatedToken = null;
         sendResponse(socket, reqId, {
           ok: false,
           code: 'unauthenticated',
           message: 'Credential has been revoked or removed',
+        });
+        return;
+      }
+      const livePrincipal = liveAuth.principal;
+      const liveCapabilities = liveAuth.capabilities;
+
+      if (!isMethodAuthorizedForPrincipal(livePrincipal, method, liveCapabilities)) {
+        sendResponse(socket, reqId, {
+          ok: false,
+          code: 'forbidden_method',
+          message: `Principal '${livePrincipal}' is not permitted to invoke method '${method}'`,
         });
         return;
       }
@@ -1880,6 +2153,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
             envelope: parsedEnvelope.data,
             rawCommandBytes: rawBytes,
             principal: livePrincipal,
+            ...(liveCapabilities !== undefined ? { capabilities: liveCapabilities } : {}),
           });
           return;
         }
@@ -2154,6 +2428,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
             envelope,
             rawCommandBytes: rawBytes,
             principal: livePrincipal,
+            ...(liveCapabilities !== undefined ? { capabilities: liveCapabilities } : {}),
             ...(validSignalId !== null
               ? {
                   ingestBody: {

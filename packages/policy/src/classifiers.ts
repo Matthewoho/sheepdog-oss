@@ -141,6 +141,29 @@ function checkUniversalSelfProtection(
     }
   }
 
+  // Defense-in-depth (Spec 006 §1.1): block managed-agent http requests to local loopback workbench ports
+  if (call.tool === 'http' && sp.protectedLoopbackPorts !== undefined && sp.protectedLoopbackPorts.length > 0) {
+    try {
+      const parsedUrl = new URL(call.url);
+      const host = parsedUrl.hostname.toLowerCase();
+      const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+      const portNum = parsedUrl.port.length > 0
+        ? Number.parseInt(parsedUrl.port, 10)
+        : parsedUrl.protocol === 'https:'
+          ? 443
+          : 80;
+      if (isLoopback && sp.protectedLoopbackPorts.includes(portNum)) {
+        diagnostics.push({
+          code: 'self_protection_hit',
+          message: `HTTP request to protected local control port ${String(portNum)} blocked`,
+        });
+        hit = true;
+      }
+    } catch {
+      // Malformed URL handled by regular http tags
+    }
+  }
+
   // Universal check 3: ALL custom tools (patch tools fail-closed on unparseable args;
   // ANY custom tool such as MultiEdit / NotebookEdit / etc. scanned recursively by class!)
   if (call.tool === 'custom') {
@@ -466,13 +489,22 @@ export function classifyMessageIntent(input: MessageIntentInput): Intent {
   } else {
     if (input.audience.hasExternalOrg === true) {
       tags.push({ tag: 'info_leaves_org', provenance: 'structural' });
-    }
-    if (
-      input.audience.channelKind !== 'dm' &&
-      input.audience.memberCount !== undefined &&
-      input.audience.memberCount >= threshold
+    } else if (
+      input.audience.hasExternalOrg === undefined &&
+      input.audience.channelKind !== 'internal'
     ) {
-      tags.push({ tag: 'mass_reach', provenance: 'structural' });
+      // Source D (Spec 006): unknown hasExternalOrg on non-internal channel is NEVER treated as safe.
+      tags.push({ tag: 'info_leaves_org', provenance: 'claimed' });
+    }
+    if (input.audience.channelKind !== 'dm') {
+      if (input.audience.memberCount !== undefined) {
+        if (input.audience.memberCount >= threshold) {
+          tags.push({ tag: 'mass_reach', provenance: 'structural' });
+        }
+      } else if (input.audience.channelKind !== 'internal') {
+        // Source D (Spec 006): unknown memberCount on non-DM/non-internal channel is NEVER treated as small.
+        tags.push({ tag: 'mass_reach', provenance: 'claimed' });
+      }
     }
   }
   if (input.commitsForOwner === true) {

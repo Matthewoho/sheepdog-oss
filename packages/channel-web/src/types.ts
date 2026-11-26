@@ -1,0 +1,96 @@
+import type { ChannelActionButton } from '@sheepdog/channel';
+
+export interface WebOutboxItemView {
+  readonly outboxId: string;
+  readonly origin: 'judged' | 'system_notice';
+  readonly kind: 'ask' | 'report' | 'reply' | 'approval_card' | 'notice';
+  readonly channelId: string | null;
+  readonly status:
+    | 'staged'
+    | 'pending'
+    | 'sending'
+    | 'sent'
+    | 'shadow_suppressed'
+    | 'ambiguous'
+    | 'failed_permanent'
+    | 'quarantined_legacy'
+    | 'audience_drifted';
+  readonly itemId: string | null;
+  readonly partyId: string;
+  readonly body: string;
+  readonly lastError: string | null;
+  readonly externalMessageId: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface WebPendingAskView {
+  readonly askRef: string;
+  readonly askKind: 'tool_call' | 'say_submit';
+  readonly partyId: string;
+  readonly itemId: string | null;
+  readonly status:
+    | 'open'
+    | 'approved_ticket'
+    | 'executing'
+    | 'approved_completed'
+    | 'approved_but_blocked'
+    | 'denied'
+    | 'expired';
+  readonly truncatedForExternal: boolean;
+  readonly previewText: string;
+  readonly fullText: string;
+  readonly allowedTags: readonly string[];
+  readonly targetChannelId: string | null;
+  readonly resolutionSummary: string | null;
+  readonly resolvedBy: string | null;
+  readonly expiresAt: number;
+  readonly createdAt: number;
+  readonly actionButtons: readonly ChannelActionButton[];
+}
+
+export interface WebItemSummaryView {
+  readonly id: string;
+  readonly title: string;
+  readonly phase: 'active' | 'quiescent' | 'closed';
+  readonly stopped: boolean;
+  readonly openObligations: number;
+  readonly updatedAt: number;
+}
+
+export interface WebWorkbenchState {
+  readonly seq: number;
+  readonly shadowMode: boolean;
+  readonly ownerPartyId: string;
+  readonly daemonHealthy: boolean;
+  readonly items: readonly WebItemSummaryView[];
+  readonly pendingAsks: readonly WebPendingAskView[];
+  readonly outboxEntries: readonly WebOutboxItemView[];
+  readonly outboxCounts: Readonly<Record<string, number>>;
+}
+
+export interface WebActionResponse {
+  readonly ok: boolean;
+  readonly outcome: string;
+  readonly summary: string;
+  readonly askRef?: string;
+  readonly newOutboxId?: string;
+}
+
+export interface WebResolveOutboxInput {
+  readonly outboxId: string;
+  readonly resolution: 'confirm_sent' | 'abandon' | 'force_resend' | 'release_quarantine';
+  readonly note?: string;
+}
+
+/**
+ * Narrow RPC-backed interface decoupling `@sheepdog/channel-web` from `@sheepdog/daemon`,
+ * `@sheepdog/client`, and SQLite stores (Spec 006 §3.6).
+ */
+export interface WebWorkbenchBackend {
+  getState(): Promise<WebWorkbenchState>;
+  executeAction(tokenId: string): Promise<WebActionResponse>;
+  resolveOutbox(input: WebResolveOutboxInput): Promise<{ readonly ok: boolean; readonly status: string }>;
+  stopItem(itemId: string): Promise<{ readonly ok: boolean; readonly summary: string }>;
+  sendOwnerMessage(body: string, channelId: string): Promise<{ readonly ok: boolean; readonly sourceId: string }>;
+}

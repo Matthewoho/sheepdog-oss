@@ -16,11 +16,20 @@ import { join, resolve } from 'node:path';
 import {
   PrincipalSchema,
   TokensFileSchema,
-  findPrincipalForToken,
+  findTokenEntryForToken,
   type TokenEntry,
   type TokensFile,
 } from '@sheepdog/client/protocol';
 import { isProcessAlive } from './writer-lock.js';
+
+export const RESERVED_INTERNAL_PRINCIPALS: ReadonlySet<string> = new Set([
+  'system:gate',
+  'system:daemon',
+]);
+
+export function isReservedInternalPrincipal(principal: string): boolean {
+  return RESERVED_INTERNAL_PRINCIPALS.has(principal);
+}
 
 const SHARED_SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
 
@@ -159,14 +168,33 @@ function writeTokensAtomic(dataDir: string, entries: readonly TokenEntry[]): voi
 export function addToken(
   dataDir: string,
   principal: string,
-): { readonly token: string; readonly principal: string } {
+  capabilities?: readonly string[],
+): { readonly token: string; readonly principal: string; readonly capabilities?: readonly string[] } {
   const validPrincipal = PrincipalSchema.parse(principal);
+  if (isReservedInternalPrincipal(validPrincipal)) {
+    throw new Error(
+      `Principal '${validPrincipal}' is reserved for internal daemon use and cannot be issued in tokens.json`,
+    );
+  }
+  const normalizedCaps =
+    capabilities !== undefined
+      ? Array.from(new Set(capabilities.map((c) => c.trim()).filter((c) => c.length > 0)))
+      : undefined;
   return withTokensLock(dataDir, () => {
     const existing = readTokens(dataDir);
     const token = randomBytes(32).toString('hex');
-    const next: TokenEntry[] = [...existing, { token, principal: validPrincipal }];
+    const entry: TokenEntry = {
+      token,
+      principal: validPrincipal,
+      ...(normalizedCaps !== undefined ? { capabilities: normalizedCaps } : {}),
+    };
+    const next: TokenEntry[] = [...existing, entry];
     writeTokensAtomic(dataDir, next);
-    return { token, principal: validPrincipal };
+    return {
+      token,
+      principal: validPrincipal,
+      ...(normalizedCaps !== undefined ? { capabilities: normalizedCaps } : {}),
+    };
   });
 }
 
@@ -198,12 +226,27 @@ export function revokeTokens(dataDir: string, principal: string): number {
   });
 }
 
-/** Authenticates a bearer credential live against `<dataDir>/tokens.json`. */
-export function authenticateToken(dataDir: string, candidateToken: string): string | null {
+/** Authenticates a bearer credential live against `<dataDir>/tokens.json` and returns its entry (rejecting reserved internal principals). */
+export function authenticateTokenEntry(
+  dataDir: string,
+  candidateToken: string,
+): { readonly principal: string; readonly capabilities?: readonly string[] } | null {
   try {
     const entries = readTokens(dataDir);
-    return findPrincipalForToken(entries, candidateToken);
+    const matched = findTokenEntryForToken(entries, candidateToken);
+    if (matched === null || isReservedInternalPrincipal(matched.principal)) {
+      return null;
+    }
+    return {
+      principal: matched.principal,
+      ...(matched.capabilities !== undefined ? { capabilities: matched.capabilities } : {}),
+    };
   } catch {
     return null;
   }
+}
+
+/** Authenticates a bearer credential live against `<dataDir>/tokens.json`. */
+export function authenticateToken(dataDir: string, candidateToken: string): string | null {
+  return authenticateTokenEntry(dataDir, candidateToken)?.principal ?? null;
 }

@@ -22,6 +22,8 @@ export interface SelfProtectionConfig {
   readonly protectedRoots: readonly string[];
   readonly homeDir?: string;
   readonly caseInsensitive?: boolean;
+  /** Defense-in-depth: loopback HTTP ports (e.g., local channel-web) blocked for managed-agent http tool calls. */
+  readonly protectedLoopbackPorts?: readonly number[];
 }
 
 export type ToolCall =

@@ -161,6 +161,7 @@ export interface EventStore {
   getHead(): StoreHead;
   getPragmas(): StoreConnectionPragmas;
   appendCommand(input: AppendCommandInput): StoredCommandRecord;
+  appendCommandBatch(inputs: readonly AppendCommandInput[]): readonly StoredCommandRecord[];
   getCommand(commandId: string): StoredCommandRecord | undefined;
   readEventsAfter(
     afterSeq: number,

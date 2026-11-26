@@ -19,12 +19,31 @@ export async function startGatedDaemon(options: GatedDaemonOptions): Promise<Dae
 export {
   GATE_RPC_METHODS,
   createGateExtension,
+  type AuthoritativeChannelAudience,
   type GateExtensionOptions,
 } from './gate-extension.js';
 export {
+  DEFAULT_MASS_REACH_THRESHOLD,
+  EXTERNAL_CARD_SAFE_CHARS,
+  LARK_IDEMPOTENCY_WINDOW_MS,
+  WEB_IDEMPOTENCY_WINDOW_MS,
+  checkAudienceTightening,
+  getDefaultIdempotencyWindowMs,
+  isValidCanonicalChannelId,
+  prepareApprovalDisplayText,
+  sanitizeApprovalText,
+  type AudienceSnapshot,
+  type LiveAudienceFact,
+} from './approval-helpers.js';
+export {
+  OUTBOX_SCHEMA_VERSION,
   openOutboxStore,
+  type ActionTokenRow,
+  type AudienceCacheRow,
   type OutboxRow,
   type OutboxStore,
+  type PendingAskRow,
+  type PendingAskStatus,
   type StageOutboxInput,
 } from './outbox-store.js';
 export {

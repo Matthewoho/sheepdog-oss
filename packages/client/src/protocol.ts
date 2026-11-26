@@ -49,6 +49,7 @@ export const TokenEntrySchema = z
   .object({
     token: NonEmptyStringSchema,
     principal: PrincipalSchema,
+    capabilities: z.array(NonEmptyStringSchema).optional(),
   })
   .strict();
 
@@ -69,18 +70,26 @@ export function constantTimeTokenEquals(candidate: string, expected: string): bo
   return digestsEqual && lengthsEqual;
 }
 
+/** Looks up the full token entry for a bearer token across all entries without short-circuiting. */
+export function findTokenEntryForToken(
+  tokens: readonly TokenEntry[],
+  candidateToken: string,
+): TokenEntry | null {
+  let matched: TokenEntry | null = null;
+  for (const entry of tokens) {
+    if (constantTimeTokenEquals(candidateToken, entry.token) && matched === null) {
+      matched = entry;
+    }
+  }
+  return matched;
+}
+
 /** Looks up the principal for a bearer token across all entries without short-circuiting. */
 export function findPrincipalForToken(
   tokens: readonly TokenEntry[],
   candidateToken: string,
 ): string | null {
-  let matched: string | null = null;
-  for (const entry of tokens) {
-    if (constantTimeTokenEquals(candidateToken, entry.token) && matched === null) {
-      matched = entry.principal;
-    }
-  }
-  return matched;
+  return findTokenEntryForToken(tokens, candidateToken)?.principal ?? null;
 }
 
 export const IpcErrorCodeSchema = z.enum([
@@ -624,6 +633,317 @@ export const OutboxListResultSchema = z
   .strict();
 export type OutboxListResult = z.infer<typeof OutboxListResultSchema>;
 
+// --- Spec 006 Channel / Outbox / Audience / Action RPC schemas ---
+
+export const OutboxOriginSchema = z.enum(['judged', 'system_notice']);
+export type OutboxOrigin = z.infer<typeof OutboxOriginSchema>;
+
+export const OutboxKindSchema = z.enum(['ask', 'report', 'reply', 'approval_card', 'notice']);
+export type OutboxKind = z.infer<typeof OutboxKindSchema>;
+
+export const OutboxStatusSchema = z.enum([
+  'staged',
+  'pending',
+  'sending',
+  'sent',
+  'shadow_suppressed',
+  'ambiguous',
+  'failed_permanent',
+  'quarantined_legacy',
+  'audience_drifted',
+]);
+export type OutboxStatus = z.infer<typeof OutboxStatusSchema>;
+
+export const OutboxActionButtonSchema = z
+  .object({
+    tokenId: NonEmptyStringSchema,
+    actionKind: z.enum(['approve', 'deny', 'stop']),
+    label: NonEmptyStringSchema,
+  })
+  .strict();
+export type OutboxActionButton = z.infer<typeof OutboxActionButtonSchema>;
+
+export const OutboxClaimedEntrySchema = z
+  .object({
+    outboxId: NonEmptyStringSchema,
+    origin: OutboxOriginSchema,
+    intentId: NonEmptyStringSchema,
+    commandId: NonEmptyStringSchema,
+    partyId: NonEmptyStringSchema,
+    deliveryId: NonEmptyStringSchema.nullable(),
+    itemId: NonEmptyStringSchema.nullable(),
+    kind: OutboxKindSchema,
+    channelId: NonEmptyStringSchema.nullable(),
+    payloadJson: z.string(),
+    idempotencyKey: NonEmptyStringSchema,
+    idempotencyWindowMs: NonNegIntSchema,
+    status: OutboxStatusSchema,
+    attempt: NonNegIntSchema,
+    fencingEpoch: NonNegIntSchema.nullable(),
+    externalChannelId: NonEmptyStringSchema.nullable(),
+    externalMessageId: NonEmptyStringSchema.nullable(),
+    externalThreadId: NonEmptyStringSchema.nullable(),
+    lastError: z.string().nullable(),
+    actionButtons: z.array(OutboxActionButtonSchema).optional(),
+    createdAt: NonNegIntSchema,
+    updatedAt: NonNegIntSchema,
+    sentAt: NonNegIntSchema.nullable(),
+  })
+  .strict();
+export type OutboxClaimedEntry = z.infer<typeof OutboxClaimedEntrySchema>;
+
+export const PendingAskSummarySchema = z
+  .object({
+    askRef: NonEmptyStringSchema,
+    askKind: z.enum(['tool_call', 'say_submit']),
+    partyId: NonEmptyStringSchema,
+    itemId: NonEmptyStringSchema.nullable(),
+    status: z.enum([
+      'open',
+      'approved_ticket',
+      'executing',
+      'approved_completed',
+      'approved_but_blocked',
+      'denied',
+      'expired',
+    ]),
+    truncatedForExternal: z.boolean(),
+    previewText: z.string(),
+    fullText: z.string(),
+    allowedTags: z.array(NonEmptyStringSchema),
+    targetChannelId: NonEmptyStringSchema.nullable(),
+    resolutionSummary: z.string().nullable(),
+    resolvedBy: NonEmptyStringSchema.nullable(),
+    expiresAt: NonNegIntSchema,
+    createdAt: NonNegIntSchema,
+    actionButtons: z.array(OutboxActionButtonSchema),
+  })
+  .strict();
+export type PendingAskSummary = z.infer<typeof PendingAskSummarySchema>;
+
+export const OutboxOpenEpochParamsSchema = z
+  .object({
+    workerId: NonEmptyStringSchema,
+  })
+  .strict();
+export type OutboxOpenEpochParams = z.infer<typeof OutboxOpenEpochParamsSchema>;
+
+export const OutboxOpenEpochResultSchema = z
+  .object({
+    epoch: PosIntSchema,
+    recoveredPending: NonNegIntSchema,
+    transitionedAmbiguous: NonNegIntSchema,
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type OutboxOpenEpochResult = z.infer<typeof OutboxOpenEpochResultSchema>;
+
+export const OutboxClaimParamsSchema = z
+  .object({
+    epoch: PosIntSchema,
+    channelPrefixes: z.array(NonEmptyStringSchema).optional(),
+    limit: PosIntSchema.optional(),
+  })
+  .strict();
+export type OutboxClaimParams = z.infer<typeof OutboxClaimParamsSchema>;
+
+export const OutboxClaimResultSchema = z
+  .object({
+    entries: z.array(OutboxClaimedEntrySchema),
+    needsAudienceRefresh: z.array(NonEmptyStringSchema),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type OutboxClaimResult = z.infer<typeof OutboxClaimResultSchema>;
+
+export const OutboxAckParamsSchema = z
+  .object({
+    outboxId: NonEmptyStringSchema,
+    epoch: PosIntSchema,
+    externalChannelId: NonEmptyStringSchema,
+    externalMessageId: NonEmptyStringSchema,
+    externalThreadId: NonEmptyStringSchema.optional(),
+  })
+  .strict();
+export type OutboxAckParams = z.infer<typeof OutboxAckParamsSchema>;
+
+export const OutboxAckResultSchema = z
+  .object({
+    ok: z.literal(true),
+    status: z.literal('sent'),
+    staleEpochAccepted: z.boolean(),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type OutboxAckResult = z.infer<typeof OutboxAckResultSchema>;
+
+export const OutboxFailErrorKindSchema = z.enum([
+  'retryable_pre_send',
+  'rate_limited',
+  'auth_paused',
+  'permanent',
+  'ambiguous',
+]);
+export type OutboxFailErrorKind = z.infer<typeof OutboxFailErrorKindSchema>;
+
+export const OutboxFailParamsSchema = z
+  .object({
+    outboxId: NonEmptyStringSchema,
+    epoch: PosIntSchema,
+    errorKind: OutboxFailErrorKindSchema,
+    errorMessage: z.string(),
+    retryAfterMs: NonNegIntSchema.optional(),
+  })
+  .strict();
+export type OutboxFailParams = z.infer<typeof OutboxFailParamsSchema>;
+
+export const OutboxFailResultSchema = z
+  .object({
+    ok: z.literal(true),
+    status: OutboxStatusSchema,
+    nextRetryAt: NonNegIntSchema.nullable(),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type OutboxFailResult = z.infer<typeof OutboxFailResultSchema>;
+
+export const OutboxMarkShadowSuppressedParamsSchema = z
+  .object({
+    outboxId: NonEmptyStringSchema,
+    epoch: PosIntSchema,
+    renderedPreview: z.string(),
+  })
+  .strict();
+export type OutboxMarkShadowSuppressedParams = z.infer<
+  typeof OutboxMarkShadowSuppressedParamsSchema
+>;
+
+export const OutboxMarkShadowSuppressedResultSchema = z
+  .object({
+    ok: z.literal(true),
+    status: z.literal('shadow_suppressed'),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type OutboxMarkShadowSuppressedResult = z.infer<
+  typeof OutboxMarkShadowSuppressedResultSchema
+>;
+
+export const OutboxResolveAmbiguousParamsSchema = z
+  .object({
+    outboxId: NonEmptyStringSchema,
+    resolution: z.enum(['confirm_sent', 'abandon', 'force_resend', 'release_quarantine']),
+    externalChannelId: NonEmptyStringSchema.optional(),
+    externalMessageId: NonEmptyStringSchema.optional(),
+    note: z.string().optional(),
+  })
+  .strict();
+export type OutboxResolveAmbiguousParams = z.infer<typeof OutboxResolveAmbiguousParamsSchema>;
+
+export const OutboxResolveAmbiguousResultSchema = z
+  .object({
+    ok: z.literal(true),
+    status: OutboxStatusSchema,
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type OutboxResolveAmbiguousResult = z.infer<typeof OutboxResolveAmbiguousResultSchema>;
+
+export const OutboxInspectParamsSchema = z
+  .object({
+    statuses: z.array(OutboxStatusSchema).optional(),
+    limit: PosIntSchema.optional(),
+  })
+  .strict();
+export type OutboxInspectParams = z.infer<typeof OutboxInspectParamsSchema>;
+
+export const OutboxCountsSchema = z
+  .object({
+    staged: NonNegIntSchema,
+    pending: NonNegIntSchema,
+    sending: NonNegIntSchema,
+    sent: NonNegIntSchema,
+    shadow_suppressed: NonNegIntSchema,
+    ambiguous: NonNegIntSchema,
+    failed_permanent: NonNegIntSchema,
+    quarantined_legacy: NonNegIntSchema,
+    audience_drifted: NonNegIntSchema,
+  })
+  .strict();
+export type OutboxCounts = z.infer<typeof OutboxCountsSchema>;
+
+export const OutboxInspectResultSchema = z
+  .object({
+    entries: z.array(OutboxClaimedEntrySchema),
+    pendingAsks: z.array(PendingAskSummarySchema),
+    counts: OutboxCountsSchema,
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type OutboxInspectResult = z.infer<typeof OutboxInspectResultSchema>;
+
+export const AudienceUpsertParamsSchema = z
+  .object({
+    channelId: NonEmptyStringSchema,
+    channelKind: z.enum(['dm', 'group', 'topic_group', 'internal', 'other']),
+    hasExternalOrg: z.boolean(),
+    memberCount: NonNegIntSchema,
+    observedAt: NonNegIntSchema,
+    ttlMs: PosIntSchema,
+  })
+  .strict();
+export type AudienceUpsertParams = z.infer<typeof AudienceUpsertParamsSchema>;
+
+export const AudienceUpsertResultSchema = z
+  .object({
+    ok: z.literal(true),
+    channelId: NonEmptyStringSchema,
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type AudienceUpsertResult = z.infer<typeof AudienceUpsertResultSchema>;
+
+export const ActionExecuteParamsSchema = z
+  .object({
+    tokenId: NonEmptyStringSchema,
+    senderSource: NonEmptyStringSchema,
+    senderRef: NonEmptyStringSchema,
+    externalChannelId: NonEmptyStringSchema.optional(),
+    externalMessageId: NonEmptyStringSchema.optional(),
+  })
+  .strict();
+export type ActionExecuteParams = z.infer<typeof ActionExecuteParamsSchema>;
+
+export const ActionExecuteOutcomeSchema = z.enum([
+  'approved',
+  'approved_ticket',
+  'approved_but_blocked',
+  'denied',
+  'stopped',
+  'forbidden_actor',
+  'already_resolved',
+  'expired',
+  'not_found',
+  'retry_later',
+  'truncated_web_only',
+  'channel_mismatch',
+]);
+export type ActionExecuteOutcome = z.infer<typeof ActionExecuteOutcomeSchema>;
+
+export const ActionExecuteResultSchema = z
+  .object({
+    ok: z.literal(true),
+    outcome: ActionExecuteOutcomeSchema,
+    askRef: NonEmptyStringSchema.optional(),
+    outboxId: NonEmptyStringSchema.optional(),
+    newOutboxId: NonEmptyStringSchema.optional(),
+    summary: z.string(),
+    cardStatusLabel: z.string().optional(),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type ActionExecuteResult = z.infer<typeof ActionExecuteResultSchema>;
+
 export const IpcResponseSchema = z.discriminatedUnion('ok', [
   z.object({ id: NonEmptyStringSchema, ok: z.literal(true), result: z.unknown() }).strict(),
   z.object({ id: NonEmptyStringSchema, ok: z.literal(false), error: IpcErrorSchema }).strict(),
@@ -658,26 +978,34 @@ export function computeQueueHmac(
     .digest('hex');
 }
 
-/** Verifies a queue file's HMAC against all known tokens without short-circuiting. */
-export function verifyQueueHmacWithTokens(
+/** Verifies a queue file's HMAC against all known tokens without short-circuiting and returns the full TokenEntry. */
+export function verifyQueueHmacEntryWithTokens(
   queueFile: QueueFile,
   tokens: readonly TokenEntry[],
-): string | null {
+): TokenEntry | null {
   const rawBytes = Buffer.from(queueFile.command, 'utf8');
   const expectedBuf = Buffer.from(queueFile.hmac, 'utf8');
-  let matchedPrincipal: string | null = null;
+  let matchedEntry: TokenEntry | null = null;
   for (const entry of tokens) {
     const computedHex = computeQueueHmac(entry.token, rawBytes, queueFile.queuedAt);
     const computedBuf = Buffer.from(computedHex, 'utf8');
     if (
       computedBuf.byteLength === expectedBuf.byteLength &&
       timingSafeEqual(computedBuf, expectedBuf) &&
-      matchedPrincipal === null
+      matchedEntry === null
     ) {
-      matchedPrincipal = entry.principal;
+      matchedEntry = entry;
     }
   }
-  return matchedPrincipal;
+  return matchedEntry;
+}
+
+/** Verifies a queue file's HMAC against all known tokens without short-circuiting. */
+export function verifyQueueHmacWithTokens(
+  queueFile: QueueFile,
+  tokens: readonly TokenEntry[],
+): string | null {
+  return verifyQueueHmacEntryWithTokens(queueFile, tokens)?.principal ?? null;
 }
 
 /**

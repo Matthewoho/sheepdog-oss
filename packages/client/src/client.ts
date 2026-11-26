@@ -7,6 +7,10 @@ import {
   type SubmittedCommandInput,
 } from './connection.js';
 import type {
+  ActionExecuteParams,
+  ActionExecuteResult,
+  AudienceUpsertParams,
+  AudienceUpsertResult,
   EventsReadResult,
   GateReceiptParams,
   GateReceiptResult,
@@ -15,7 +19,21 @@ import type {
   GateToolCallParams,
   GateToolCallResult,
   HealthResult,
+  OutboxAckParams,
+  OutboxAckResult,
+  OutboxClaimParams,
+  OutboxClaimResult,
+  OutboxFailParams,
+  OutboxFailResult,
+  OutboxInspectParams,
+  OutboxInspectResult,
   OutboxListResult,
+  OutboxMarkShadowSuppressedParams,
+  OutboxMarkShadowSuppressedResult,
+  OutboxOpenEpochParams,
+  OutboxOpenEpochResult,
+  OutboxResolveAmbiguousParams,
+  OutboxResolveAmbiguousResult,
   QueryContextParams,
   QueryContextResult,
   QueryItemResult,
@@ -319,6 +337,108 @@ export class SheepdogClient {
     const { connection } = await this.connect();
     try {
       return await connection.outboxList(limit, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async outboxOpenEpoch(
+    params: OutboxOpenEpochParams,
+    timeoutMs?: number,
+  ): Promise<OutboxOpenEpochResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.outboxOpenEpoch(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async outboxClaim(
+    params: OutboxClaimParams,
+    timeoutMs?: number,
+  ): Promise<OutboxClaimResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.outboxClaim(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async outboxAck(params: OutboxAckParams, timeoutMs?: number): Promise<OutboxAckResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.outboxAck(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async outboxFail(params: OutboxFailParams, timeoutMs?: number): Promise<OutboxFailResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.outboxFail(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async outboxMarkShadowSuppressed(
+    params: OutboxMarkShadowSuppressedParams,
+    timeoutMs?: number,
+  ): Promise<OutboxMarkShadowSuppressedResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.outboxMarkShadowSuppressed(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async outboxResolveAmbiguous(
+    params: OutboxResolveAmbiguousParams,
+    timeoutMs?: number,
+  ): Promise<OutboxResolveAmbiguousResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.outboxResolveAmbiguous(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async outboxInspect(
+    params: OutboxInspectParams = {},
+    timeoutMs?: number,
+  ): Promise<OutboxInspectResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.outboxInspect(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async audienceUpsert(
+    params: AudienceUpsertParams,
+    timeoutMs?: number,
+  ): Promise<AudienceUpsertResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.audienceUpsert(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async actionExecute(
+    params: ActionExecuteParams,
+    timeoutMs?: number,
+  ): Promise<ActionExecuteResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.actionExecute(params, timeoutMs);
     } finally {
       await connection.close().catch(() => undefined);
     }

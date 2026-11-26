@@ -33,6 +33,61 @@ importers:
         specifier: ^4.1.0
         version: 4.1.12(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6)(yaml@2.9.1))
 
+  packages/channel:
+    dependencies:
+      '@sheepdog/client':
+        specifier: workspace:*
+        version: link:../client
+      '@sheepdog/intake':
+        specifier: workspace:*
+        version: link:../intake
+    devDependencies:
+      '@sheepdog/daemon':
+        specifier: workspace:*
+        version: link:../daemon
+      '@sheepdog/gate':
+        specifier: workspace:*
+        version: link:../gate
+      '@sheepdog/profile':
+        specifier: workspace:*
+        version: link:../profile
+
+  packages/channel-web:
+    dependencies:
+      '@sheepdog/channel':
+        specifier: workspace:*
+        version: link:../channel
+
+  packages/cli:
+    dependencies:
+      '@sheepdog/channel':
+        specifier: workspace:*
+        version: link:../channel
+      '@sheepdog/channel-web':
+        specifier: workspace:*
+        version: link:../channel-web
+      '@sheepdog/client':
+        specifier: workspace:*
+        version: link:../client
+      '@sheepdog/daemon':
+        specifier: workspace:*
+        version: link:../daemon
+      '@sheepdog/gate':
+        specifier: workspace:*
+        version: link:../gate
+      '@sheepdog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@sheepdog/profile':
+        specifier: workspace:*
+        version: link:../profile
+      yaml:
+        specifier: ^2.7.0
+        version: 2.9.1
+      zod:
+        specifier: ^3.24.0
+        version: 3.25.76
+
   packages/client:
     dependencies:
       zod:

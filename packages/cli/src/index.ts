@@ -1,0 +1,18 @@
+export { runDoctor, runInit, runSd2Cli, type DoctorCheck, type DoctorResult, type InitResult } from './cli.js';
+export {
+  CliConfigSchema,
+  DEFAULT_CLI_CONFIG,
+  assertNotLiveV1Path,
+  buildScrubbedDaemonEnv,
+  detectRawSecretsInConfigFile,
+  loadCliConfig,
+  resolveCliPaths,
+  writeCliConfig,
+  type CliConfig,
+  type ResolvedCliPaths,
+} from './config.js';
+export {
+  startSupervisedRuntime,
+  type SupervisedRuntimeHandle,
+  type SupervisorOptions,
+} from './supervisor.js';

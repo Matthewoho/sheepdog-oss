@@ -12,7 +12,14 @@ export {
   type StoredSignalBody,
 } from './bodies-store.js';
 export {
+  isCommandAuthorizedForPrincipal,
+  isMethodAuthorizedForPrincipal,
+} from './capabilities.js';
+export {
   startDaemon,
+  type DaemonBatchCommandInput,
+  type DaemonBatchSubmitOutcome,
+  type DaemonBatchVerifyResult,
   type DaemonExtensionContext,
   type DaemonExtensionRpcResponse,
   type DaemonHandle,
@@ -23,9 +30,12 @@ export {
 export { deepEqualUnknown } from './deep-equal.js';
 export { createStderrLogger, type JsonLogger, type LogLevel } from './logger.js';
 export {
+  RESERVED_INTERNAL_PRINCIPALS,
   addToken,
   authenticateToken,
+  authenticateTokenEntry,
   getTokensPath,
+  isReservedInternalPrincipal,
   listPrincipals,
   readTokens,
   revokeTokens,

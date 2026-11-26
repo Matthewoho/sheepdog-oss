@@ -62,6 +62,10 @@ export default tseslint.config(
           message: 'Kernel source must be pure and not perform network I/O.',
         },
         {
+          name: 'WebSocket',
+          message: 'Kernel source must be pure and not perform network I/O.',
+        },
+        {
           name: 'setTimeout',
           message: 'Kernel source must be pure and not use timers.',
         },
@@ -251,13 +255,22 @@ export default tseslint.config(
       'packages/policy/src/**/*.ts',
       'packages/triage/src/**/*.ts',
       'packages/delivery/src/**/*.ts',
+      'packages/channel/src/**/*.ts',
     ],
-    ignores: ['packages/profile/src/loader/**/*.ts', 'packages/delivery/src/runner/**/*.ts'],
+    ignores: [
+      'packages/profile/src/loader/**/*.ts',
+      'packages/delivery/src/runner/**/*.ts',
+      'packages/channel/src/runtime/**/*.ts',
+    ],
     rules: {
       'no-restricted-globals': [
         'error',
         {
           name: 'fetch',
+          message: 'Pure core package must not perform network I/O.',
+        },
+        {
+          name: 'WebSocket',
           message: 'Pure core package must not perform network I/O.',
         },
         {
@@ -541,12 +554,90 @@ export default tseslint.config(
     },
   },
   {
-    files: [
-      'packages/gate/**/*.ts',
-      'packages/delivery/src/runner/**/*.ts',
-      'packages/*/test/**/*.ts',
-    ],
-    ignores: ['packages/host-codex/**/*.ts', 'packages/host-antigravity/**/*.ts'],
+    files: ['packages/channel/src/**/*.ts'],
+    ignores: ['packages/channel/src/runtime/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                'node:*',
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/client*',
+                '@sheepdog/gate*',
+                '@sheepdog/hooks*',
+                '@sheepdog/mcp*',
+                '@sheepdog/host-*',
+                '@sheepdog/channel-*',
+                '@sheepdog/cli*',
+                'ws',
+              ],
+              message: '@sheepdog/channel pure root must not import node:*, ws, or runtime/plugin packages.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/channel/src/runtime/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/gate*',
+                '@sheepdog/hooks*',
+                '@sheepdog/mcp*',
+                '@sheepdog/host-*',
+                '@sheepdog/channel-*',
+                '@sheepdog/cli*',
+                'ws',
+              ],
+              message: '@sheepdog/channel/runtime must not depend on store, daemon, gate, host/channel plugins, cli, or ws.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/channel-*/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '@sheepdog/kernel*',
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/client*',
+                '@sheepdog/gate*',
+                '@sheepdog/hooks*',
+                '@sheepdog/mcp*',
+                '@sheepdog/host-*',
+                '@sheepdog/cli*',
+                'ws',
+              ],
+              message: 'Channel plugins must only depend on @sheepdog/channel (and optional intake types), never kernel/store/daemon/client/gate/cli/ws.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/**/*.ts'],
+    ignores: ['packages/host-codex/**/*.ts'],
     rules: {
       'no-restricted-imports': [
         'error',
@@ -554,7 +645,7 @@ export default tseslint.config(
           paths: [
             {
               name: 'ws',
-              message: "Only '@sheepdog/host-codex' is permitted to import 'ws' (Spec 005 §5.2).",
+              message: "Only '@sheepdog/host-codex' is permitted to import 'ws' (Spec 005 §5.2 / Spec 006 §2.2).",
             },
           ],
         },
