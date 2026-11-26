@@ -47,11 +47,32 @@ const INTAKE_ALLOWED_COMMANDS: ReadonlySet<string> = new Set([
   'signal.redact',
 ]);
 
-const DELIVERY_FORBIDDEN_COMMANDS: ReadonlySet<string> = new Set([
-  'grant.issue',
-  'grant.revoke',
-  'policy.apply',
-  'party.register',
+const DELIVERY_ALLOWED_COMMAND_PREFIXES: readonly string[] = [
+  'delivery.',
+  'item.',
+  'obligation.',
+];
+
+const DELIVERY_ALLOWED_EXACT_COMMANDS: ReadonlySet<string> = new Set([
+  'signal.triage',
+]);
+
+const SPEC006_CHANNEL_CONTROL_METHODS: ReadonlySet<string> = new Set([
+  'outbox.openEpoch',
+  'outbox.claim',
+  'outbox.ack',
+  'outbox.fail',
+  'outbox.markShadowSuppressed',
+  'outbox.inspect',
+  'outbox.resolveAmbiguous',
+  'audience.upsert',
+  'action.execute',
+]);
+
+const SPEC006_CONTROL_SYSTEM_NAMES: ReadonlySet<string> = new Set([
+  'channel',
+  'admin',
+  'cli',
 ]);
 
 function matchesExplicitCapability(
@@ -91,6 +112,12 @@ export function isMethodAuthorizedForPrincipal(
     if (parsed.name === 'intake' && !INTAKE_ALLOWED_METHODS.has(method)) {
       return false;
     }
+    if (
+      SPEC006_CHANNEL_CONTROL_METHODS.has(method) &&
+      !SPEC006_CONTROL_SYSTEM_NAMES.has(parsed.name)
+    ) {
+      return false;
+    }
   }
   if (explicitCapabilities !== undefined) {
     return matchesExplicitCapability(explicitCapabilities, 'method', method);
@@ -122,7 +149,10 @@ export function isCommandAuthorizedForPrincipal(
         return false;
       }
     } else if (parsed.name === 'delivery') {
-      if (DELIVERY_FORBIDDEN_COMMANDS.has(commandType)) {
+      const allowedByPrefix = DELIVERY_ALLOWED_COMMAND_PREFIXES.some((pfx) =>
+        commandType.startsWith(pfx),
+      );
+      if (!allowedByPrefix && !DELIVERY_ALLOWED_EXACT_COMMANDS.has(commandType)) {
         return false;
       }
     }

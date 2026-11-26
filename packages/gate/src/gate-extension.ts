@@ -484,7 +484,16 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
   const askTtlMs = options.askTtlMs ?? DEFAULT_ASK_TTL_MS;
   const outboxRetentionMs = options.outboxRetentionMs ?? DEFAULT_OUTBOX_RETENTION_MS;
   const approvalChannelIds: readonly string[] = Array.from(
-    new Set(['web:control', ...(options.approvalChannelIds ?? [])]),
+    new Set(
+      ['web:control', ...(options.approvalChannelIds ?? [])].filter((ch) => {
+        if (ch === 'web:control') return true;
+        // Spec 006 §3.4: approval cards MUST target verified owner DM or web:control, NEVER public channels!
+        if (!isValidCanonicalChannelId(ch)) return false;
+        if (ch.startsWith('slack:') && !ch.startsWith('slack:D')) return false;
+        if (ch.startsWith('telegram:-')) return false;
+        return true;
+      }),
+    ),
   );
 
   let sessionIndex: SessionIndex = createEmptySessionIndex();
@@ -503,6 +512,14 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     now: number,
   ): LiveAudienceFact | undefined => {
     if (channelId === undefined) return undefined;
+    // Spec 006 invariant: valid canonical web:* channels are ALWAYS authoritative internal!
+    if (channelId.startsWith('web:') && isValidCanonicalChannelId(channelId)) {
+      return {
+        channelKind: 'internal',
+        hasExternalOrg: false,
+        memberCount: 1,
+      };
+    }
     const direct = options.resolveChannelAudience?.(channelId);
     if (direct !== undefined) {
       return {
@@ -765,21 +782,28 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     }, snapshotDebounceMs);
   };
 
-  const reconcileStagedOutbox = (ctx: DaemonExtensionContext): void => {
+  const STAGED_RECONCILE_GRACE_MS = 5_000;
+
+  const reconcileStagedOutbox = (ctx: DaemonExtensionContext, forceAll = false): void => {
     if (outboxStore === null) {
       return;
     }
+    const now = ctx.clock();
     // Reconcile ONLY origin='judged' staged rows; system_notice cards are never deleted by ledger check (Source C).
+    // During live RPCs (`forceAll=false`), skip very recent staged rows (<5s) so concurrent `outbox.claim`/`inspect`
+    // cannot delete an in-flight `say.submit` or `action.execute` row before its ledger commit finishes.
     for (const row of outboxStore.listStagedOutbox('judged')) {
       const cmdRec = ctx.getCommandRecord(row.commandId);
       if (cmdRec === undefined) {
-        outboxStore.deleteOutbox(row.outboxId);
+        if (forceAll || now - row.createdAt >= STAGED_RECONCILE_GRACE_MS) {
+          outboxStore.deleteOutbox(row.outboxId);
+        }
         continue;
       }
       if (cmdRec.outcome === 'accepted') {
         const judged = extractJudgedOutcomeFromEvents(cmdRec.events.map((e) => e.event));
         if (judged.decision === 'allow' || judged.decision === 'allow_report') {
-          outboxStore.promoteOutbox(row.outboxId, ctx.clock());
+          outboxStore.promoteOutbox(row.outboxId, now);
           continue;
         }
       }
@@ -864,7 +888,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
       );
       outboxStore = openOutboxStore(ctx.dataDir);
       sessionIndex = rebuildSessionIndexFromState(ctx.getState());
-      reconcileStagedOutbox(ctx);
+      reconcileStagedOutbox(ctx, true);
       reconcileExecutingAsks(ctx);
       outboxStore.scrubExpiredPayloads(ctx.clock(), outboxRetentionMs);
       flushSnapshotNow(ctx);
@@ -1229,6 +1253,16 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                   fromStatus: 'open',
                   toStatus: 'expired',
                   resolutionSummary: 'Approval request expired',
+                  now,
+                });
+                askGeneration = latestAsk.generation + 1;
+                generationSuffix = `:g${String(askGeneration)}`;
+              } else if (latestAsk.status === 'approved_ticket' && latestAsk.expiresAt <= now) {
+                outboxStore.casPendingAskStatus({
+                  askRef: latestAsk.askRef,
+                  fromStatus: 'approved_ticket',
+                  toStatus: 'expired',
+                  resolutionSummary: 'Approved ticket expired before retry',
                   now,
                 });
                 askGeneration = latestAsk.generation + 1;
@@ -2787,13 +2821,16 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           if (outboxStore === null) {
             return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
           }
+          // Clamp observedAt to daemon clock and cap ttlMs <= 1 hour so future timestamps cannot make cache immortal
+          const clampedObservedAt = Math.min(p.observedAt, ctx.clock());
+          const clampedTtlMs = Math.min(p.ttlMs, 3_600_000);
           outboxStore.upsertAudienceCache({
             channelId: p.channelId,
             channelKind: p.channelKind,
             hasExternalOrg: p.hasExternalOrg,
             memberCount: p.memberCount,
-            observedAt: p.observedAt,
-            ttlMs: p.ttlMs,
+            observedAt: clampedObservedAt,
+            ttlMs: clampedTtlMs,
           });
           return {
             ok: true,
@@ -2853,6 +2890,31 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
 
           // Verify channel & message binding for external callbacks (handles click-before-ack race!)
           if (p.senderSource !== 'web') {
+            if (
+              p.externalChannelId === undefined ||
+              p.externalMessageId === undefined
+            ) {
+              const resp: ActionExecuteResult = {
+                ok: true,
+                outcome: 'channel_mismatch',
+                askRef: ask.askRef,
+                summary:
+                  'External action callbacks must supply both externalChannelId and externalMessageId',
+                seq: ctx.getSeq(),
+              };
+              return { ok: true, result: resp };
+            }
+            const canonicalCallerCh = `${p.senderSource}:${p.externalChannelId}`;
+            if (token.expectedChannelId !== canonicalCallerCh) {
+              const resp: ActionExecuteResult = {
+                ok: true,
+                outcome: 'channel_mismatch',
+                askRef: ask.askRef,
+                summary: 'Action callback channel does not match token expectedChannelId',
+                seq: ctx.getSeq(),
+              };
+              return { ok: true, result: resp };
+            }
             const cardOutbox = outboxStore.getOutbox(token.outboxId);
             if (cardOutbox !== undefined) {
               if (cardOutbox.status === 'sending' && cardOutbox.externalMessageId === null) {
@@ -2867,7 +2929,6 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 return { ok: true, result: resp };
               }
               if (
-                p.externalChannelId !== undefined &&
                 cardOutbox.externalChannelId !== null &&
                 p.externalChannelId !== cardOutbox.externalChannelId
               ) {
@@ -2881,7 +2942,6 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 return { ok: true, result: resp };
               }
               if (
-                p.externalMessageId !== undefined &&
                 cardOutbox.externalMessageId !== null &&
                 p.externalMessageId !== cardOutbox.externalMessageId
               ) {
@@ -3263,57 +3323,69 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             createdAt: now,
           });
 
-          const batchRes = await ctx.submitBatchInternal(
-            [
-              {
-                id: `cmd_grant_${ask.askRef}`,
-                type: 'grant.issue',
-                actor: 'system',
-                principal: 'system:gate',
-                payload: {
-                  grantId: jitGrantId,
-                  kind: 'one_off',
-                  effect: 'allow',
-                  scope: {
-                    tags: [...allowedTags],
-                    actor: [ask.partyId],
-                    itemId: ask.itemId,
+          let batchRes;
+          try {
+            batchRes = await ctx.submitBatchInternal(
+              [
+                {
+                  id: `cmd_grant_${ask.askRef}`,
+                  type: 'grant.issue',
+                  actor: 'system',
+                  principal: 'system:gate',
+                  payload: {
+                    grantId: jitGrantId,
+                    kind: 'one_off',
+                    effect: 'allow',
+                    scope: {
+                      tags: [...allowedTags],
+                      actor: [ask.partyId],
+                      itemId: ask.itemId,
+                    },
+                    usesLeft: 1,
+                    grantedBy: ownerPartyId,
+                    origin: 'click',
                   },
-                  usesLeft: 1,
-                  grantedBy: ownerPartyId,
-                  origin: 'click',
                 },
-              },
+                {
+                  id: newJudgeCmdId,
+                  type: 'intent.judge',
+                  actor: 'system',
+                  principal: 'system:gate',
+                  payload: {
+                    intent: sayIntent,
+                  },
+                },
+              ],
               {
-                id: newJudgeCmdId,
-                type: 'intent.judge',
-                actor: 'system',
-                principal: 'system:gate',
-                payload: {
-                  intent: sayIntent,
+                verifyBatch: (_draftState, draftEventsPerCmd) => {
+                  const judgeEvs = draftEventsPerCmd[1] ?? [];
+                  const summary = extractJudgedSummary(judgeEvs);
+                  if (summary.decision !== 'allow' && summary.decision !== 'allow_report') {
+                    return {
+                      ok: false,
+                      reason: summary.denyReason ?? `judge_returned_${summary.decision ?? 'none'}`,
+                    };
+                  }
+                  if (!summary.consumedGrants.includes(jitGrantId)) {
+                    return {
+                      ok: false,
+                      reason: 'jit_grant_not_consumed',
+                    };
+                  }
+                  return { ok: true };
                 },
               },
-            ],
-            {
-              verifyBatch: (_draftState, draftEventsPerCmd) => {
-                const judgeEvs = draftEventsPerCmd[1] ?? [];
-                const summary = extractJudgedSummary(judgeEvs);
-                if (summary.decision !== 'allow' && summary.decision !== 'allow_report') {
-                  return {
-                    ok: false,
-                    reason: summary.denyReason ?? `judge_returned_${summary.decision ?? 'none'}`,
-                  };
-                }
-                if (!summary.consumedGrants.includes(jitGrantId)) {
-                  return {
-                    ok: false,
-                    reason: 'jit_grant_not_consumed',
-                  };
-                }
-                return { ok: true };
-              },
-            },
-          );
+            );
+          } catch (err) {
+            outboxStore.deleteOutbox(newOutboxId);
+            outboxStore.updatePendingAskState({
+              askRef: ask.askRef,
+              status: 'open',
+              resolutionSummary: `Transient batch error; reverted to open: ${err instanceof Error ? err.message : String(err)}`,
+              now: ctx.clock(),
+            });
+            throw err;
+          }
 
           if (!batchRes.ok) {
             // ZERO grant written to ledger.db! Clean up only our newly staged row.

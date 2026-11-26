@@ -1,6 +1,14 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { z } from 'zod';
 
@@ -98,14 +106,43 @@ const RAW_SECRET_PATTERNS: readonly RegExp[] = [
   /\bcli_[a-f0-9]{12,}\b/i,
 ];
 
+function resolvePathForV1Check(rawPath: string): string {
+  const abs = resolve(rawPath);
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  // Walk up to deepest existing ancestor so symlinks inside parent dirs are resolved
+  let cur = dirname(abs);
+  let suffix = abs.slice(cur.length);
+  while (cur !== dirname(cur)) {
+    if (existsSync(cur)) {
+      try {
+        return resolve(realpathSync(cur), suffix.replace(/^\/+/, ''));
+      } catch {
+        return abs;
+      }
+    }
+    const next = dirname(cur);
+    suffix = `${cur.slice(next.length)}${suffix}`;
+    cur = next;
+  }
+  return abs;
+}
+
 /**
- * Refuses live v1 default directories (`~/.config/sheepdog`, `~/.local/state/sheepdog`)
- * so dev-phase `sd2` NEVER collides with or mutates live Sheepdog v1 (Spec 006 §1.1 / E7).
+ * Refuses live v1 default directories (`~/.config/sheepdog`, `~/.local/state/sheepdog`),
+ * resolving symlinks and applying case-insensitive matching on macOS/Windows (Spec 006 §1.1 / E7).
  */
 export function assertNotLiveV1Path(dirPath: string, home: string = homedir()): void {
-  const abs = resolve(dirPath);
-  const v1Config = resolve(join(home, '.config', 'sheepdog'));
-  const v1State = resolve(join(home, '.local', 'state', 'sheepdog'));
+  const ci = process.platform === 'darwin' || process.platform === 'win32';
+  const norm = (p: string): string => (ci ? p.toLowerCase() : p);
+  const abs = norm(resolvePathForV1Check(dirPath));
+  const v1Config = norm(resolvePathForV1Check(join(home, '.config', 'sheepdog')));
+  const v1State = norm(resolvePathForV1Check(join(home, '.local', 'state', 'sheepdog')));
   if (
     abs === v1Config ||
     abs.startsWith(`${v1Config}/`) ||
@@ -113,7 +150,7 @@ export function assertNotLiveV1Path(dirPath: string, home: string = homedir()): 
     abs.startsWith(`${v1State}/`)
   ) {
     throw new Error(
-      `Refused path '${abs}': overlaps with live Sheepdog v1 directory. Use ~/.config/sheepdog2 and ~/.local/share/sheepdog2 or an isolated temp directory.`,
+      `Refused path '${resolve(dirPath)}': overlaps with live Sheepdog v1 directory. Use ~/.config/sheepdog2 and ~/.local/share/sheepdog2 or an isolated temp directory.`,
     );
   }
 }

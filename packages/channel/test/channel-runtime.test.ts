@@ -388,4 +388,99 @@ describe('@sheepdog/channel core & runtime', () => {
       spool.close();
     }
   });
+
+  it('P1-2: never drops unknown, rejected, transient-error, or unhandled spooled events', async () => {
+    const dir = makeTempDir('sd2-spool-dur-');
+    const spool = new ChannelInboundSpool({ dataDir: dir });
+    try {
+      spool.appendInbound({
+        type: 'message_upsert',
+        platform: 'slack',
+        sourceId: '1700000201.0001',
+        channelId: 'slack:C01234ABCD',
+        channelKind: 'group',
+        senderRef: 'U1',
+        senderKind: 'human',
+        isSelfBot: false,
+        sentAt: 1700000201000,
+        body: 'unknown outcome msg',
+      });
+      spool.appendInbound({
+        type: 'message_upsert',
+        platform: 'slack',
+        sourceId: '1700000202.0001',
+        channelId: 'slack:C01234ABCD',
+        channelKind: 'group',
+        senderRef: 'U1',
+        senderKind: 'human',
+        isSelfBot: false,
+        sentAt: 1700000202000,
+        body: 'rejected poison msg',
+      });
+      spool.appendInbound({
+        type: 'message_redact',
+        platform: 'slack',
+        sourceId: '1700000203.0001',
+        channelId: 'slack:C01234ABCD',
+        redactedAt: 1700000203000,
+        reason: 'source_deleted',
+      });
+
+      const deadLetters: string[] = [];
+      let ingestCall = 0;
+      const fakeClient = {
+        signalIngest: () => {
+          ingestCall += 1;
+          if (ingestCall === 1) {
+            return Promise.resolve({ unknown: true, id: 'cmd-1' });
+          }
+          return Promise.resolve({
+            outcome: 'rejected',
+            rejection: { code: 'invalid_payload', message: 'bad signal' },
+            at: 1,
+          });
+        },
+        signalGet: () => Promise.reject(Object.assign(new Error('socket ECONNRESET'), { code: 'ECONNRESET' })),
+        submit: () => Promise.resolve({ outcome: 'accepted', events: [], at: 1 }),
+      } as unknown as SheepdogClient;
+
+      await expect(
+        drainSpoolBatch({
+          spool,
+          client: fakeClient,
+          onDeadLetter: (_id, reason) => deadLetters.push(reason),
+        }),
+      ).rejects.toThrow(/ECONNRESET/);
+
+      // Event 1 ({unknown:true}) MUST remain pending; Event 2 (rejected) -> dead_letter; Event 3 (redact after ECONNRESET) MUST remain pending!
+      expect(spool.countPending()).toBe(2);
+      expect(spool.countDeadLettered()).toBe(1);
+      expect(deadLetters[0]).toContain('invalid_payload');
+
+      // Missing handler for action_callback MUST throw rather than silently marking ingested!
+      const dir2 = makeTempDir('sd2-spool-cb-');
+      const spool2 = new ChannelInboundSpool({ dataDir: dir2 });
+      try {
+        spool2.appendInbound({
+          type: 'action_callback',
+          platform: 'slack',
+          callbackId: 'cb-1',
+          tokenId: 'act_' + '0'.repeat(32),
+          senderSource: 'slack',
+          senderRef: 'U_OWNER',
+          externalChannelId: 'D01234OWNER',
+          externalMessageId: '1700000999.0001',
+          clickedAt: 1700000999000,
+        });
+        await expect(drainSpoolBatch({ spool: spool2, client: fakeClient })).rejects.toThrow(
+          /onActionCallback/,
+        );
+        expect(spool2.countPending()).toBe(1);
+      } finally {
+        spool2.close();
+      }
+    } finally {
+      spool.close();
+    }
+  });
 });

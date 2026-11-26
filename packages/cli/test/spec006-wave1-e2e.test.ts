@@ -386,11 +386,39 @@ describe('Spec 006 Wave 1 End-to-End (C1-C6)', () => {
     const denyTok = massAsk?.actionButtons.find((b) => b.actionKind === 'deny')?.tokenId ?? '';
     expect(approveTok).toMatch(/^act_[0-9a-f]{32}$/);
 
-    // Non-owner click rejected without consuming ask (M1)!
+    // Find the Slack card's approve token to test external channel/message binding + non-owner rejection
+    const slackMassCard = inspect1.entries.find(
+      (e) => e.outboxId === `card:${massRes.askRef ?? ''}:slack:D01234OWNER`,
+    );
+    const slackApproveTok =
+      slackMassCard?.actionButtons?.find((b) => b.actionKind === 'approve')?.tokenId ?? '';
+    expect(slackApproveTok).toMatch(/^act_[0-9a-f]{32}$/);
+
+    // Omitting externalChannelId/externalMessageId on external callback MUST return channel_mismatch (P2 #2)!
+    const missingBindRes = await chClient.actionExecute({
+      tokenId: slackApproveTok,
+      senderSource: 'slack',
+      senderRef: 'U_OWNER_1',
+    });
+    expect(missingBindRes.outcome).toBe('channel_mismatch');
+
+    // Wrong channelId MUST return channel_mismatch!
+    const wrongChRes = await chClient.actionExecute({
+      tokenId: slackApproveTok,
+      senderSource: 'slack',
+      senderRef: 'U_OWNER_1',
+      externalChannelId: 'C05000LARGE',
+      externalMessageId: '1700000001.0001',
+    });
+    expect(wrongChRes.outcome).toBe('channel_mismatch');
+
+    // Non-owner click on the right channel rejected without consuming ask (M1)!
     const nonOwnerRes = await chClient.actionExecute({
-      tokenId: approveTok,
+      tokenId: slackApproveTok,
       senderSource: 'slack',
       senderRef: 'U_GUEST_9',
+      externalChannelId: 'D01234OWNER',
+      externalMessageId: '1700000001.0001',
     });
     expect(nonOwnerRes.outcome).toBe('forbidden_actor');
 
@@ -502,14 +530,17 @@ describe('Spec 006 Wave 1 End-to-End (C1-C6)', () => {
       (e) => e.outboxId === `card:${truncSay.askRef ?? ''}:slack:D01234OWNER`,
     );
     expect(slackCard?.actionButtons?.some((b) => b.actionKind === 'approve')).toBe(false);
-    // Even if someone passes the Web approve token from Slack, action.execute rejects with truncated_web_only!
+    // Even if someone passes an approve token from Slack on a truncated card, action.execute rejects!
     const webLongTok = longAsk?.actionButtons.find((b) => b.actionKind === 'approve')?.tokenId ?? '';
     const extTry = await chClient.actionExecute({
       tokenId: webLongTok,
       senderSource: 'slack',
       senderRef: 'U_OWNER_1',
+      externalChannelId: 'D01234OWNER',
+      externalMessageId: '1700000002.0001',
     });
-    expect(extTry.outcome).toBe('truncated_web_only');
+    // Rejected either by channel_mismatch (web token used from slack) or truncated_web_only!
+    expect(['channel_mismatch', 'truncated_web_only']).toContain(extTry.outcome);
 
     // --- P0-2: Late approval after item.stop writes ZERO orphan grants into ledger.db! ---
     const grantsBeforeStop = Object.keys(

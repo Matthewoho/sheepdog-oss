@@ -5,6 +5,7 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
+import { parseCanonicalChannelId } from '@sheepdog/channel';
 import { APP_CSS, APP_JS, INDEX_HTML } from './assets.js';
 import type { WebWorkbenchBackend } from './types.js';
 
@@ -344,10 +345,16 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           sendJson(res, 400, { error: 'Message body is required' });
           return;
         }
-        const targetCh =
-          typeof channelId === 'string' && channelId.startsWith('web:')
-            ? channelId
-            : 'web:control';
+        const parsedTargetCh =
+          typeof channelId === 'string' ? parseCanonicalChannelId(channelId) : null;
+        if (
+          channelId !== undefined &&
+          (parsedTargetCh === null || parsedTargetCh.platform !== 'web')
+        ) {
+          sendJson(res, 400, { error: 'Invalid canonical web:* channelId' });
+          return;
+        }
+        const targetCh = parsedTargetCh !== null ? parsedTargetCh.canonical : 'web:control';
         const result = await options.backend.sendOwnerMessage(bodyText, targetCh);
         notifyChange('message');
         sendJson(res, 200, result);
@@ -362,8 +369,10 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     sendJson(res, 404, { error: 'Not found' });
   };
 
+  let eventSeq = 0;
   const notifyChange = (kind = 'state_changed'): void => {
-    const frame = `data: ${JSON.stringify({ kind, at: Date.now() })}\n\n`;
+    eventSeq += 1;
+    const frame = `data: ${JSON.stringify({ seq: eventSeq, kind, at: Date.now() })}\n\n`;
     for (const client of sseClients) {
       try {
         client.write(frame);

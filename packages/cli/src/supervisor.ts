@@ -201,6 +201,28 @@ export async function startSupervisedRuntime(
     const webPort = typeof chReady.webPort === 'number' ? chReady.webPort : null;
 
     let stopped = false;
+    const stopAll = async (): Promise<void> => {
+      if (stopped) return;
+      stopped = true;
+      // Strict 3-stage orderly shutdown: channels worker drains & acks BEFORE daemon stops!
+      if (channelsChild !== null) {
+        await stopChildOrderly(channelsChild);
+      }
+      await stopChildOrderly(daemonChild);
+    };
+
+    // Crash supervision: if either child exits unexpectedly, cleanly stop the sibling!
+    daemonChild.once('exit', () => {
+      if (!stopped) {
+        void stopAll();
+      }
+    });
+    channelsChild.once('exit', () => {
+      if (!stopped) {
+        void stopAll();
+      }
+    });
+
     return {
       daemonPid: daemonChild.pid ?? -1,
       channelsPid: channelsChild.pid ?? -1,
@@ -209,15 +231,7 @@ export async function startSupervisedRuntime(
       webUrl,
       bootstrapUrl,
       webPort,
-      async stop(): Promise<void> {
-        if (stopped) return;
-        stopped = true;
-        // Strict 3-stage orderly shutdown: channels worker drains & acks BEFORE daemon stops!
-        if (channelsChild !== null) {
-          await stopChildOrderly(channelsChild);
-        }
-        await stopChildOrderly(daemonChild);
-      },
+      stop: stopAll,
     };
   } catch (err) {
     if (channelsChild !== null) {

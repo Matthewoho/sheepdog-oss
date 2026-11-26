@@ -8,6 +8,11 @@ export {
   type ParsedCanonicalChannelId,
 } from './channel-id.js';
 export {
+  EXTERNAL_CARD_SAFE_CHARS,
+  sanitizeCardText,
+  truncateCardText,
+} from './text-safety.js';
+export {
   ChannelDeliveryError,
   renderShadowPreview,
   type ChannelActionButton,

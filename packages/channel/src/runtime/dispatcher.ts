@@ -114,6 +114,7 @@ export class OutboxDispatcher {
   private wakeResolve: (() => void) | null = null;
   private readonly inFlight = new Set<Promise<void>>();
   private readonly pausedUntil = new Map<ChannelPlatform, number>();
+  private readonly audienceRefreshBackoffUntil = new Map<string, number>();
 
   constructor(options: OutboxDispatcherOptions) {
     this.workerId = options.workerId;
@@ -208,9 +209,19 @@ export class OutboxDispatcher {
     });
 
     for (const chId of claimRes.needsAudienceRefresh) {
+      const backoffExp = this.audienceRefreshBackoffUntil.get(chId) ?? 0;
+      if (backoffExp > Date.now()) {
+        continue;
+      }
       try {
-        await this.registry.refreshAudience(chId, this.client, signal);
+        const refreshed = await this.registry.refreshAudience(chId, this.client, signal);
+        if (refreshed === null) {
+          this.audienceRefreshBackoffUntil.set(chId, Date.now() + 10_000);
+        } else {
+          this.audienceRefreshBackoffUntil.delete(chId);
+        }
       } catch (err) {
+        this.audienceRefreshBackoffUntil.set(chId, Date.now() + 10_000);
         this.onError?.(`audience_refresh_failed(${chId}): ${this.redactor.redactError(err)}`);
       }
     }

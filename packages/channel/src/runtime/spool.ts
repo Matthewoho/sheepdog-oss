@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { SheepdogClient } from '@sheepdog/client';
+import { SheepdogRpcError, type SheepdogClient } from '@sheepdog/client';
 import {
   buildFullSkeleton,
   makeRecordCommandId,
@@ -77,17 +77,27 @@ function ensureDir0700(dirPath: string): void {
 
 function acquireSpoolLock(dataDir: string): () => void {
   const lockPath = join(dataDir, '.channel-spool.lock');
+  const myPid = process.pid;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600);
       try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now() }), 'utf8');
+        writeFileSync(fd, JSON.stringify({ pid: myPid, startedAt: Date.now() }), 'utf8');
       } finally {
         closeSync(fd);
       }
       return () => {
         try {
-          unlinkSync(lockPath);
+          // Verify lockfile still belongs to our PID before unlinking (prevents deleting another process's lock)
+          const raw: unknown = JSON.parse(readFileSync(lockPath, 'utf8'));
+          if (
+            raw !== null &&
+            typeof raw === 'object' &&
+            Object.hasOwn(raw, 'pid') &&
+            Reflect.get(raw, 'pid') === myPid
+          ) {
+            unlinkSync(lockPath);
+          }
         } catch {
           // ignore cleanup failure
         }
@@ -236,9 +246,11 @@ export class ChannelInboundSpool {
           event_type TEXT NOT NULL,
           payload_json TEXT NOT NULL,
           created_at INTEGER NOT NULL,
-          ingested_at INTEGER
+          ingested_at INTEGER,
+          dead_lettered_at INTEGER,
+          dead_letter_reason TEXT
         );
-        CREATE INDEX IF NOT EXISTS idx_inbound_spool_pending ON inbound_spool(ingested_at, spool_id);
+        CREATE INDEX IF NOT EXISTS idx_inbound_spool_pending ON inbound_spool(ingested_at, dead_lettered_at, spool_id);
         CREATE TABLE IF NOT EXISTS channel_cursors (
           cursor_key TEXT PRIMARY KEY,
           cursor_value TEXT NOT NULL,
@@ -254,7 +266,20 @@ export class ChannelInboundSpool {
 
   countPending(): number {
     const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM inbound_spool WHERE ingested_at IS NULL`)
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM inbound_spool WHERE ingested_at IS NULL AND dead_lettered_at IS NULL`,
+      )
+      .get();
+    if (row !== undefined && typeof row === 'object' && row !== null && Object.hasOwn(row, 'cnt')) {
+      const n: unknown = Reflect.get(row, 'cnt');
+      if (typeof n === 'number') return n;
+    }
+    return 0;
+  }
+
+  countDeadLettered(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM inbound_spool WHERE dead_lettered_at IS NOT NULL`)
       .get();
     if (row !== undefined && typeof row === 'object' && row !== null && Object.hasOwn(row, 'cnt')) {
       const n: unknown = Reflect.get(row, 'cnt');
@@ -309,7 +334,7 @@ export class ChannelInboundSpool {
     return this.db
       .prepare(`
         SELECT * FROM inbound_spool
-        WHERE ingested_at IS NULL
+        WHERE ingested_at IS NULL AND dead_lettered_at IS NULL
         ORDER BY spool_id ASC
         LIMIT ?
       `)
@@ -321,6 +346,14 @@ export class ChannelInboundSpool {
     this.db
       .prepare(`UPDATE inbound_spool SET ingested_at = ? WHERE spool_id = ?`)
       .run(now, spoolId);
+  }
+
+  markDeadLetter(spoolId: number, reason: string, now: number = Date.now()): void {
+    this.db
+      .prepare(
+        `UPDATE inbound_spool SET dead_lettered_at = ?, dead_letter_reason = ? WHERE spool_id = ?`,
+      )
+      .run(now, reason.slice(0, 1000), spoolId);
   }
 
   getCursor(key: string): string | null {
@@ -573,9 +606,32 @@ export function toIntakeSourceRecord(ev: ChannelInboundEvent): SourceRecord | nu
   return null;
 }
 
+function isNotFoundRpcError(err: unknown): boolean {
+  if (err instanceof SheepdogRpcError && err.code === 'not_found') {
+    return true;
+  }
+  if (
+    err !== null &&
+    typeof err === 'object' &&
+    Object.hasOwn(err, 'code') &&
+    Reflect.get(err, 'code') === 'not_found'
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Drains pending spooled events into `sd2d` (`signal.record`, `signal.revise`, `signal.redact`,
  * `action.execute`, and audience refreshes).
+ *
+ * P1-2 Durability Invariant:
+ * - ONLY marks `ingested` when the daemon confirms `outcome === 'accepted'` (or definitive `not_found`
+ *   when nothing exists to revise/redact).
+ * - Leaves `{ unknown: true }` or transient transport errors (e.g. `ECONNRESET`) pending for
+ *   deterministic idempotent retry!
+ * - Quarantines `outcome === 'rejected'` poison rows into `dead_letter` (NEVER silently drops!).
+ * - Throws if an `action_callback` or `audience_changed` event arrives without a registered handler.
  */
 export async function drainSpoolBatch(options: {
   readonly spool: ChannelInboundSpool;
@@ -584,6 +640,7 @@ export async function drainSpoolBatch(options: {
     ev: Extract<ChannelInboundEvent, { type: 'action_callback' }>,
   ) => Promise<void>;
   readonly onAudienceChanged?: (channelId: string) => Promise<void>;
+  readonly onDeadLetter?: (spoolId: number, reason: string) => void;
   readonly limit?: number;
   readonly now?: () => number;
 }): Promise<number> {
@@ -594,130 +651,201 @@ export async function drainSpoolBatch(options: {
   for (const row of rows) {
     const ev = parseInboundFromJson(row.payloadJson);
     if (ev === null) {
-      options.spool.markIngested(row.spoolId, clock());
+      const reason = 'corrupt_spooled_event_json';
+      options.spool.markDeadLetter(row.spoolId, reason, clock());
+      options.onDeadLetter?.(row.spoolId, reason);
       continue;
     }
 
     if (ev.type === 'message_upsert') {
-      if (!ev.isSelfBot) {
-        const signalId = makeSignalId(ev.platform, ev.sourceId);
-        const base = buildSkeletonBaseFromUpsert(ev);
-        const prepared = prepareUpsertBody(signalId, base, ev.body);
-        const fullSkeleton = buildFullSkeleton(
-          signalId,
-          base,
-          prepared.bodyHash,
-          prepared.bodyBytes,
-        );
-        const cmdId = makeRecordCommandId(signalId);
-        await options.client.signalIngest(
-          {
-            id: cmdId,
-            type: 'signal.record',
-            actor: 'system',
-            payload: {
-              skeleton: fullSkeleton,
-            },
-          },
-          prepared.body,
-        );
+      if (ev.isSelfBot) {
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
       }
-      options.spool.markIngested(row.spoolId, clock());
-      processed += 1;
+      const signalId = makeSignalId(ev.platform, ev.sourceId);
+      const base = buildSkeletonBaseFromUpsert(ev);
+      const prepared = prepareUpsertBody(signalId, base, ev.body);
+      const fullSkeleton = buildFullSkeleton(
+        signalId,
+        base,
+        prepared.bodyHash,
+        prepared.bodyBytes,
+      );
+      const cmdId = makeRecordCommandId(signalId);
+      const res = await options.client.signalIngest(
+        {
+          id: cmdId,
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: fullSkeleton,
+          },
+        },
+        prepared.body,
+      );
+      if ('unknown' in res && res.unknown) {
+        // Uncertain outcome: leave pending for deterministic idempotent retry!
+        continue;
+      }
+      if ('outcome' in res && res.outcome === 'accepted') {
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
+      }
+      if ('outcome' in res && res.outcome === 'rejected') {
+        const reason = `${res.rejection.code}: ${res.rejection.message}`;
+        options.spool.markDeadLetter(row.spoolId, reason, clock());
+        options.onDeadLetter?.(row.spoolId, reason);
+        continue;
+      }
       continue;
     }
 
     if (ev.type === 'message_revise') {
-      if (!ev.isSelfBot) {
-        const signalId = makeSignalId(ev.platform, ev.sourceId);
-        let currentRev = 1;
-        let currentHash = '';
-        let exists = false;
-        try {
-          const got = await options.client.signalGet(signalId);
-          currentRev = got.signal.rev;
-          currentHash = got.signal.bodyHash;
-          exists = true;
-        } catch {
+      if (ev.isSelfBot) {
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
+      }
+      const signalId = makeSignalId(ev.platform, ev.sourceId);
+      let currentRev = 1;
+      let currentHash = '';
+      let exists = false;
+      try {
+        const got = await options.client.signalGet(signalId);
+        currentRev = got.signal.rev;
+        currentHash = got.signal.bodyHash;
+        exists = true;
+      } catch (err) {
+        if (isNotFoundRpcError(err)) {
           exists = false;
-        }
-        if (exists) {
-          const fallbackBase: SignalSkeletonBase = {
-            source: ev.platform,
-            sourceId: ev.sourceId,
-            channel: { id: ev.channelId, kind: ev.channelKind },
-            sender: { ref: ev.senderRef, kind: 'human' },
-            sentAt: ev.revisedAt,
-            refs: { mentions: [] },
-            contentType: 'text',
-          };
-          const prepared = prepareUpsertBody(signalId, fallbackBase, ev.body);
-          if (prepared.bodyHash !== currentHash) {
-            const cmdId = makeReviseCommandId(signalId, currentRev, prepared.bodyHash);
-            await options.client.signalIngest(
-              {
-                id: cmdId,
-                type: 'signal.revise',
-                actor: 'system',
-                expectedRev: currentRev,
-                payload: {
-                  signalId,
-                  bodyHash: prepared.bodyHash,
-                  bodyBytes: prepared.bodyBytes,
-                },
-              },
-              prepared.body,
-            );
-          }
+        } else {
+          // Transient transport error (e.g. ECONNRESET): MUST NOT treat as absent! Leave pending!
+          throw err;
         }
       }
-      options.spool.markIngested(row.spoolId, clock());
-      processed += 1;
+      if (!exists) {
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
+      }
+      const fallbackBase: SignalSkeletonBase = {
+        source: ev.platform,
+        sourceId: ev.sourceId,
+        channel: { id: ev.channelId, kind: ev.channelKind },
+        sender: { ref: ev.senderRef, kind: 'human' },
+        sentAt: ev.revisedAt,
+        refs: { mentions: [] },
+        contentType: 'text',
+      };
+      const prepared = prepareUpsertBody(signalId, fallbackBase, ev.body);
+      if (prepared.bodyHash === currentHash) {
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
+      }
+      const cmdId = makeReviseCommandId(signalId, currentRev, prepared.bodyHash);
+      const res = await options.client.signalIngest(
+        {
+          id: cmdId,
+          type: 'signal.revise',
+          actor: 'system',
+          expectedRev: currentRev,
+          payload: {
+            signalId,
+            bodyHash: prepared.bodyHash,
+            bodyBytes: prepared.bodyBytes,
+          },
+        },
+        prepared.body,
+      );
+      if ('unknown' in res && res.unknown) {
+        continue;
+      }
+      if ('outcome' in res && res.outcome === 'accepted') {
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
+      }
+      if ('outcome' in res && res.outcome === 'rejected') {
+        const reason = `${res.rejection.code}: ${res.rejection.message}`;
+        options.spool.markDeadLetter(row.spoolId, reason, clock());
+        options.onDeadLetter?.(row.spoolId, reason);
+        continue;
+      }
       continue;
     }
 
     if (ev.type === 'message_redact') {
       const signalId = makeSignalId(ev.platform, ev.sourceId);
       let currentRev: number | null = null;
+      let alreadyDone = false;
       try {
         const got = await options.client.signalGet(signalId);
-        if (!got.signal.redacted) {
+        if (got.signal.redacted) {
+          alreadyDone = true;
+        } else {
           currentRev = got.signal.rev;
         }
-      } catch {
-        currentRev = null;
+      } catch (err) {
+        if (isNotFoundRpcError(err)) {
+          alreadyDone = true;
+        } else {
+          // Transient error: NEVER drop a redact! Leave pending for retry.
+          throw err;
+        }
       }
-      if (currentRev !== null) {
-        const cmdId = makeRedactCommandId(signalId);
-        await options.client.submit({
-          id: cmdId,
-          type: 'signal.redact',
-          actor: 'system',
-          expectedRev: currentRev,
-          payload: {
-            signalId,
-            reason: ev.reason,
-          },
-        });
+      if (alreadyDone || currentRev === null) {
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
       }
-      options.spool.markIngested(row.spoolId, clock());
-      processed += 1;
+      const cmdId = makeRedactCommandId(signalId);
+      const res = await options.client.submit({
+        id: cmdId,
+        type: 'signal.redact',
+        actor: 'system',
+        expectedRev: currentRev,
+        payload: {
+          signalId,
+          reason: ev.reason,
+        },
+      });
+      if ('outcome' in res && res.outcome === 'accepted') {
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
+      }
+      if ('outcome' in res && res.outcome === 'rejected') {
+        const reason = `${res.rejection.code}: ${res.rejection.message}`;
+        options.spool.markDeadLetter(row.spoolId, reason, clock());
+        options.onDeadLetter?.(row.spoolId, reason);
+        continue;
+      }
+      // queued or unknown: keep pending until confirmed accepted
       continue;
     }
 
     if (ev.type === 'action_callback') {
-      if (options.onActionCallback !== undefined) {
-        await options.onActionCallback(ev);
+      if (options.onActionCallback === undefined) {
+        throw new Error(
+          `Cannot drain action_callback '${ev.callbackId}': onActionCallback handler is required`,
+        );
       }
+      await options.onActionCallback(ev);
       options.spool.markIngested(row.spoolId, clock());
       processed += 1;
       continue;
     }
 
     if (ev.type === 'audience_changed') {
-      if (options.onAudienceChanged !== undefined) {
-        await options.onAudienceChanged(ev.channelId);
+      if (options.onAudienceChanged === undefined) {
+        throw new Error(
+          `Cannot drain audience_changed '${ev.channelId}': onAudienceChanged handler is required`,
+        );
       }
+      await options.onAudienceChanged(ev.channelId);
       options.spool.markIngested(row.spoolId, clock());
       processed += 1;
     }

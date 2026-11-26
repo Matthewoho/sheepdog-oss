@@ -141,12 +141,35 @@ function checkUniversalSelfProtection(
     }
   }
 
+  // Defense-in-depth (Spec 006 §1.1): block managed-agent shell calls invoking sd2/sd2d directly
+  if (call.tool === 'shell') {
+    const tokens = call.command.trim().split(/[\s;|&()]+/);
+    for (const tok of tokens) {
+      const base = tok.split('/').pop() ?? '';
+      if (base === 'sd2' || base === 'sd2d') {
+        diagnostics.push({
+          code: 'self_protection_hit',
+          message: `Shell invocation of '${base}' blocked by self-protection defense-in-depth`,
+        });
+        hit = true;
+        break;
+      }
+    }
+  }
+
   // Defense-in-depth (Spec 006 §1.1): block managed-agent http requests to local loopback workbench ports
   if (call.tool === 'http' && sp.protectedLoopbackPorts !== undefined && sp.protectedLoopbackPorts.length > 0) {
     try {
       const parsedUrl = new URL(call.url);
-      const host = parsedUrl.hostname.toLowerCase();
-      const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+      const host = parsedUrl.hostname.toLowerCase().replace(/\.$/, '');
+      const isLoopback =
+        host === '127.0.0.1' ||
+        host === '0.0.0.0' ||
+        host === 'localhost' ||
+        host === '[::1]' ||
+        host === '::1' ||
+        host === '[::ffff:127.0.0.1]' ||
+        host === '[::ffff:7f00:1]';
       const portNum = parsedUrl.port.length > 0
         ? Number.parseInt(parsedUrl.port, 10)
         : parsedUrl.protocol === 'https:'
@@ -497,12 +520,18 @@ export function classifyMessageIntent(input: MessageIntentInput): Intent {
       tags.push({ tag: 'info_leaves_org', provenance: 'claimed' });
     }
     if (input.audience.channelKind !== 'dm') {
-      if (input.audience.memberCount !== undefined) {
-        if (input.audience.memberCount >= threshold) {
+      const validMemberCount =
+        input.audience.memberCount !== undefined &&
+        Number.isFinite(input.audience.memberCount) &&
+        input.audience.memberCount >= 0
+          ? input.audience.memberCount
+          : undefined;
+      if (validMemberCount !== undefined) {
+        if (validMemberCount >= threshold) {
           tags.push({ tag: 'mass_reach', provenance: 'structural' });
         }
       } else if (input.audience.channelKind !== 'internal') {
-        // Source D (Spec 006): unknown memberCount on non-DM/non-internal channel is NEVER treated as small.
+        // Source D (Spec 006): unknown/invalid memberCount on non-DM/non-internal channel is NEVER treated as small.
         tags.push({ tag: 'mass_reach', provenance: 'claimed' });
       }
     }

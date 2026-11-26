@@ -53,6 +53,23 @@ export default tseslint.config(
     },
   },
   {
+    files: ['packages/**/*.ts'],
+    ignores: ['packages/host-codex/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: 'ws',
+              message: "Only '@sheepdog/host-codex' is permitted to import 'ws' (Spec 005 §5.2 / Spec 006 §2.2).",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ['packages/kernel/src/**/*.ts'],
     rules: {
       'no-restricted-globals': [
@@ -572,7 +589,8 @@ export default tseslint.config(
                 '@sheepdog/mcp*',
                 '@sheepdog/host-*',
                 '@sheepdog/channel-*',
-                '@sheepdog/cli*',
+                '@sheepdog/cli',
+                '@sheepdog/cli/*',
                 'ws',
               ],
               message: '@sheepdog/channel pure root must not import node:*, ws, or runtime/plugin packages.',
@@ -598,7 +616,8 @@ export default tseslint.config(
                 '@sheepdog/mcp*',
                 '@sheepdog/host-*',
                 '@sheepdog/channel-*',
-                '@sheepdog/cli*',
+                '@sheepdog/cli',
+                '@sheepdog/cli/*',
                 'ws',
               ],
               message: '@sheepdog/channel/runtime must not depend on store, daemon, gate, host/channel plugins, cli, or ws.',
@@ -625,27 +644,11 @@ export default tseslint.config(
                 '@sheepdog/hooks*',
                 '@sheepdog/mcp*',
                 '@sheepdog/host-*',
-                '@sheepdog/cli*',
+                '@sheepdog/cli',
+                '@sheepdog/cli/*',
                 'ws',
               ],
               message: 'Channel plugins must only depend on @sheepdog/channel (and optional intake types), never kernel/store/daemon/client/gate/cli/ws.',
-            },
-          ],
-        },
-      ],
-    },
-  },
-  {
-    files: ['packages/**/*.ts'],
-    ignores: ['packages/host-codex/**/*.ts'],
-    rules: {
-      'no-restricted-imports': [
-        'error',
-        {
-          paths: [
-            {
-              name: 'ws',
-              message: "Only '@sheepdog/host-codex' is permitted to import 'ws' (Spec 005 §5.2 / Spec 006 §2.2).",
             },
           ],
         },

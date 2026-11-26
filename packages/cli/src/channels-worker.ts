@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import {
+  ActionCallbackRouter,
   ChannelInboundSpool,
   ChannelRegistry,
   OutboxDispatcher,
@@ -221,6 +222,30 @@ async function main(): Promise<void> {
 
         const spoolRef = spool;
         const dispatcherRef = dispatcher;
+        const actionRouter = new ActionCallbackRouter({
+          client,
+          registry,
+          shadowMode: cfg.shadowMode,
+        });
+        const drainOptions = {
+          spool: spoolRef,
+          client,
+          onActionCallback: async (
+            ev: Parameters<ActionCallbackRouter['handleCallback']>[0],
+          ) => {
+            await actionRouter.handleCallback(ev, rootAc.signal);
+            dispatcherRef.triggerNow();
+            webServer?.notifyChange('action');
+          },
+          onAudienceChanged: async (channelId: string) => {
+            await registry.refreshAudience(channelId, client, rootAc.signal);
+          },
+          onDeadLetter: (spoolId: number, reason: string) => {
+            process.stderr.write(
+              `${JSON.stringify({ level: 'warn', event: 'spool_dead_letter', spoolId, reason })}\n`,
+            );
+          },
+        };
         const backend: WebWorkbenchBackend = {
           async getState() {
             const [stateRes, inspectRes, healthRes] = await Promise.all([
@@ -311,7 +336,7 @@ async function main(): Promise<void> {
               sentAt: Date.now(),
               body,
             });
-            await drainSpoolBatch({ spool: spoolRef, client });
+            await drainSpoolBatch(drainOptions);
             return { ok: true, sourceId };
           },
         };
@@ -326,7 +351,11 @@ async function main(): Promise<void> {
 
         spoolDrainTimer = setInterval(() => {
           if (rootAc.signal.aborted || spool === null) return;
-          void drainSpoolBatch({ spool, client }).catch(() => undefined);
+          void drainSpoolBatch(drainOptions).catch((err: unknown) => {
+            process.stderr.write(
+              `${JSON.stringify({ level: 'warn', event: 'spool_drain_error', error: redactor.redactError(err) })}\n`,
+            );
+          });
         }, 500);
         spoolDrainTimer.unref();
 
