@@ -131,26 +131,28 @@ async function startMockSlackServer(): Promise<{
   let port = 0;
   let tsCounter = 100;
 
-  const readJsonBody = (req: IncomingMessage): Promise<Record<string, unknown>> =>
+  const readRawBody = (req: IncomingMessage): Promise<string> =>
     new Promise((resolveBody) => {
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
-      req.on('end', () => {
-        try {
-          const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          resolveBody(
-            parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {},
-          );
-        } catch {
-          resolveBody({});
-        }
-      });
+      req.on('end', () => resolveBody(Buffer.concat(chunks).toString('utf8')));
     });
+
+  const parseJsonBody = (raw: string): Record<string, unknown> => {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  };
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
       const urlPath = (req.url ?? '').split('?')[0] ?? '';
-      const body = await readJsonBody(req);
+      const contentType = (req.headers['content-type'] ?? '').toLowerCase();
+      const rawBody = await readRawBody(req);
+      const body = parseJsonBody(rawBody);
       const reply = (status: number, obj: Record<string, unknown>): void => {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(obj));
@@ -191,7 +193,13 @@ async function startMockSlackServer(): Promise<{
         return;
       }
       if (urlPath === '/api/conversations.info') {
-        const ch = typeof body.channel === 'string' ? body.channel : '';
+        // Real slack.com ignores JSON bodies on conversations.info and requires form-urlencoded or query params!
+        if (!contentType.startsWith('application/x-www-form-urlencoded')) {
+          reply(200, { ok: false, error: 'channel_not_found' });
+          return;
+        }
+        const form = new URLSearchParams(rawBody);
+        const ch = form.get('channel') ?? '';
         if (ch === 'CEXT001') {
           reply(200, {
             ok: true,
@@ -231,6 +239,15 @@ async function startMockSlackServer(): Promise<{
         return;
       }
       if (urlPath === '/api/conversations.members') {
+        if (!contentType.startsWith('application/x-www-form-urlencoded')) {
+          reply(200, { ok: false, error: 'channel_not_found' });
+          return;
+        }
+        const form = new URLSearchParams(rawBody);
+        if (!form.get('channel')) {
+          reply(200, { ok: false, error: 'channel_not_found' });
+          return;
+        }
         reply(200, { ok: true, members: ['U1', 'U2', 'U3', 'U4'] });
         return;
       }

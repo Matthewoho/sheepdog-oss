@@ -165,6 +165,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
     body: Record<string, unknown>,
     token: string,
     signal?: AbortSignal,
+    encoding: 'json' | 'form' = 'json',
   ): Promise<{ readonly httpStatus: number; readonly retryAfterMs?: number; readonly data: object }> {
     const reqAc = new AbortController();
     const timer = setTimeout(() => reqAc.abort(), requestTimeoutMs);
@@ -178,13 +179,31 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
     }
 
     try {
+      let reqBody: string;
+      let contentType: string;
+      if (encoding === 'form') {
+        const params = new URLSearchParams();
+        for (const [k, v] of Object.entries(body)) {
+          if (typeof v === 'string') {
+            params.set(k, v);
+          } else if (typeof v === 'number' || typeof v === 'boolean') {
+            params.set(k, String(v));
+          }
+        }
+        reqBody = params.toString();
+        contentType = 'application/x-www-form-urlencoded; charset=utf-8';
+      } else {
+        reqBody = JSON.stringify(body);
+        contentType = 'application/json; charset=utf-8';
+      }
+
       const res = await fetch(`${apiBase}/${method}`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Type': contentType,
         },
-        body: JSON.stringify(body),
+        body: reqBody,
         signal: reqAc.signal,
       });
 
@@ -454,14 +473,17 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         return null;
       }
 
+      // Slack's read endpoints (`conversations.info`, `conversations.members`) require
+      // `application/x-www-form-urlencoded` (or GET query params); JSON bodies are ignored by real slack.com!
       const infoRes = await callSlackApi(
         'conversations.info',
         {
           channel: parsed.externalId,
-          include_num_members: true,
+          include_num_members: 'true',
         },
         options.botToken,
         signal,
+        'form',
       );
       if (getBool(infoRes.data, 'ok') !== true) {
         return null;
@@ -507,9 +529,10 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         try {
           const membersRes = await callSlackApi(
             'conversations.members',
-            { channel: parsed.externalId, limit: 1000 },
+            { channel: parsed.externalId, limit: '1000' },
             options.botToken,
             signal,
+            'form',
           );
           if (getBool(membersRes.data, 'ok') !== true) {
             return null;

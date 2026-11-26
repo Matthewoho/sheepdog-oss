@@ -142,14 +142,21 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
         const path = (req.url ?? '').split('?')[0] ?? '';
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { channel?: string };
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const ct = (req.headers['content-type'] ?? '').toLowerCase();
+        const body = (ct.startsWith('application/json') ? JSON.parse(raw || '{}') : {}) as { channel?: string };
         res.writeHead(200, { 'Content-Type': 'application/json' });
         if (path === '/api/conversations.info') {
+          if (!ct.startsWith('application/x-www-form-urlencoded')) {
+            res.end(JSON.stringify({ ok: false, error: 'channel_not_found' }));
+            return;
+          }
+          const ch = new URLSearchParams(raw).get('channel') ?? 'CGROUP02';
           res.end(
             JSON.stringify({
               ok: true,
               channel: {
-                id: body.channel ?? 'CGROUP02',
+                id: ch,
                 is_ext_shared: slackHasExt,
                 num_members: slackMemberCount,
               },
@@ -757,7 +764,9 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
         const path = (req.url ?? '').split('?')[0] ?? '';
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const ct = (req.headers['content-type'] ?? '').toLowerCase();
+        const body = (ct.startsWith('application/json') ? JSON.parse(raw || '{}') : {}) as {
           channel?: string;
           blocks?: unknown[];
           text?: string;
@@ -768,7 +777,11 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
           return;
         }
         if (path === '/api/conversations.info') {
-          const ch = body.channel ?? 'CLIVETEST1';
+          if (!ct.startsWith('application/x-www-form-urlencoded')) {
+            res.end(JSON.stringify({ ok: false, error: 'channel_not_found' }));
+            return;
+          }
+          const ch = new URLSearchParams(raw).get('channel') ?? 'CLIVETEST1';
           if (ch === 'DIMOWNER1') {
             res.end(JSON.stringify({ ok: true, channel: { id: ch, is_im: true, user: 'UOWNERLIVE1', is_ext_shared: false } }));
             return;

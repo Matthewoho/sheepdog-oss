@@ -114,20 +114,44 @@ async function resolveOwnerDmChannelId(envCfg, redactor) {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${envCfg.botToken}`,
-      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
     },
-    body: JSON.stringify({ users: envCfg.ownerUserId }),
+    body: new URLSearchParams({ users: envCfg.ownerUserId }).toString(),
   });
   const data = await res.json();
   const chId = data?.channel?.id;
   if (!data?.ok || typeof chId !== 'string' || !/^D[A-Z0-9]{4,32}$/.test(chId)) {
     const errCode = typeof data?.error === 'string' ? data.error : `http_${String(res.status)}`;
+    const extra = data?.needed ? ` (needed=${String(data.needed)}, provided=${String(data.provided ?? '')})` : '';
     throw new Error(
-      `Slack conversations.open failed for owner '${envCfg.ownerUserId}' (${redactor.redact(errCode)}). ` +
+      `Slack conversations.open failed for owner '${envCfg.ownerUserId}': ${redactor.redact(errCode)}${extra}. ` +
         'Ensure bot scope "im:write" is granted (see examples/slack-app-manifest.yaml) or pass SHEEPDOG2_SLACK_OWNER_DM_CHANNEL=D...',
     );
   }
   return chId;
+}
+
+async function diagnoseConversationsInfoFailure(envCfg, redactor) {
+  try {
+    const apiBase = (envCfg.apiBaseUrl ?? 'https://slack.com/api').replace(/\/+$/, '');
+    const res = await fetch(`${apiBase}/conversations.info`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${envCfg.botToken}`,
+        'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
+      },
+      body: new URLSearchParams({
+        channel: envCfg.externalChannelId,
+        include_num_members: 'true',
+      }).toString(),
+    });
+    const data = await res.json();
+    const errCode = typeof data?.error === 'string' ? data.error : `http_${String(res.status)}`;
+    const extra = data?.needed ? `, needed=${String(data.needed)}, provided=${String(data.provided ?? '')}` : '';
+    return `slack_error=${redactor.redact(errCode)}${extra}`;
+  } catch (err) {
+    return `network_error=${redactor.redact(err instanceof Error ? err.message : String(err))}`;
+  }
 }
 
 async function main() {
@@ -171,8 +195,10 @@ async function main() {
   }
   const audience = await preflightPlugin.fetchAudience(envCfg.canonicalChannelId);
   if (audience === null) {
+    const diag = await diagnoseConversationsInfoFailure(envCfg, redactor);
     throw new Error(
-      `Slack conversations.info failed for ${envCfg.canonicalChannelId}. Check bot scopes (channels:read / groups:read / im:read) and invite the bot to the channel (/invite @Sheepdog).`,
+      `Slack conversations.info failed for ${envCfg.canonicalChannelId} (${diag}). ` +
+        'If this is a private channel, invite the bot first (/invite @Sheepdog). If missing_scope, reinstall the app after updating scopes.',
     );
   }
   const ownerDmId = await resolveOwnerDmChannelId(envCfg, redactor);
