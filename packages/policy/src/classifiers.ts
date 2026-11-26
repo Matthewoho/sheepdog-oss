@@ -141,19 +141,31 @@ function checkUniversalSelfProtection(
     }
   }
 
-  // Defense-in-depth (Spec 006 §1.1): block managed-agent shell calls invoking sd2/sd2d directly
+  // Defense-in-depth (Spec 006 §1.1): block managed-agent shell calls invoking sd2/sd2d in command position only
+  // (avoids false positives on paths like `cd ~/code/sd2 && ls`).
   if (call.tool === 'shell') {
-    const tokens = call.command.trim().split(/[\s;|&()]+/);
-    for (const tok of tokens) {
-      const base = tok.split('/').pop() ?? '';
-      if (base === 'sd2' || base === 'sd2d') {
-        diagnostics.push({
-          code: 'self_protection_hit',
-          message: `Shell invocation of '${base}' blocked by self-protection defense-in-depth`,
-        });
-        hit = true;
+    const segments = call.command.split(/[;|&()\n]+/);
+    for (const seg of segments) {
+      const words = seg.trim().split(/\s+/).filter((w) => w.length > 0);
+      let idx = 0;
+      while (idx < words.length) {
+        const w = words[idx] ?? '';
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || w === 'env' || w === 'command' || w === 'exec') {
+          idx += 1;
+          continue;
+        }
+        const cleaned = w.replace(/['"]/g, '');
+        const base = cleaned.split('/').pop() ?? '';
+        if (base === 'sd2' || base === 'sd2d') {
+          diagnostics.push({
+            code: 'self_protection_hit',
+            message: `Shell invocation of '${base}' blocked by self-protection defense-in-depth`,
+          });
+          hit = true;
+        }
         break;
       }
+      if (hit) break;
     }
   }
 

@@ -1,0 +1,362 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import type { ChannelAudienceKind, ChannelInboundEvent, ChannelInboundSink } from '@sheepdog/channel';
+
+export const SLACK_SIGNATURE_TOLERANCE_SEC = 300;
+
+export interface VerifySlackSignatureInput {
+  readonly signingSecret: string;
+  readonly timestampHeader: string | undefined;
+  readonly signatureHeader: string | undefined;
+  /** Raw request bytes as received on the wire (NEVER JSON.stringify of a parsed object). */
+  readonly rawBody: Buffer | Uint8Array | string;
+  readonly nowSec?: number;
+  readonly toleranceSec?: number;
+}
+
+export type VerifySlackSignatureResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * Verifies Slack Events API / Interactivity HTTP signatures (`X-Slack-Signature`).
+ * - Computes HMAC-SHA256 strictly over raw bytes (`v0:<ts>:<rawBody>`).
+ * - Uses positive acceptance timestamp validation so `NaN`, non-digit strings, and stale
+ *   timestamps are always rejected (Spec 006 §3.7 / M14).
+ * - Checks buffer byte lengths before calling `timingSafeEqual`.
+ */
+export function verifySlackSignature(input: VerifySlackSignatureInput): VerifySlackSignatureResult {
+  if (input.signingSecret.length === 0) {
+    return { ok: false, reason: 'missing_signing_secret' };
+  }
+  const tsHeader = input.timestampHeader;
+  if (tsHeader === undefined || !/^\d{1,16}$/.test(tsHeader)) {
+    return { ok: false, reason: 'invalid_timestamp' };
+  }
+  const ts = Number(tsHeader);
+  const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
+  const toleranceSec = input.toleranceSec ?? SLACK_SIGNATURE_TOLERANCE_SEC;
+  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > toleranceSec) {
+    return { ok: false, reason: 'timestamp_out_of_window' };
+  }
+
+  const sigHeader = input.signatureHeader;
+  if (sigHeader === undefined || !sigHeader.startsWith('v0=')) {
+    return { ok: false, reason: 'invalid_signature_format' };
+  }
+
+  const rawBuf = Buffer.isBuffer(input.rawBody)
+    ? input.rawBody
+    : typeof input.rawBody === 'string'
+      ? Buffer.from(input.rawBody, 'utf8')
+      : Buffer.from(input.rawBody.buffer, input.rawBody.byteOffset, input.rawBody.byteLength);
+
+  const prefixBuf = Buffer.from(`v0:${tsHeader}:`, 'utf8');
+  const hmac = createHmac('sha256', input.signingSecret);
+  hmac.update(prefixBuf);
+  hmac.update(rawBuf);
+  const expected = `v0=${hmac.digest('hex')}`;
+
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const actualBuf = Buffer.from(sigHeader, 'utf8');
+  if (expectedBuf.length !== actualBuf.length) {
+    return { ok: false, reason: 'signature_length_mismatch' };
+  }
+  if (!timingSafeEqual(expectedBuf, actualBuf)) {
+    return { ok: false, reason: 'signature_mismatch' };
+  }
+  return { ok: true };
+}
+
+function getRecord(val: unknown): object | null {
+  return val !== null && typeof val === 'object' && !Array.isArray(val) ? val : null;
+}
+
+function getString(obj: object | null, key: string): string | undefined {
+  if (obj === null || !Object.hasOwn(obj, key)) return undefined;
+  const v: unknown = Reflect.get(obj, key);
+  return typeof v === 'string' ? v : undefined;
+}
+
+function parseSlackTsToMs(ts: string | undefined, fallbackMs: number): number {
+  if (ts === undefined) return fallbackMs;
+  const sec = Number(ts);
+  if (!Number.isFinite(sec) || sec <= 0) return fallbackMs;
+  return Math.floor(sec * 1000);
+}
+
+function inferSlackChannelKind(channelType: string | undefined, channelId: string): ChannelAudienceKind {
+  if (channelType === 'im' || channelId.startsWith('D')) {
+    return 'dm';
+  }
+  return 'group';
+}
+
+function isSelfMessage(
+  msgObj: object,
+  selfBotId: string | undefined,
+  selfUserId: string | undefined,
+): boolean {
+  const botId = getString(msgObj, 'bot_id');
+  const userId = getString(msgObj, 'user');
+  if (selfBotId !== undefined && botId !== undefined && botId === selfBotId) {
+    return true;
+  }
+  if (selfUserId !== undefined && userId !== undefined && userId === selfUserId) {
+    return true;
+  }
+  return false;
+}
+
+export interface NormalizeSlackEventContext {
+  readonly selfBotId?: string;
+  readonly selfUserId?: string;
+  readonly now?: number;
+}
+
+/**
+ * Normalizes a Slack Events API `event` object into zero or one canonical `ChannelInboundEvent`.
+ * Handles `message`, `message_changed` (with nested self-loop guard & unfurl/no-change filtering),
+ * `message_deleted`, and membership/sharing audience changes.
+ */
+export function normalizeSlackEvent(
+  eventObj: unknown,
+  ctx: NormalizeSlackEventContext = {},
+): ChannelInboundEvent | null {
+  const ev = getRecord(eventObj);
+  if (ev === null) return null;
+
+  const evType = getString(ev, 'type');
+  const now = ctx.now ?? Date.now();
+
+  if (
+    evType === 'member_joined_channel' ||
+    evType === 'member_left_channel' ||
+    evType === 'channel_shared' ||
+    evType === 'channel_unshared'
+  ) {
+    const ch = getString(ev, 'channel');
+    if (ch === undefined || !/^[CDG][A-Z0-9]{4,32}$/.test(ch)) return null;
+    return {
+      type: 'audience_changed',
+      platform: 'slack',
+      channelId: `slack:${ch}`,
+      observedAt: parseSlackTsToMs(getString(ev, 'event_ts'), now),
+    };
+  }
+
+  if (evType !== 'message') {
+    return null;
+  }
+
+  const ch = getString(ev, 'channel');
+  if (ch === undefined || !/^[CDG][A-Z0-9]{4,32}$/.test(ch)) {
+    return null;
+  }
+  const canonicalChannelId = `slack:${ch}`;
+  const channelKind = inferSlackChannelKind(getString(ev, 'channel_type'), ch);
+  const subtype = getString(ev, 'subtype');
+
+  if (subtype === 'message_changed') {
+    const nestedMsg = getRecord(Reflect.get(ev, 'message'));
+    const prevMsg = getRecord(Reflect.get(ev, 'previous_message'));
+    if (nestedMsg === null) return null;
+
+    // Self-loop guard: own `chat.update` triggers `message_changed` with nested bot_id/user!
+    if (isSelfMessage(nestedMsg, ctx.selfBotId, ctx.selfUserId)) {
+      return null;
+    }
+
+    const nextText = getString(nestedMsg, 'text') ?? '';
+    const prevText = getString(prevMsg, 'text');
+    // Ignore Slack link-unfurl / metadata-only message_changed events where text did not change.
+    if (prevText !== undefined && prevText === nextText) {
+      return null;
+    }
+
+    const sourceId = getString(nestedMsg, 'ts');
+    if (sourceId === undefined) return null;
+    const senderRef = getString(nestedMsg, 'user') ?? getString(nestedMsg, 'bot_id') ?? 'unknown';
+
+    return {
+      type: 'message_revise',
+      platform: 'slack',
+      sourceId,
+      channelId: canonicalChannelId,
+      channelKind,
+      senderRef,
+      isSelfBot: false,
+      revisedAt: parseSlackTsToMs(getString(ev, 'ts') ?? getString(ev, 'event_ts'), now),
+      body: nextText,
+    };
+  }
+
+  if (subtype === 'message_deleted') {
+    const prevMsg = getRecord(Reflect.get(ev, 'previous_message'));
+    const deletedTs = getString(ev, 'deleted_ts') ?? getString(prevMsg, 'ts');
+    if (deletedTs === undefined) return null;
+    return {
+      type: 'message_redact',
+      platform: 'slack',
+      sourceId: deletedTs,
+      channelId: canonicalChannelId,
+      redactedAt: parseSlackTsToMs(getString(ev, 'ts') ?? getString(ev, 'event_ts'), now),
+      reason: 'source_deleted',
+    };
+  }
+
+  if (subtype !== undefined && subtype !== 'thread_broadcast' && subtype !== 'file_share') {
+    // Ignore join/leave/channel_topic/bot_message noise unless regular message
+    return null;
+  }
+
+  const ts = getString(ev, 'ts');
+  const text = getString(ev, 'text');
+  if (ts === undefined || text === undefined) return null;
+
+  const selfBot = isSelfMessage(ev, ctx.selfBotId, ctx.selfUserId);
+  const botId = getString(ev, 'bot_id');
+  const userId = getString(ev, 'user');
+  const senderRef = userId ?? botId ?? 'unknown';
+  const senderKind = botId !== undefined ? 'bot' : userId !== undefined ? 'human' : 'unknown';
+  const threadTs = getString(ev, 'thread_ts');
+
+  return {
+    type: 'message_upsert',
+    platform: 'slack',
+    sourceId: ts,
+    channelId: canonicalChannelId,
+    channelKind,
+    senderRef,
+    senderKind,
+    isSelfBot: selfBot,
+    sentAt: parseSlackTsToMs(ts, now),
+    body: text,
+    ...(threadTs !== undefined && threadTs !== ts ? { threadExternalId: threadTs } : {}),
+  };
+}
+
+/**
+ * Normalizes a Slack `block_actions` interactive payload into `ChannelInboundEvent[]`.
+ */
+export function normalizeSlackBlockActions(
+  payloadObj: unknown,
+  now: number = Date.now(),
+): readonly ChannelInboundEvent[] {
+  const payload = getRecord(payloadObj);
+  if (payload === null || getString(payload, 'type') !== 'block_actions') {
+    return [];
+  }
+  const userObj = getRecord(Reflect.get(payload, 'user'));
+  const channelObj = getRecord(Reflect.get(payload, 'channel'));
+  const messageObj = getRecord(Reflect.get(payload, 'message'));
+  const containerObj = getRecord(Reflect.get(payload, 'container'));
+
+  const senderRef = getString(userObj, 'id');
+  const externalChannelId = getString(channelObj, 'id') ?? getString(containerObj, 'channel_id');
+  const externalMessageId = getString(messageObj, 'ts') ?? getString(containerObj, 'message_ts');
+  const actionsRaw: unknown = Reflect.get(payload, 'actions');
+
+  if (
+    senderRef === undefined ||
+    externalChannelId === undefined ||
+    externalMessageId === undefined ||
+    !Array.isArray(actionsRaw)
+  ) {
+    return [];
+  }
+
+  const out: ChannelInboundEvent[] = [];
+  for (const act of actionsRaw) {
+    const actObj = getRecord(act);
+    if (actObj === null) continue;
+    const tokenId = getString(actObj, 'value');
+    const actionTs = getString(actObj, 'action_ts') ?? getString(payload, 'trigger_id') ?? String(now);
+    const actionId = getString(actObj, 'action_id') ?? 'sd_act';
+    if (tokenId === undefined || tokenId.length === 0) continue;
+    out.push({
+      type: 'action_callback',
+      platform: 'slack',
+      callbackId: `${actionId}:${actionTs}`,
+      tokenId,
+      senderSource: 'slack',
+      senderRef,
+      externalChannelId,
+      externalMessageId,
+      clickedAt: parseSlackTsToMs(getString(actObj, 'action_ts'), now),
+    });
+  }
+  return out;
+}
+
+export interface HandleSlackEventsApiInput {
+  readonly signingSecret: string;
+  readonly timestampHeader: string | undefined;
+  readonly signatureHeader: string | undefined;
+  readonly rawBody: Buffer | Uint8Array;
+  readonly nowSec?: number;
+  readonly selfBotId?: string;
+  readonly selfUserId?: string;
+  readonly sink: ChannelInboundSink;
+}
+
+/**
+ * Verifies and processes an inbound Slack Events API HTTP request.
+ * Awaits durable `sink.onEvent(...)` before returning HTTP 200.
+ */
+export async function handleSlackEventsApiRequest(
+  input: HandleSlackEventsApiInput,
+): Promise<{ readonly status: number; readonly body: string }> {
+  const sigCheck = verifySlackSignature({
+    signingSecret: input.signingSecret,
+    timestampHeader: input.timestampHeader,
+    signatureHeader: input.signatureHeader,
+    rawBody: input.rawBody,
+    ...(input.nowSec !== undefined ? { nowSec: input.nowSec } : {}),
+  });
+  if (!sigCheck.ok) {
+    return {
+      status: 401,
+      body: JSON.stringify({ ok: false, error: sigCheck.reason }),
+    };
+  }
+
+  const rawText = Buffer.from(
+    input.rawBody.buffer,
+    input.rawBody.byteOffset,
+    input.rawBody.byteLength,
+  ).toString('utf8');
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { status: 400, body: JSON.stringify({ ok: false, error: 'invalid_json' }) };
+  }
+
+  const bodyObj = getRecord(parsed);
+  if (bodyObj === null) {
+    return { status: 400, body: JSON.stringify({ ok: false, error: 'invalid_payload' }) };
+  }
+
+  const reqType = getString(bodyObj, 'type');
+  if (reqType === 'url_verification') {
+    const challenge = getString(bodyObj, 'challenge');
+    if (challenge === undefined) {
+      return { status: 400, body: JSON.stringify({ ok: false, error: 'missing_challenge' }) };
+    }
+    return { status: 200, body: JSON.stringify({ challenge }) };
+  }
+
+  if (reqType === 'event_callback') {
+    const normalized = normalizeSlackEvent(Reflect.get(bodyObj, 'event'), {
+      ...(input.selfBotId !== undefined ? { selfBotId: input.selfBotId } : {}),
+      ...(input.selfUserId !== undefined ? { selfUserId: input.selfUserId } : {}),
+    });
+    if (normalized !== null) {
+      await input.sink.onEvent(normalized);
+    }
+    return { status: 200, body: JSON.stringify({ ok: true }) };
+  }
+
+  return { status: 200, body: JSON.stringify({ ok: true, ignored: true }) };
+}

@@ -185,6 +185,12 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       res.end(APP_JS);
       return;
     }
+    if (method === 'GET' && urlPath === '/favicon.ico') {
+      setSecurityHeaders(res);
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
 
     // One-time redeem code exchange -> sessionStorage Bearer token (ZERO cookies!)
     if (method === 'POST' && urlPath === '/api/auth/redeem') {

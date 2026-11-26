@@ -22,6 +22,9 @@
   },
   "dependencies": {
     "@sheepdog/channel": "workspace:*",
+    "@sheepdog/channel-lark": "workspace:*",
+    "@sheepdog/channel-slack": "workspace:*",
+    "@sheepdog/channel-telegram": "workspace:*",
     "@sheepdog/channel-web": "workspace:*",
     "@sheepdog/client": "workspace:*",
     "@sheepdog/daemon": "workspace:*",

@@ -30,18 +30,29 @@ describe('ESLint flat-config architectural guards (P1-1 regression)', () => {
       );
     }
 
-    // Channel plugin MUST reject @sheepdog/daemon AND ws
-    const [webDaemonRes] = await eslint.lintText(
-      "import { startDaemon } from '@sheepdog/daemon';\nexport const s = startDaemon;\n",
-      { filePath: resolve(REPO_ROOT, 'packages/channel-web/src/index.ts') },
-    );
-    expect((webDaemonRes?.messages ?? []).map((m) => m.ruleId)).toContain('no-restricted-imports');
+    // Channel plugins (web, slack, telegram, lark) MUST reject @sheepdog/daemon, @sheepdog/kernel, AND ws
+    for (const rel of [
+      'packages/channel-web/src/index.ts',
+      'packages/channel-slack/src/index.ts',
+      'packages/channel-telegram/src/index.ts',
+      'packages/channel-lark/src/index.ts',
+    ]) {
+      const [daemonRes] = await eslint.lintText(
+        "import { startDaemon } from '@sheepdog/daemon';\nexport const s = startDaemon;\n",
+        { filePath: resolve(REPO_ROOT, rel) },
+      );
+      expect((daemonRes?.messages ?? []).map((m) => m.ruleId), `${rel} must ban daemon`).toContain(
+        'no-restricted-imports',
+      );
 
-    const [webWsRes] = await eslint.lintText(
-      "import WebSocket from 'ws';\nexport const w = WebSocket;\n",
-      { filePath: resolve(REPO_ROOT, 'packages/channel-web/src/index.ts') },
-    );
-    expect((webWsRes?.messages ?? []).map((m) => m.ruleId)).toContain('no-restricted-imports');
+      const [wsRes] = await eslint.lintText(
+        "import WebSocket from 'ws';\nexport const w = WebSocket;\n",
+        { filePath: resolve(REPO_ROOT, rel) },
+      );
+      expect((wsRes?.messages ?? []).map((m) => m.ruleId), `${rel} must ban ws`).toContain(
+        'no-restricted-imports',
+      );
+    }
 
     // CLI MUST reject ws
     const [cliWsRes] = await eslint.lintText(

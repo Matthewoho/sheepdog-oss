@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { buildScrubbedDaemonEnv } from './config.js';
+import { buildScrubbedDaemonEnv, type CliConfig } from './config.js';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -29,6 +29,7 @@ export interface SupervisorOptions {
   readonly webPort: number;
   readonly approvalChannelIds: readonly string[];
   readonly enableExternalInbound: boolean;
+  readonly channelsConfig?: CliConfig['channels'];
 }
 
 export interface SupervisedRuntimeHandle {
@@ -39,6 +40,8 @@ export interface SupervisedRuntimeHandle {
   readonly webUrl: string | null;
   readonly bootstrapUrl: string | null;
   readonly webPort: number | null;
+  /** Resolves with non-zero exit code if either supervised child crashes unexpectedly. */
+  readonly unexpectedExit: Promise<number>;
   stop(): Promise<void>;
 }
 
@@ -191,6 +194,7 @@ export async function startSupervisedRuntime(
         webEnabled: options.webEnabled,
         webPort: options.webPort,
         enableExternalInbound: options.enableExternalInbound,
+        channelsConfig: options.channelsConfig ?? {},
       })}\n`,
     );
     const chReady = await waitForReadyLine(channelsChild, 'sd2-channels');
@@ -201,6 +205,11 @@ export async function startSupervisedRuntime(
     const webPort = typeof chReady.webPort === 'number' ? chReady.webPort : null;
 
     let stopped = false;
+    let resolveUnexpected: ((code: number) => void) | null = null;
+    const unexpectedExit = new Promise<number>((res) => {
+      resolveUnexpected = res;
+    });
+
     const stopAll = async (): Promise<void> => {
       if (stopped) return;
       stopped = true;
@@ -211,17 +220,16 @@ export async function startSupervisedRuntime(
       await stopChildOrderly(daemonChild);
     };
 
-    // Crash supervision: if either child exits unexpectedly, cleanly stop the sibling!
-    daemonChild.once('exit', () => {
+    // Crash supervision: if either child exits unexpectedly, cleanly stop sibling & resolve unexpectedExit!
+    const handleChildCrash = (): void => {
       if (!stopped) {
-        void stopAll();
+        void stopAll().finally(() => {
+          resolveUnexpected?.(1);
+        });
       }
-    });
-    channelsChild.once('exit', () => {
-      if (!stopped) {
-        void stopAll();
-      }
-    });
+    };
+    daemonChild.once('exit', handleChildCrash);
+    channelsChild.once('exit', handleChildCrash);
 
     return {
       daemonPid: daemonChild.pid ?? -1,
@@ -231,6 +239,7 @@ export async function startSupervisedRuntime(
       webUrl,
       bootstrapUrl,
       webPort,
+      unexpectedExit,
       stop: stopAll,
     };
   } catch (err) {

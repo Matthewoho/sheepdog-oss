@@ -248,15 +248,38 @@ export class ChannelInboundSpool {
           created_at INTEGER NOT NULL,
           ingested_at INTEGER,
           dead_lettered_at INTEGER,
-          dead_letter_reason TEXT
+          dead_letter_reason TEXT,
+          attempts INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_inbound_spool_pending ON inbound_spool(ingested_at, dead_lettered_at, spool_id);
         CREATE TABLE IF NOT EXISTS channel_cursors (
           cursor_key TEXT PRIMARY KEY,
           cursor_value TEXT NOT NULL,
           updated_at INTEGER NOT NULL
         );
       `);
+      // Backfill columns cleanly if opening an older spool database
+      const cols = this.db.prepare(`PRAGMA table_info(inbound_spool)`).all();
+      const colNames = new Set<string>();
+      for (const r of cols) {
+        if (r !== null && typeof r === 'object') {
+          const nameVal: unknown = Reflect.get(r, 'name');
+          if (typeof nameVal === 'string') {
+            colNames.add(nameVal);
+          }
+        }
+      }
+      if (!colNames.has('dead_lettered_at')) {
+        this.db.exec(`ALTER TABLE inbound_spool ADD COLUMN dead_lettered_at INTEGER`);
+      }
+      if (!colNames.has('dead_letter_reason')) {
+        this.db.exec(`ALTER TABLE inbound_spool ADD COLUMN dead_letter_reason TEXT`);
+      }
+      if (!colNames.has('attempts')) {
+        this.db.exec(`ALTER TABLE inbound_spool ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`);
+      }
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_inbound_spool_pending ON inbound_spool(ingested_at, dead_lettered_at, spool_id)`,
+      );
       chmodSync(this.dbPath, 0o600);
     } catch (err) {
       this.releaseLock?.();
@@ -354,6 +377,20 @@ export class ChannelInboundSpool {
         `UPDATE inbound_spool SET dead_lettered_at = ?, dead_letter_reason = ? WHERE spool_id = ?`,
       )
       .run(now, reason.slice(0, 1000), spoolId);
+  }
+
+  incrementAttempts(spoolId: number): number {
+    this.db
+      .prepare(`UPDATE inbound_spool SET attempts = attempts + 1 WHERE spool_id = ?`)
+      .run(spoolId);
+    const row = this.db
+      .prepare(`SELECT attempts FROM inbound_spool WHERE spool_id = ?`)
+      .get(spoolId);
+    if (row !== undefined && typeof row === 'object' && row !== null && Object.hasOwn(row, 'attempts')) {
+      const n: unknown = Reflect.get(row, 'attempts');
+      if (typeof n === 'number') return n;
+    }
+    return 1;
   }
 
   getCursor(key: string): string | null {
@@ -641,11 +678,15 @@ export async function drainSpoolBatch(options: {
   ) => Promise<void>;
   readonly onAudienceChanged?: (channelId: string) => Promise<void>;
   readonly onDeadLetter?: (spoolId: number, reason: string) => void;
+  readonly maxHandlerAttempts?: number;
   readonly limit?: number;
   readonly now?: () => number;
 }): Promise<number> {
   const rows = options.spool.pollPending(options.limit ?? 50);
   const clock = options.now ?? (() => Date.now());
+  const maxHandlerAttempts = options.maxHandlerAttempts ?? 5;
+  // Ordering guard: if an upsert returns { unknown: true }, skip any later revise/redact for the same signalId in this batch!
+  const uncertainSignals = new Set<string>();
   let processed = 0;
 
   for (const row of rows) {
@@ -685,7 +726,8 @@ export async function drainSpoolBatch(options: {
         prepared.body,
       );
       if ('unknown' in res && res.unknown) {
-        // Uncertain outcome: leave pending for deterministic idempotent retry!
+        // Uncertain outcome: leave pending AND prevent same-batch revise/redact from racing ahead!
+        uncertainSignals.add(signalId);
         continue;
       }
       if ('outcome' in res && res.outcome === 'accepted') {
@@ -709,6 +751,9 @@ export async function drainSpoolBatch(options: {
         continue;
       }
       const signalId = makeSignalId(ev.platform, ev.sourceId);
+      if (uncertainSignals.has(signalId)) {
+        continue;
+      }
       let currentRev = 1;
       let currentHash = '';
       let exists = false;
@@ -779,6 +824,9 @@ export async function drainSpoolBatch(options: {
 
     if (ev.type === 'message_redact') {
       const signalId = makeSignalId(ev.platform, ev.sourceId);
+      if (uncertainSignals.has(signalId)) {
+        continue;
+      }
       let currentRev: number | null = null;
       let alreadyDone = false;
       try {
@@ -833,9 +881,20 @@ export async function drainSpoolBatch(options: {
           `Cannot drain action_callback '${ev.callbackId}': onActionCallback handler is required`,
         );
       }
-      await options.onActionCallback(ev);
-      options.spool.markIngested(row.spoolId, clock());
-      processed += 1;
+      try {
+        await options.onActionCallback(ev);
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+      } catch (err) {
+        const tries = options.spool.incrementAttempts(row.spoolId);
+        if (tries >= maxHandlerAttempts) {
+          const reason = `action_callback_failed(${String(tries)}): ${err instanceof Error ? err.message : String(err)}`;
+          options.spool.markDeadLetter(row.spoolId, reason, clock());
+          options.onDeadLetter?.(row.spoolId, reason);
+        } else {
+          throw err;
+        }
+      }
       continue;
     }
 
@@ -845,9 +904,20 @@ export async function drainSpoolBatch(options: {
           `Cannot drain audience_changed '${ev.channelId}': onAudienceChanged handler is required`,
         );
       }
-      await options.onAudienceChanged(ev.channelId);
-      options.spool.markIngested(row.spoolId, clock());
-      processed += 1;
+      try {
+        await options.onAudienceChanged(ev.channelId);
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+      } catch (err) {
+        const tries = options.spool.incrementAttempts(row.spoolId);
+        if (tries >= maxHandlerAttempts) {
+          const reason = `audience_changed_failed(${String(tries)}): ${err instanceof Error ? err.message : String(err)}`;
+          options.spool.markDeadLetter(row.spoolId, reason, clock());
+          options.onDeadLetter?.(row.spoolId, reason);
+        } else {
+          throw err;
+        }
+      }
     }
   }
 

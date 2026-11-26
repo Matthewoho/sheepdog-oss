@@ -1,13 +1,19 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import type { ChannelInboundSink, ChannelPlatform, ChannelPlugin } from '@sheepdog/channel';
 import {
   ActionCallbackRouter,
   ChannelInboundSpool,
   ChannelRegistry,
   OutboxDispatcher,
   SecretRedactor,
+  createShadowBlockedPlugin,
   drainSpoolBatch,
 } from '@sheepdog/channel/runtime';
+import { LARK_CAPABILITIES, createLarkChannelPlugin } from '@sheepdog/channel-lark';
+import { SLACK_CAPABILITIES, createSlackChannelPlugin } from '@sheepdog/channel-slack';
+import { TELEGRAM_CAPABILITIES, createTelegramChannelPlugin } from '@sheepdog/channel-telegram';
 import {
   createWebChannelPlugin,
   startWebServer,
@@ -17,6 +23,7 @@ import {
   type WebWorkbenchBackend,
 } from '@sheepdog/channel-web';
 import { SheepdogClient } from '@sheepdog/client';
+import { CliConfigSchema, type CliConfig } from './config.js';
 
 interface ChannelsWorkerBootstrap {
   readonly dataDir: string;
@@ -26,6 +33,7 @@ interface ChannelsWorkerBootstrap {
   readonly webEnabled: boolean;
   readonly webPort: number;
   readonly enableExternalInbound: boolean;
+  readonly channelsConfig: CliConfig['channels'];
 }
 
 function parseBootstrap(raw: string): ChannelsWorkerBootstrap {
@@ -40,6 +48,7 @@ function parseBootstrap(raw: string): ChannelsWorkerBootstrap {
   const webEnabled: unknown = Reflect.get(parsed, 'webEnabled');
   const webPort: unknown = Reflect.get(parsed, 'webPort');
   const enableExternalInbound: unknown = Reflect.get(parsed, 'enableExternalInbound');
+  const rawChannels: unknown = Reflect.get(parsed, 'channelsConfig');
 
   if (
     typeof dataDir !== 'string' ||
@@ -52,6 +61,8 @@ function parseBootstrap(raw: string): ChannelsWorkerBootstrap {
   ) {
     throw new Error('Missing required fields in channels worker bootstrap');
   }
+
+  const parsedCfg = CliConfigSchema.shape.channels.parse(rawChannels ?? {});
   return {
     dataDir,
     channelToken,
@@ -60,7 +71,19 @@ function parseBootstrap(raw: string): ChannelsWorkerBootstrap {
     webEnabled,
     webPort,
     enableExternalInbound,
+    channelsConfig: parsedCfg,
   };
+}
+
+function resolveEnvRef(ref: string | undefined, redactor: SecretRedactor): string | undefined {
+  if (ref === undefined || !ref.startsWith('env:')) return undefined;
+  const varName = ref.slice(4);
+  const val = process.env[varName];
+  if (val !== undefined && val.length > 0) {
+    redactor.register(val);
+    return val;
+  }
+  return undefined;
 }
 
 function extractBodyText(payloadJson: string): string {
@@ -131,13 +154,17 @@ function extractItemsFromKernelState(rawState: unknown): readonly WebItemSummary
  * Isolated `sd2-channels` worker child process (Process #2 in two-process supervision).
  * - Holds ONLY the least-privilege `system:channel` token received via stdin (NEVER argv).
  * - Never opens `ledger.db` or `outbox.db` directly: Web workbench is 100% RPC-backed.
- * - Acquires exclusive lock on `channel-spool.db` and self-terminates cleanly on stdin EOF.
+ * - Under `--shadow`, external channels NEVER instantiate live outbound send transports
+ *   (replaced by `createShadowBlockedPlugin`), and external inbound stays OFF by default.
+ * - Acquires exclusive lock on `channel-spool.db` and self-terminates cleanly on stdin EOF
+ *   or on competing-consumer detection (Slack `num_connections > 1` / Telegram `409`/webhook).
  */
 async function main(): Promise<void> {
   const rootAc = new AbortController();
   let spool: ChannelInboundSpool | null = null;
   let dispatcher: OutboxDispatcher | null = null;
   let webServer: WebServerHandle | null = null;
+  const startedInboundPlugins: ChannelPlugin[] = [];
   let spoolDrainTimer: NodeJS.Timeout | null = null;
   let stopping = false;
 
@@ -150,7 +177,13 @@ async function main(): Promise<void> {
       spoolDrainTimer = null;
     }
     try {
-      // Stage 1: stop inbound / web server first so no new work enters
+      // Stage 1: stop all external inbound listeners & web server first so no new work enters
+      for (const plugin of startedInboundPlugins) {
+        if (plugin.stopInbound !== undefined) {
+          await plugin.stopInbound().catch(() => undefined);
+        }
+      }
+      startedInboundPlugins.length = 0;
       if (webServer !== null) {
         await webServer.stop();
         webServer = null;
@@ -205,6 +238,80 @@ async function main(): Promise<void> {
         });
         registry.register(webPlugin);
 
+        const externalInboundCandidates: ChannelPlugin[] = [];
+
+        // Register enabled external channels (Shadow mode uses non-networked blocked plugins!)
+        const slackCfg = cfg.channelsConfig.slack;
+        if (slackCfg?.enabled === true) {
+          if (cfg.shadowMode) {
+            registry.register(createShadowBlockedPlugin('slack', SLACK_CAPABILITIES));
+          } else {
+            const botToken = resolveEnvRef(slackCfg.botTokenRef, redactor);
+            const appToken = resolveEnvRef(slackCfg.appTokenRef, redactor);
+            const signingSecret = resolveEnvRef(slackCfg.signingSecretRef, redactor);
+            if (botToken !== undefined) {
+              const plugin = createSlackChannelPlugin({
+                botToken,
+                ...(appToken !== undefined ? { appToken } : {}),
+                ...(signingSecret !== undefined ? { signingSecret } : {}),
+                ...(slackCfg.apiBaseUrl !== undefined ? { apiBaseUrl: slackCfg.apiBaseUrl } : {}),
+                redactor,
+              });
+              registry.register(plugin);
+              if (cfg.enableExternalInbound && appToken !== undefined) {
+                externalInboundCandidates.push(plugin);
+              }
+            }
+          }
+        }
+
+        const tgCfg = cfg.channelsConfig.telegram;
+        if (tgCfg?.enabled === true) {
+          if (cfg.shadowMode) {
+            registry.register(createShadowBlockedPlugin('telegram', TELEGRAM_CAPABILITIES));
+          } else {
+            const botToken = resolveEnvRef(tgCfg.botTokenRef, redactor);
+            if (botToken !== undefined) {
+              const plugin = createTelegramChannelPlugin({
+                botToken,
+                ...(tgCfg.apiBaseUrl !== undefined ? { apiBaseUrl: tgCfg.apiBaseUrl } : {}),
+                offsetFilePath: join(cfg.dataDir, 'telegram.offset'),
+                redactor,
+              });
+              registry.register(plugin);
+              if (cfg.enableExternalInbound) {
+                externalInboundCandidates.push(plugin);
+              }
+            }
+          }
+        }
+
+        const larkCfg = cfg.channelsConfig.lark;
+        if (larkCfg?.enabled === true) {
+          if (cfg.shadowMode) {
+            registry.register(createShadowBlockedPlugin('lark', LARK_CAPABILITIES));
+          } else {
+            const appId = resolveEnvRef(larkCfg.appIdRef, redactor);
+            const appSecret = resolveEnvRef(larkCfg.appSecretRef, redactor);
+            const encryptKey = resolveEnvRef(larkCfg.encryptKeyRef, redactor);
+            const verificationToken = resolveEnvRef(larkCfg.verificationTokenRef, redactor);
+            if (appId !== undefined && appSecret !== undefined) {
+              const plugin = createLarkChannelPlugin({
+                appId,
+                appSecret,
+                ...(encryptKey !== undefined ? { encryptKey } : {}),
+                ...(verificationToken !== undefined ? { verificationToken } : {}),
+                ...(larkCfg.apiBaseUrl !== undefined ? { apiBaseUrl: larkCfg.apiBaseUrl } : {}),
+                redactor,
+              });
+              registry.register(plugin);
+              if (cfg.enableExternalInbound) {
+                externalInboundCandidates.push(plugin);
+              }
+            }
+          }
+        }
+
         dispatcher = new OutboxDispatcher({
           workerId: `sd2-channels:${String(process.pid)}`,
           client,
@@ -214,7 +321,7 @@ async function main(): Promise<void> {
           onDelivered: () => webServer?.notifyChange('outbox'),
           onShadowSuppressed: () => webServer?.notifyChange('outbox'),
           onError: (msg) => {
-            process.stderr.write(`${JSON.stringify({ level: 'error', msg })}\n`);
+            process.stderr.write(`${JSON.stringify({ level: 'error', msg: redactor.redact(msg) })}\n`);
           },
         });
 
@@ -246,6 +353,30 @@ async function main(): Promise<void> {
             );
           },
         };
+
+        const inboundSink: ChannelInboundSink = {
+          onEvent(ev): Promise<void> {
+            // Synchronous durable WAL+FULL commit BEFORE returning so callers can safely ACK!
+            spoolRef.appendInbound(ev);
+            return Promise.resolve();
+          },
+          onCompetingConsumer(platform: ChannelPlatform, reason: string): void {
+            process.stderr.write(
+              `${JSON.stringify({ level: 'fatal', event: 'competing_consumer', platform, reason: redactor.redact(reason) })}\n`,
+            );
+            void shutdown(2);
+          },
+        };
+
+        if (cfg.enableExternalInbound && !cfg.shadowMode) {
+          for (const plugin of externalInboundCandidates) {
+            if (plugin.startInbound !== undefined) {
+              await plugin.startInbound(inboundSink, rootAc.signal);
+              startedInboundPlugins.push(plugin);
+            }
+          }
+        }
+
         const backend: WebWorkbenchBackend = {
           async getState() {
             const [stateRes, inspectRes, healthRes] = await Promise.all([
@@ -303,7 +434,6 @@ async function main(): Promise<void> {
             return { ok: res.ok, status: res.status };
           },
           async stopItem(itemId: string) {
-            // Least-privilege: find an active stop action token for this item via outbox.inspect
             const inspectRes = await client.outboxInspect({ limit: 100 });
             const matchingAsk = inspectRes.pendingAsks.find(
               (a) => a.itemId === itemId && a.status === 'open',
@@ -367,6 +497,7 @@ async function main(): Promise<void> {
             webUrl: webServer?.baseUrl ?? null,
             bootstrapUrl: webServer?.bootstrapUrl ?? null,
             webPort: webServer?.port ?? null,
+            registeredPlatforms: registry.list().map((p) => p.platform),
           })}\n`,
         );
       } catch (err) {

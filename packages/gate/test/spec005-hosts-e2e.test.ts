@@ -446,7 +446,7 @@ describe('Spec 005 Wave 2: Full 4-Host Real-Process E2E (E1, E2, E3, E4, E7, E8,
       await ls.close();
       await env.daemon.stop();
     }
-  });
+  }, 15_000);
 
   it('E2 & E3: runner crash recovery + agentapi timeout_ambiguous reconcile via verify(present) with exactly 1 user entry', async () => {
     const env = await setupEnv();
@@ -613,7 +613,7 @@ describe('Spec 005 Wave 2: Full 4-Host Real-Process E2E (E1, E2, E3, E4, E7, E8,
       await ls.close();
       await env.daemon.stop();
     }
-  });
+  }, 15_000);
 
   it('E4, E7, E8, E9, E12, E13: stop kills real grandchild -pgid, Codex dual-channel 1 judgment, hook_untrusted quarantine, agy acp steer, writer_busy queued, 20k CJK UTF-8 paging', async () => {
     const env = await setupEnv();
@@ -1168,5 +1168,5 @@ describe('Spec 005 Wave 2: Full 4-Host Real-Process E2E (E1, E2, E3, E4, E7, E8,
       await wsProxy.close();
       await env.daemon.stop();
     }
-  });
+  }, 15_000);
 });

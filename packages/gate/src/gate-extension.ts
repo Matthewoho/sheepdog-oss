@@ -646,6 +646,13 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     const tags = parseJsonStringArray(ask.allowedTagsJson);
     for (const targetCh of approvalChannelIds) {
       const isWeb = targetCh === 'web:control';
+      // For Lark oc_* approval channels, verify cached audience is explicitly a DM (skip if known group!)
+      if (!isWeb && targetCh.startsWith('lark:')) {
+        const larkAud = outboxStore.getAudienceCache(targetCh);
+        if (larkAud !== undefined && larkAud.channelKind !== 'dm') {
+          continue;
+        }
+      }
       const cardOutboxId = `card:${ask.askRef}:${targetCh}`;
       if (outboxStore.getOutbox(cardOutboxId) !== undefined) {
         continue;
@@ -1129,58 +1136,70 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               });
               if (claimedTicket) {
                 const jitGrantId = `g_jit_${matchingTicket.askRef}`;
-                const batchRes = await ctx.submitBatchInternal(
-                  [
-                    {
-                      id: `cmd_grant_${matchingTicket.askRef}`,
-                      type: 'grant.issue',
-                      actor: 'system',
-                      principal: 'system:gate',
-                      payload: {
-                        grantId: jitGrantId,
-                        kind: 'one_off',
-                        effect: 'allow',
-                        scope: {
-                          tags: [...allowedTags],
-                          actor: [partyId],
-                          itemId: resolved.itemId,
+                let batchRes;
+                try {
+                  batchRes = await ctx.submitBatchInternal(
+                    [
+                      {
+                        id: `cmd_grant_${matchingTicket.askRef}`,
+                        type: 'grant.issue',
+                        actor: 'system',
+                        principal: 'system:gate',
+                        payload: {
+                          grantId: jitGrantId,
+                          kind: 'one_off',
+                          effect: 'allow',
+                          scope: {
+                            tags: [...allowedTags],
+                            actor: [partyId],
+                            itemId: resolved.itemId,
+                          },
+                          usesLeft: 1,
+                          grantedBy: matchingTicket.resolvedBy,
+                          origin: 'click',
                         },
-                        usesLeft: 1,
-                        grantedBy: matchingTicket.resolvedBy,
-                        origin: 'click',
                       },
-                    },
+                      {
+                        id: jitJudgeCmdId,
+                        type: 'intent.judgeBatch',
+                        actor: 'system',
+                        principal: 'system:gate',
+                        payload: {
+                          batchId: jitJudgeCmdId,
+                          intents: [...ticketIntents],
+                        },
+                      },
+                    ],
                     {
-                      id: jitJudgeCmdId,
-                      type: 'intent.judgeBatch',
-                      actor: 'system',
-                      principal: 'system:gate',
-                      payload: {
-                        batchId: jitJudgeCmdId,
-                        intents: [...ticketIntents],
+                      verifyBatch: (_draftState, draftEventsPerCmd) => {
+                        const judgeEvs = draftEventsPerCmd[1] ?? [];
+                        const summary = extractJudgedSummary(judgeEvs);
+                        if (summary.decision !== 'allow' && summary.decision !== 'allow_report') {
+                          return {
+                            ok: false,
+                            reason:
+                              summary.denyReason ?? `judge_returned_${summary.decision ?? 'none'}`,
+                          };
+                        }
+                        if (!summary.consumedGrants.includes(jitGrantId)) {
+                          return {
+                            ok: false,
+                            reason: 'jit_grant_not_consumed',
+                          };
+                        }
+                        return { ok: true };
                       },
                     },
-                  ],
-                  {
-                    verifyBatch: (_draftState, draftEventsPerCmd) => {
-                      const judgeEvs = draftEventsPerCmd[1] ?? [];
-                      const summary = extractJudgedSummary(judgeEvs);
-                      if (summary.decision !== 'allow' && summary.decision !== 'allow_report') {
-                        return {
-                          ok: false,
-                          reason: summary.denyReason ?? `judge_returned_${summary.decision ?? 'none'}`,
-                        };
-                      }
-                      if (!summary.consumedGrants.includes(jitGrantId)) {
-                        return {
-                          ok: false,
-                          reason: 'jit_grant_not_consumed',
-                        };
-                      }
-                      return { ok: true };
-                    },
-                  },
-                );
+                  );
+                } catch (err) {
+                  outboxStore.updatePendingAskState({
+                    askRef: matchingTicket.askRef,
+                    status: 'approved_ticket',
+                    resolutionSummary: `Transient tool_call batch error; ticket restored: ${err instanceof Error ? err.message : String(err)}`,
+                    now: ctx.clock(),
+                  });
+                  throw err;
+                }
 
                 if (batchRes.ok) {
                   const judgeRes = batchRes.results[1];

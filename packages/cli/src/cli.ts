@@ -345,6 +345,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         webPort,
         approvalChannelIds: cfg.approvalChannels,
         enableExternalInbound,
+        channelsConfig: cfg.channels,
       });
 
       if (getBool(parsed.values, 'json')) {
@@ -369,19 +370,27 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         );
       }
 
-      await new Promise<void>((resolveExit) => {
+      const exitCode = await new Promise<number>((resolveExit) => {
         let shuttingDown = false;
         const onSig = (): void => {
           if (shuttingDown) return;
           shuttingDown = true;
           process.removeListener('SIGINT', onSig);
           process.removeListener('SIGTERM', onSig);
-          void runtime.stop().finally(() => resolveExit());
+          void runtime.stop().finally(() => resolveExit(0));
         };
         process.on('SIGINT', onSig);
         process.on('SIGTERM', onSig);
+        void runtime.unexpectedExit.then((code) => {
+          if (!shuttingDown) {
+            shuttingDown = true;
+            process.removeListener('SIGINT', onSig);
+            process.removeListener('SIGTERM', onSig);
+            resolveExit(code);
+          }
+        });
       });
-      return 0;
+      return exitCode;
     }
 
     if (cmd === 'status' || cmd === 'items') {
