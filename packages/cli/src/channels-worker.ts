@@ -23,6 +23,7 @@ import {
   type WebWorkbenchBackend,
 } from '@sheepdog/channel-web';
 import { SheepdogClient } from '@sheepdog/client';
+import { StateSchema, itemProgress, listItems } from '@sheepdog/kernel';
 import { CliConfigSchema, type CliConfig } from './config.js';
 
 interface ChannelsWorkerBootstrap {
@@ -100,52 +101,22 @@ function extractBodyText(payloadJson: string): string {
 }
 
 function extractItemsFromKernelState(rawState: unknown): readonly WebItemSummaryView[] {
-  if (rawState === null || typeof rawState !== 'object') return [];
-  const itemsMap: unknown = Reflect.get(rawState, 'items');
-  if (itemsMap === null || typeof itemsMap !== 'object') return [];
-  const buckets: unknown = Reflect.get(itemsMap, 'buckets');
-  if (buckets === null || typeof buckets !== 'object') return [];
-
-  const obligationsMap: unknown = Reflect.get(rawState, 'obligations');
-  const obBuckets: unknown =
-    obligationsMap !== null && typeof obligationsMap === 'object'
-      ? Reflect.get(obligationsMap, 'buckets')
-      : null;
-
-  const openObCountByItem = new Map<string, number>();
-  if (obBuckets !== null && typeof obBuckets === 'object') {
-    for (const key of Object.keys(obBuckets)) {
-      const ob: unknown = Reflect.get(obBuckets, key);
-      if (ob === null || typeof ob !== 'object') continue;
-      const itemId: unknown = Reflect.get(ob, 'itemId');
-      const outcome: unknown = Reflect.get(ob, 'outcome');
-      if (typeof itemId === 'string' && outcome === undefined) {
-        openObCountByItem.set(itemId, (openObCountByItem.get(itemId) ?? 0) + 1);
-      }
-    }
+  const parsed = StateSchema.safeParse(rawState);
+  if (!parsed.success) {
+    return [];
   }
-
-  const out: WebItemSummaryView[] = [];
-  for (const key of Object.keys(buckets)) {
-    const item: unknown = Reflect.get(buckets, key);
-    if (item === null || typeof item !== 'object') continue;
-    const id: unknown = Reflect.get(item, 'id');
-    const title: unknown = Reflect.get(item, 'title');
-    const closed: unknown = Reflect.get(item, 'closed');
-    const stop: unknown = Reflect.get(item, 'stop');
-    const openedAt: unknown = Reflect.get(item, 'openedAt');
-    if (typeof id !== 'string') continue;
-    const openObs = openObCountByItem.get(id) ?? 0;
-    const isClosed = closed !== undefined;
-    out.push({
-      id,
-      title: typeof title === 'string' ? title : id,
-      phase: isClosed ? 'closed' : openObs > 0 ? 'active' : 'quiescent',
-      stopped: stop !== undefined,
-      openObligations: openObs,
-      updatedAt: typeof openedAt === 'number' ? openedAt : 0,
-    });
-  }
+  const state = parsed.data;
+  const out: WebItemSummaryView[] = listItems(state).map((item) => {
+    const progress = itemProgress(state, item.id);
+    return {
+      id: item.id,
+      title: item.title,
+      phase: progress.phase,
+      stopped: item.stop !== undefined,
+      openObligations: progress.openObligations.length,
+      updatedAt: item.lastActivityAt,
+    };
+  });
   out.sort((a, b) => b.updatedAt - a.updatedAt);
   return out;
 }

@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, Typecheck, Lint & Test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages
+        run: pnpm build
+
+      - name: Typecheck all packages
+        run: pnpm typecheck
+
+      - name: Lint all packages
+        run: pnpm lint
+
+      - name: Run full test suite
+        run: pnpm test
+
+      - name: OSS hygiene guard
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden_paths = [
+              re.compile(r"(^|/)\.agents(/|$)"),
+              re.compile(r"(^|/)AGENTS\.md$"),
+              re.compile(r"(^|/)CLAUDE\.md$"),
+              re.compile(r"^specs/.*\.md$"),
+          ]
+          forbidden_patterns = [
+              ("local_mac_path", re.compile(r"/Users/[A-Za-z0-9_.-]+/")),
+              ("private_key", re.compile(r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY")),
+          ]
+          errors = []
+          for rel in files:
+              for pat in forbidden_paths:
+                  if pat.search(rel):
+                      errors.append(f"forbidden path: {rel}")
+              try:
+                  text = open(rel, "r", encoding="utf-8").read()
+              except UnicodeDecodeError:
+                  continue
+              for name, pat in forbidden_patterns:
+                  m = pat.search(text)
+                  if m:
+                      errors.append(f"{rel}: matched {name} ({m.group(0)!r})")
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+          print(f"OSS hygiene guard passed across {len(files)} tracked files.")
+          PY

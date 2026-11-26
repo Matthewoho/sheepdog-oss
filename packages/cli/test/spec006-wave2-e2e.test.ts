@@ -469,6 +469,37 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
         }
         expect(suppressed).toBe(3);
         expect(externalHits).toBe(0);
+
+        // Verify live Web workbench /api/state hydrates kernel IdMap items cleanly via @sheepdog/kernel
+        expect(runtime.bootstrapUrl).not.toBeNull();
+        expect(runtime.webUrl).not.toBeNull();
+        const code = (runtime.bootstrapUrl ?? '').split('#code=')[1] ?? '';
+        const redeemRes = await fetch(`${runtime.webUrl ?? ''}/api/auth/redeem`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code }),
+        });
+        expect(redeemRes.status).toBe(200);
+        const redeemJson = (await redeemRes.json()) as { token?: string };
+        expect(typeof redeemJson.token).toBe('string');
+
+        const stateRes = await fetch(`${runtime.webUrl ?? ''}/api/state`, {
+          headers: { Authorization: `Bearer ${redeemJson.token ?? ''}` },
+        });
+        expect(stateRes.status).toBe(200);
+        const stateJson = (await stateRes.json()) as {
+          shadowMode?: boolean;
+          items?: Array<{ id: string; title: string; phase: string; stopped: boolean }>;
+        };
+        expect(stateJson.shadowMode).toBe(true);
+        expect(stateJson.items).toEqual([
+          expect.objectContaining({
+            id: 'item-sh',
+            title: 'Shadow Item',
+            phase: 'quiescent',
+            stopped: false,
+          }),
+        ]);
       } finally {
         await runtime.stop();
         if (prevEnv.SLACK === undefined) delete process.env.SHEEPDOG2_SLACK_BOT_TOKEN;

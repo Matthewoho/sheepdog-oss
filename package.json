@@ -14,7 +14,8 @@
     "lint": "turbo run lint",
     "test": "turbo run test",
     "prepare": "pnpm -r build",
-    "check": "turbo run typecheck lint test"
+    "check": "turbo run typecheck lint test",
+    "demo:shadow": "node scripts/demo-shadow.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",

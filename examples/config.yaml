@@ -1,0 +1,43 @@
+# Sheepdog 2.0 example CLI configuration
+# Copy to ~/.config/sheepdog2/config.yaml (chmod 600) or pass --config-dir <dir>.
+#
+# Security invariant:
+#   NEVER place raw API tokens in config.yaml. Every credential field must use
+#   an `env:VAR_NAME` reference. `sd2 doctor` fails closed if raw tokens appear,
+#   and `sd2 up` strips all channel credentials from `sd2d`'s environment.
+
+version: 1
+ownerPartyId: owner
+
+web:
+  enabled: true
+  # 0 picks an ephemeral free port on 127.0.0.1 (loopback-only; non-loopback binding is disabled).
+  port: 0
+
+# Channels allowed to receive approval cards and execute owner approval callbacks.
+approvalChannels:
+  - web:control
+
+channels:
+  slack:
+    enabled: false
+    # Bot User OAuth Token (xoxb-...)
+    botTokenRef: env:SHEEPDOG2_SLACK_BOT_TOKEN
+    # App-Level Socket Mode Token (xapp-..., requires connections:write)
+    appTokenRef: env:SHEEPDOG2_SLACK_APP_TOKEN
+    # Optional signing secret if enabling signed interactive payloads
+    # signingSecretRef: env:SHEEPDOG2_SLACK_SIGNING_SECRET
+
+  telegram:
+    enabled: false
+    # BotFather HTTP API token
+    botTokenRef: env:SHEEPDOG2_TELEGRAM_BOT_TOKEN
+
+  lark:
+    enabled: false
+    # Feishu / Lark Open Platform App ID & App Secret (WebSocket long-connection mode)
+    appIdRef: env:SHEEPDOG2_LARK_APP_ID
+    appSecretRef: env:SHEEPDOG2_LARK_APP_SECRET
+    # Optional event encryption key & verification token
+    # encryptKeyRef: env:SHEEPDOG2_LARK_ENCRYPT_KEY
+    # verificationTokenRef: env:SHEEPDOG2_LARK_VERIFICATION_TOKEN
