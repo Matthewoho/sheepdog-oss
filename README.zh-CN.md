@@ -91,7 +91,7 @@ pnpm --filter @sheepdog/cli exec sd2 stop <itemId>
 
 > **安全说明**：CLI 刻意不提供 `sd2 approve` 命令。由于同机受托管的 Agent 与主人共享操作系统账户，所有审批必须通过本地 Web 工作台或带签名的平台卡片回调完成，避免出现命令行代理审批漏洞。
 
-完整通道配置模板（仅使用 `env:VAR_NAME` 引用环境变量）见 [examples/config.yaml](./examples/config.yaml)。
+完整通道配置模板（仅使用 `env:VAR_NAME` 引用环境变量）见 [examples/config.yaml](./examples/config.yaml)；如需快速创建并实测 Slack Socket Mode 测试机器人，可直接导入 [examples/slack-app-manifest.yaml](./examples/slack-app-manifest.yaml) 并运行 `pnpm smoke:slack`。
 
 ## 本地校验与 T1 变异测试
 

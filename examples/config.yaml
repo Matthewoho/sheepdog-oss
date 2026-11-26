@@ -8,6 +8,9 @@
 
 version: 1
 ownerPartyId: owner
+# Optional path to a custom profile.yaml (relative to configDir or absolute).
+# When omitted, Sheepdog uses the built-in open-source starter profile.
+# profilePath: ./profile.yaml
 
 web:
   enabled: true

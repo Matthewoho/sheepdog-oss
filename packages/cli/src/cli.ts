@@ -10,13 +10,16 @@ import {
 } from '@sheepdog/daemon';
 import { startGatedDaemon } from '@sheepdog/gate';
 import { initialState } from '@sheepdog/kernel';
-import { STARTER_PROFILE, compileProfileSyncCommands } from '@sheepdog/profile';
+import { compileProfileSyncCommands } from '@sheepdog/profile';
 import {
   DEFAULT_CLI_CONFIG,
   detectRawSecretsInConfigFile,
   ensureDir0700,
   loadCliConfig,
+  loadConfiguredProfile,
   resolveCliPaths,
+  resolveConfiguredProfilePath,
+  validateProfileFileReadOnly,
   writeCliConfig,
 } from './config.js';
 import { startSupervisedRuntime } from './supervisor.js';
@@ -74,27 +77,39 @@ export interface InitResult {
 export async function runInit(opts: {
   readonly configDir?: string;
   readonly dataDir?: string;
+  readonly profilePath?: string;
 }): Promise<InitResult> {
   const paths = resolveCliPaths(opts);
   ensureDir0700(paths.configDir);
   ensureDir0700(paths.dataDir);
 
+  const explicitProfilePath = resolveConfiguredProfilePath(paths.configDir, opts.profilePath);
   if (!existsSync(paths.configPath)) {
-    writeCliConfig(paths.configPath, DEFAULT_CLI_CONFIG);
+    writeCliConfig(paths.configPath, {
+      ...DEFAULT_CLI_CONFIG,
+      ...(explicitProfilePath !== undefined ? { profilePath: explicitProfilePath } : {}),
+    });
   }
+  const existingCfg = loadCliConfig(paths.configPath);
+  const effectiveProfilePath =
+    explicitProfilePath ?? resolveConfiguredProfilePath(paths.configDir, existingCfg.profilePath);
+  const profile = loadConfiguredProfile({
+    ...(effectiveProfilePath !== undefined ? { profilePath: effectiveProfilePath } : {}),
+    stateDir: paths.dataDir,
+  });
 
   const adminToken = findOrMintToken(paths.dataDir, 'system:admin');
   findOrMintToken(paths.dataDir, 'system:channel');
   findOrMintToken(paths.dataDir, 'system:delivery');
   findOrMintToken(paths.dataDir, 'party:owner');
 
-  // Boot temporary daemon to sync starter profile into ledger.db cleanly
+  // Boot temporary daemon to sync active profile into ledger.db cleanly
   const daemon = await startGatedDaemon({
     dataDir: paths.dataDir,
     tickIntervalMs: 0,
     queuePollIntervalMs: 0,
     gate: {
-      profile: STARTER_PROFILE,
+      profile,
       profileStateDir: paths.dataDir,
     },
   });
@@ -105,7 +120,7 @@ export async function runInit(opts: {
     const stateRes = await client.queryState();
     const isFresh = stateRes.seq === 0;
     if (isFresh) {
-      const plan = compileProfileSyncCommands(initialState(), STARTER_PROFILE, 0);
+      const plan = compileProfileSyncCommands(initialState(), profile, 0);
       if (plan.ok) {
         for (const cmd of plan.commands) {
           const res = await client.submit({
@@ -153,6 +168,7 @@ export interface DoctorResult {
 export async function runDoctor(opts: {
   readonly configDir?: string;
   readonly dataDir?: string;
+  readonly profilePath?: string;
 }): Promise<DoctorResult> {
   const checks: DoctorCheck[] = [];
   const paths = resolveCliPaths(opts);
@@ -181,6 +197,22 @@ export async function runDoctor(opts: {
         ? `Raw secret token detected in config.yaml; use env:VAR_NAME references only`
         : `Valid config at ${paths.configPath} (0 raw secrets)`,
   });
+
+  const configuredProfilePath =
+    resolveConfiguredProfilePath(paths.configDir, opts.profilePath) ??
+    (configExists
+      ? resolveConfiguredProfilePath(paths.configDir, loadCliConfig(paths.configPath).profilePath)
+      : undefined);
+  if (configuredProfilePath !== undefined) {
+    const profileCheck = validateProfileFileReadOnly(configuredProfilePath);
+    checks.push({
+      name: 'profile_file',
+      ok: profileCheck.ok,
+      detail: profileCheck.ok
+        ? `Valid profile at ${configuredProfilePath} (parties=${String(profileCheck.profile.data.lexicon.parties.length)})`
+        : `Invalid profile at ${configuredProfilePath}: ${profileCheck.error}`,
+    });
+  }
 
   const dataDirExists = existsSync(paths.dataDir);
   const dataDirModeOk = dataDirExists && (statSync(paths.dataDir).mode & 0o777) === 0o700;
@@ -257,6 +289,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         options: {
           'config-dir': { type: 'string' },
           'data-dir': { type: 'string' },
+          profile: { type: 'string' },
           json: { type: 'boolean' },
         },
         strict: true,
@@ -264,9 +297,11 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
       });
       const cfgDir = getStr(parsed.values, 'config-dir');
       const dataDir = getStr(parsed.values, 'data-dir');
+      const profilePath = getStr(parsed.values, 'profile');
       const res = await runInit({
         ...(cfgDir !== undefined ? { configDir: cfgDir } : {}),
         ...(dataDir !== undefined ? { dataDir } : {}),
+        ...(profilePath !== undefined ? { profilePath } : {}),
       });
       if (getBool(parsed.values, 'json')) {
         writeOut(`${JSON.stringify(res)}\n`);
@@ -284,6 +319,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         options: {
           'config-dir': { type: 'string' },
           'data-dir': { type: 'string' },
+          profile: { type: 'string' },
           json: { type: 'boolean' },
         },
         strict: true,
@@ -291,9 +327,11 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
       });
       const cfgDir = getStr(parsed.values, 'config-dir');
       const dataDir = getStr(parsed.values, 'data-dir');
+      const profilePath = getStr(parsed.values, 'profile');
       const res = await runDoctor({
         ...(cfgDir !== undefined ? { configDir: cfgDir } : {}),
         ...(dataDir !== undefined ? { dataDir } : {}),
+        ...(profilePath !== undefined ? { profilePath } : {}),
       });
       if (getBool(parsed.values, 'json')) {
         writeOut(`${JSON.stringify(res)}\n`);
@@ -311,6 +349,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         options: {
           'config-dir': { type: 'string' },
           'data-dir': { type: 'string' },
+          profile: { type: 'string' },
           shadow: { type: 'boolean' },
           'enable-external-inbound': { type: 'boolean' },
           'web-port': { type: 'string' },
@@ -330,6 +369,10 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         throw new Error(`Data dir '${paths.dataDir}' is not initialized. Run 'sd2 init' first.`);
       }
       const cfg = loadCliConfig(paths.configPath);
+      const profilePath = resolveConfiguredProfilePath(
+        paths.configDir,
+        getStr(parsed.values, 'profile') ?? cfg.profilePath,
+      );
       const shadowMode = getBool(parsed.values, 'shadow');
       const enableExternalInbound = getBool(parsed.values, 'enable-external-inbound');
       const webEnabled = !getBool(parsed.values, 'no-web') && cfg.web.enabled;
@@ -346,6 +389,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         approvalChannelIds: cfg.approvalChannels,
         enableExternalInbound,
         channelsConfig: cfg.channels,
+        ...(profilePath !== undefined ? { profilePath } : {}),
       });
 
       if (getBool(parsed.values, 'json')) {

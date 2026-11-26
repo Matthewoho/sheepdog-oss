@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -12,7 +12,13 @@ import { addToken } from '@sheepdog/daemon';
 import { openOutboxStore, startGatedDaemon } from '@sheepdog/gate';
 import { STARTER_PROFILE_DATA, compileProfile } from '@sheepdog/profile';
 import { afterEach, describe, expect, it } from 'vitest';
-import { runInit, startSupervisedRuntime, writeCliConfig } from '../src/index.js';
+import {
+  extractInternalSlackUserIds,
+  runDoctor,
+  runInit,
+  startSupervisedRuntime,
+  writeCliConfig,
+} from '../src/index.js';
 
 const cleanupDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -670,4 +676,273 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
       outboxStore.close();
     }
   });
+
+  it('loads custom profilePath into sd2d & sd2-channels (binding Slack owner approval auth and internalUserIds, plus fail-closed on missing profile)', async () => {
+    const cfgDir = makeTmp('sd2-profile-cfg-');
+    const dataDir = makeTmp('sd2-profile-data-');
+    const profilePath = join(cfgDir, 'custom-profile.json');
+
+    const customProfileData = {
+      ...STARTER_PROFILE_DATA,
+      lexicon: {
+        ...STARTER_PROFILE_DATA.lexicon,
+        parties: [
+          {
+            id: 'owner',
+            kind: 'seat',
+            roles: ['owner'],
+            displayName: 'Owner',
+            senderRefs: [{ source: 'slack', ref: 'UOWNERLIVE1' }],
+          },
+          {
+            id: 'triage',
+            kind: 'seat',
+            roles: ['triage'],
+            displayName: 'Triage Desk',
+          },
+          {
+            id: 'worker',
+            kind: 'seat',
+            roles: [],
+            displayName: 'Worker',
+            senderRefs: [{ source: 'slack', ref: 'UWORKERINT1' }],
+          },
+          {
+            id: 'guest',
+            kind: 'external',
+            roles: [],
+            displayName: 'External Partner',
+            senderRefs: [{ source: 'slack', ref: 'UEXTGUEST01' }],
+          },
+        ],
+      },
+    };
+    writeFileSync(profilePath, `${JSON.stringify(customProfileData, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+
+    // External party Slack IDs must NEVER be included in internalUserIds
+    const compiled = compileProfile(customProfileData);
+    expect(extractInternalSlackUserIds(compiled)).toEqual(['UOWNERLIVE1', 'UWORKERINT1']);
+
+    const initRes = await runInit({ configDir: cfgDir, dataDir, profilePath });
+    expect(initRes.ok).toBe(true);
+    expect(initRes.ledgerVerified).toBe(true);
+
+    const docRes = await runDoctor({ configDir: cfgDir, dataDir });
+    expect(docRes.ok).toBe(true);
+    expect(docRes.checks.find((c) => c.name === 'profile_file')?.ok).toBe(true);
+
+    // Fail closed on fresh dataDir (no last_good snapshot) if explicit profilePath is missing
+    const freshDataDir = makeTmp('sd2-profile-fresh-');
+    await expect(
+      startSupervisedRuntime({
+        dataDir: freshDataDir,
+        channelToken: addToken(freshDataDir, 'system:channel').token,
+        ownerPartyId: 'owner',
+        profilePath: join(cfgDir, 'does-not-exist.yaml'),
+        shadowMode: true,
+        webEnabled: false,
+        webPort: 0,
+        approvalChannelIds: ['web:control'],
+        enableExternalInbound: false,
+      }),
+    ).rejects.toThrow(/Failed to load profile/);
+
+    // Live runtime with custom profile accepts Slack approval from bound owner UOWNERLIVE1 and rejects spoofed UOTHER999
+    const postedBlocks: Array<{ channel: string; ts: string; blocks?: unknown[]; text?: string }> = [];
+    const mockSlack = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const path = (req.url ?? '').split('?')[0] ?? '';
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          channel?: string;
+          blocks?: unknown[];
+          text?: string;
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (path === '/api/auth.test') {
+          res.end(JSON.stringify({ ok: true, user_id: 'UBOTPROF1', bot_id: 'BBOTPROF1' }));
+          return;
+        }
+        if (path === '/api/conversations.info') {
+          const ch = body.channel ?? 'CLIVETEST1';
+          if (ch === 'DIMOWNER1') {
+            res.end(JSON.stringify({ ok: true, channel: { id: ch, is_im: true, user: 'UOWNERLIVE1', is_ext_shared: false } }));
+            return;
+          }
+          if (ch === 'DIMGUEST1') {
+            res.end(JSON.stringify({ ok: true, channel: { id: ch, is_im: true, user: 'UEXTGUEST01', is_ext_shared: false } }));
+            return;
+          }
+          res.end(JSON.stringify({ ok: true, channel: { id: ch, is_ext_shared: false, num_members: 4 } }));
+          return;
+        }
+        if (path === '/api/chat.postMessage') {
+          const ts = `1750000100.00000${String(postedBlocks.length + 1)}`;
+          const entry: { channel: string; ts: string; blocks?: unknown[]; text?: string } = {
+            channel: body.channel ?? 'CLIVETEST1',
+            ts,
+            ...(body.blocks !== undefined ? { blocks: body.blocks } : {}),
+            ...(body.text !== undefined ? { text: body.text } : {}),
+          };
+          postedBlocks.push(entry);
+          res.end(JSON.stringify({ ok: true, channel: entry.channel, ts }));
+          return;
+        }
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    let mockPort = 0;
+    await new Promise<void>((r) => {
+      mockSlack.listen(0, '127.0.0.1', () => {
+        mockPort = (mockSlack.address() as AddressInfo).port;
+        r();
+      });
+    });
+
+    const prevBot = process.env.SHEEPDOG2_SLACK_BOT_TOKEN;
+    process.env.SHEEPDOG2_SLACK_BOT_TOKEN = 'xoxb-profile-e2e-test-123456';
+
+    const chTok = addToken(dataDir, 'system:channel').token;
+    const adminTok = addToken(dataDir, 'system:admin').token;
+    const workerTok = addToken(dataDir, 'party:worker').token;
+
+    const runtime = await startSupervisedRuntime({
+      dataDir,
+      channelToken: chTok,
+      ownerPartyId: 'owner',
+      profilePath,
+      shadowMode: false,
+      webEnabled: true,
+      webPort: 0,
+      approvalChannelIds: ['web:control', 'slack:DOWNERDM1'],
+      enableExternalInbound: false,
+      channelsConfig: {
+        slack: {
+          enabled: true,
+          botTokenRef: 'env:SHEEPDOG2_SLACK_BOT_TOKEN',
+          appTokenRef: 'env:SHEEPDOG2_SLACK_APP_TOKEN',
+          apiBaseUrl: `http://127.0.0.1:${String(mockPort)}/api`,
+        },
+      },
+    });
+    try {
+      const adminClient = new SheepdogClient({ dataDir, token: adminTok });
+      const chClient = new SheepdogClient({ dataDir, token: chTok });
+      const workerClient = new SheepdogClient({ dataDir, token: workerTok });
+
+      for (const cmd of [
+        { id: 'prof-item', type: 'item.open', actor: 'system', payload: { itemId: 'item-prof', title: 'Profile Wiring Item', responsible: 'worker' } },
+        { id: 'prof-del', type: 'delivery.plan', actor: 'system', payload: { deliveryId: 'del-prof', targetParty: 'worker', itemId: 'item-prof', priority: 'normal', receiptRequired: false } },
+        { id: 'prof-disp', type: 'delivery.dispatch', actor: 'system', payload: { deliveryId: 'del-prof', attempt: 1, payloadHash: 'e'.repeat(64), payloadBytes: 12, mode: 'turn', hostSessionRef: 'sess-prof' } },
+        { id: 'prof-start', type: 'delivery.start', actor: 'system', payload: { deliveryId: 'del-prof', hostSessionRef: 'sess-prof', evidenceKind: 'host_ack' } },
+      ]) {
+        const r = await adminClient.submit(cmd);
+        expect('outcome' in r && r.outcome).toBe('accepted');
+      }
+      const ack = await workerClient.submit({
+        id: 'prof-ack',
+        type: 'delivery.ackRules',
+        actor: 'worker',
+        expectedRev: 3,
+        payload: { deliveryId: 'del-prof', state: 'read' },
+      });
+      expect('outcome' in ack && ack.outcome).toBe('accepted');
+
+      const ask = await workerClient.saySubmit({
+        requestId: 'req-prof-slack-owner',
+        deliveryId: 'del-prof',
+        sessionId: 'sess-prof',
+        kind: 'report',
+        summary: 'Slack owner binding test',
+        body: 'Verify custom profile binds Slack owner UOWNERLIVE1',
+        audience: { channelId: 'slack:CLIVETEST1', channelKind: 'group' },
+      });
+      expect(ask.status).toBe('pending_approval');
+
+      // Wait for sd2-channels to post the real Slack approval card and capture its Approve button token
+      const deadline = Date.now() + 5000;
+      let slackApproveTok: string | undefined;
+      let slackCardTs: string | undefined;
+      while (Date.now() < deadline && slackApproveTok === undefined) {
+        for (const msg of postedBlocks) {
+          for (const blk of msg.blocks ?? []) {
+            if (blk !== null && typeof blk === 'object' && Reflect.get(blk, 'type') === 'actions') {
+              const elems: unknown = Reflect.get(blk, 'elements');
+              if (Array.isArray(elems)) {
+                for (const el of elems) {
+                  if (el !== null && typeof el === 'object') {
+                    const textObj: unknown = Reflect.get(el, 'text');
+                    const label: unknown =
+                      textObj !== null && typeof textObj === 'object'
+                        ? Reflect.get(textObj, 'text')
+                        : undefined;
+                    if (typeof label === 'string' && label.toLowerCase().includes('approve')) {
+                      const val: unknown = Reflect.get(el, 'value');
+                      if (typeof val === 'string') {
+                        slackApproveTok = val;
+                        slackCardTs = msg.ts;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (slackApproveTok === undefined) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+      }
+      expect(slackApproveTok).toBeDefined();
+      expect(slackCardTs).toBeDefined();
+
+      // Unbound Slack user must be rejected as forbidden_actor
+      const spoofed = await chClient.actionExecute({
+        tokenId: slackApproveTok!,
+        senderSource: 'slack',
+        senderRef: 'UOTHER999',
+        externalChannelId: 'DOWNERDM1',
+        externalMessageId: slackCardTs!,
+      });
+      expect(spoofed.outcome).toBe('forbidden_actor');
+
+      // Bound Slack owner UOWNERLIVE1 must succeed and deliver the approved message to CLIVETEST1!
+      const approved = await chClient.actionExecute({
+        tokenId: slackApproveTok!,
+        senderSource: 'slack',
+        senderRef: 'UOWNERLIVE1',
+        externalChannelId: 'DOWNERDM1',
+        externalMessageId: slackCardTs!,
+      });
+      expect(approved.outcome).toBe('approved');
+
+      const sendDeadline = Date.now() + 5000;
+      while (
+        Date.now() < sendDeadline &&
+        !postedBlocks.some(
+          (m) =>
+            m.channel === 'CLIVETEST1' &&
+            (m.text ?? '').includes('Verify custom profile binds Slack owner UOWNERLIVE1'),
+        )
+      ) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(
+        postedBlocks.some(
+          (m) =>
+            m.channel === 'CLIVETEST1' &&
+            (m.text ?? '').includes('Verify custom profile binds Slack owner UOWNERLIVE1'),
+        ),
+      ).toBe(true);
+    } finally {
+      await runtime.stop();
+      if (prevBot === undefined) delete process.env.SHEEPDOG2_SLACK_BOT_TOKEN;
+      else process.env.SHEEPDOG2_SLACK_BOT_TOKEN = prevBot;
+      await new Promise<void>((r) => mockSlack.close(() => r()));
+    }
+  }, 15_000);
 });

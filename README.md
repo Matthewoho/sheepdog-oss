@@ -91,7 +91,7 @@ pnpm --filter @sheepdog/cli exec sd2 stop <itemId>
 
 > **Note:** `sd2 approve` is intentionally omitted. Because managed local agents can share your OS user account, approvals must be executed via the local Web workbench or signed platform card callbacks rather than a CLI command.
 
-See [examples/config.yaml](./examples/config.yaml) for a full channel configuration template using `env:VAR_NAME` secret references.
+See [examples/config.yaml](./examples/config.yaml) for a full channel configuration template using `env:VAR_NAME` secret references, and [examples/slack-app-manifest.yaml](./examples/slack-app-manifest.yaml) + `pnpm smoke:slack` for a one-click Slack Socket Mode live test setup.
 
 ## Verification & Mutation Testing
 

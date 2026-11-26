@@ -1,10 +1,11 @@
 import { createInterface } from 'node:readline';
 import type { DaemonHandle } from '@sheepdog/daemon';
 import { startGatedDaemon } from '@sheepdog/gate';
-import { STARTER_PROFILE } from '@sheepdog/profile';
+import { loadConfiguredProfile } from './config.js';
 
 interface DaemonWorkerBootstrap {
   readonly dataDir: string;
+  readonly profilePath?: string;
   readonly approvalChannelIds?: readonly string[];
   readonly protectedLoopbackPorts?: readonly number[];
 }
@@ -18,10 +19,14 @@ function parseBootstrap(raw: string): DaemonWorkerBootstrap {
   if (typeof dataDir !== 'string' || dataDir.trim().length === 0) {
     throw new Error('dataDir is required in daemon worker bootstrap');
   }
+  const profilePath: unknown = Reflect.get(parsed, 'profilePath');
   const approvalChannelIds: unknown = Reflect.get(parsed, 'approvalChannelIds');
   const protectedLoopbackPorts: unknown = Reflect.get(parsed, 'protectedLoopbackPorts');
   return {
     dataDir,
+    ...(typeof profilePath === 'string' && profilePath.trim().length > 0
+      ? { profilePath: profilePath.trim() }
+      : {}),
     ...(Array.isArray(approvalChannelIds)
       ? { approvalChannelIds: approvalChannelIds.filter((s): s is string => typeof s === 'string') }
       : {}),
@@ -80,12 +85,16 @@ async function main(): Promise<void> {
       booted = true;
       try {
         const cfg = parseBootstrap(trimmed);
+        const profile = loadConfiguredProfile({
+          ...(cfg.profilePath !== undefined ? { profilePath: cfg.profilePath } : {}),
+          stateDir: cfg.dataDir,
+        });
         daemon = await startGatedDaemon({
           dataDir: cfg.dataDir,
           tickIntervalMs: 1000,
           queuePollIntervalMs: 250,
           gate: {
-            profile: STARTER_PROFILE,
+            profile,
             profileStateDir: cfg.dataDir,
             ...(cfg.approvalChannelIds !== undefined
               ? { approvalChannelIds: cfg.approvalChannelIds }

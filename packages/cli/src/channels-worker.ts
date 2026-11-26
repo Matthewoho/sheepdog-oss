@@ -35,6 +35,7 @@ interface ChannelsWorkerBootstrap {
   readonly webPort: number;
   readonly enableExternalInbound: boolean;
   readonly channelsConfig: CliConfig['channels'];
+  readonly slackInternalUserIds: readonly string[];
 }
 
 function parseBootstrap(raw: string): ChannelsWorkerBootstrap {
@@ -50,6 +51,7 @@ function parseBootstrap(raw: string): ChannelsWorkerBootstrap {
   const webPort: unknown = Reflect.get(parsed, 'webPort');
   const enableExternalInbound: unknown = Reflect.get(parsed, 'enableExternalInbound');
   const rawChannels: unknown = Reflect.get(parsed, 'channelsConfig');
+  const rawInternalSlack: unknown = Reflect.get(parsed, 'slackInternalUserIds');
 
   if (
     typeof dataDir !== 'string' ||
@@ -64,6 +66,9 @@ function parseBootstrap(raw: string): ChannelsWorkerBootstrap {
   }
 
   const parsedCfg = CliConfigSchema.shape.channels.parse(rawChannels ?? {});
+  const slackInternalUserIds = Array.isArray(rawInternalSlack)
+    ? rawInternalSlack.filter((s): s is string => typeof s === 'string' && s.length > 0)
+    : [];
   return {
     dataDir,
     channelToken,
@@ -73,6 +78,7 @@ function parseBootstrap(raw: string): ChannelsWorkerBootstrap {
     webPort,
     enableExternalInbound,
     channelsConfig: parsedCfg,
+    slackInternalUserIds,
   };
 }
 
@@ -226,6 +232,9 @@ async function main(): Promise<void> {
                 ...(appToken !== undefined ? { appToken } : {}),
                 ...(signingSecret !== undefined ? { signingSecret } : {}),
                 ...(slackCfg.apiBaseUrl !== undefined ? { apiBaseUrl: slackCfg.apiBaseUrl } : {}),
+                ...(cfg.slackInternalUserIds.length > 0
+                  ? { internalUserIds: cfg.slackInternalUserIds }
+                  : {}),
                 redactor,
               });
               registry.register(plugin);

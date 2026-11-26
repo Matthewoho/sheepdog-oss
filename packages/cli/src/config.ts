@@ -2,13 +2,17 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { STARTER_PROFILE, type CompiledProfile } from '@sheepdog/profile';
+import { loadProfileWithLastGood } from '@sheepdog/profile/loader';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { z } from 'zod';
 
@@ -20,6 +24,7 @@ export const CliConfigSchema = z
   .object({
     version: z.literal(1),
     ownerPartyId: z.string().min(1).default('owner'),
+    profilePath: z.string().min(1).optional(),
     web: z
       .object({
         enabled: z.boolean().default(true),
@@ -230,6 +235,76 @@ const SCRUBBED_ENV_PREFIXES: readonly string[] = [
  * Scrubs all platform channel credentials from the environment passed to `sd2d`
  * so the single-writer daemon and any managed subprocess never inherit external chat secrets (Spec 006 §3.8).
  */
+export function resolveConfiguredProfilePath(
+  configDir: string,
+  rawProfilePath: string | undefined,
+): string | undefined {
+  if (rawProfilePath === undefined) return undefined;
+  const trimmed = rawProfilePath.trim();
+  if (trimmed.length === 0) return undefined;
+  return isAbsolute(trimmed) ? resolve(trimmed) : resolve(configDir, trimmed);
+}
+
+/**
+ * Loads the configured YAML/JSON profile (failing closed if an explicit `profilePath` cannot compile
+ * and has no `last_good` snapshot), or returns the built-in `STARTER_PROFILE` when none is configured.
+ */
+export function loadConfiguredProfile(options: {
+  readonly profilePath?: string;
+  readonly stateDir: string;
+}): CompiledProfile {
+  if (options.profilePath === undefined) {
+    return STARTER_PROFILE;
+  }
+  const res = loadProfileWithLastGood({
+    profileFile: options.profilePath,
+    stateDir: options.stateDir,
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to load profile '${options.profilePath}': ${res.errorMessage}`);
+  }
+  return res.profile;
+}
+
+/**
+ * Validates a profile file strictly read-only without mutating `dataDir` (used by `sd2 doctor`).
+ */
+export function validateProfileFileReadOnly(
+  profilePath: string,
+): { readonly ok: true; readonly profile: CompiledProfile } | { readonly ok: false; readonly error: string } {
+  const scratchDir = mkdtempSync(join(tmpdir(), 'sd2-doctor-profile-'));
+  try {
+    const res = loadProfileWithLastGood({
+      profileFile: profilePath,
+      stateDir: scratchDir,
+    });
+    if (!res.ok) {
+      return { ok: false, error: res.errorMessage };
+    }
+    return { ok: true, profile: res.profile };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    rmSync(scratchDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Derives internal Slack user IDs directly from non-external profile parties (Single Source of Truth).
+ */
+export function extractInternalSlackUserIds(profile: CompiledProfile): readonly string[] {
+  const ids = new Set<string>();
+  for (const party of profile.data.lexicon.parties) {
+    if (party.kind === 'external') continue;
+    for (const binding of party.senderRefs ?? []) {
+      if (binding.source === 'slack' && /^[UW][A-Z0-9]{4,32}$/.test(binding.ref)) {
+        ids.add(binding.ref);
+      }
+    }
+  }
+  return Array.from(ids).sort();
+}
+
 export function buildScrubbedDaemonEnv(
   sourceEnv: Readonly<Record<string, string | undefined>> = process.env,
 ): Record<string, string> {

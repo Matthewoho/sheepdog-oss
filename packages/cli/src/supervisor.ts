@@ -4,7 +4,12 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { buildScrubbedDaemonEnv, type CliConfig } from './config.js';
+import {
+  buildScrubbedDaemonEnv,
+  extractInternalSlackUserIds,
+  loadConfiguredProfile,
+  type CliConfig,
+} from './config.js';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -30,6 +35,8 @@ export interface SupervisorOptions {
   readonly approvalChannelIds: readonly string[];
   readonly enableExternalInbound: boolean;
   readonly channelsConfig?: CliConfig['channels'];
+  readonly profilePath?: string;
+  readonly slackInternalUserIds?: readonly string[];
 }
 
 export interface SupervisedRuntimeHandle {
@@ -159,6 +166,17 @@ export async function startSupervisedRuntime(
   const daemonScript = resolveWorkerScript('daemon-worker.js');
   const channelsScript = resolveWorkerScript('channels-worker.js');
 
+  const resolvedProfile =
+    options.profilePath !== undefined
+      ? loadConfiguredProfile({
+          profilePath: options.profilePath,
+          stateDir: options.dataDir,
+        })
+      : undefined;
+  const slackInternalUserIds =
+    options.slackInternalUserIds ??
+    (resolvedProfile !== undefined ? extractInternalSlackUserIds(resolvedProfile) : []);
+
   // Process #1: sd2d (scrubbed env — ZERO SLACK_*/LARK_*/TELEGRAM_* secrets!)
   const daemonChild = spawn(process.execPath, [daemonScript], {
     detached: true,
@@ -170,6 +188,7 @@ export async function startSupervisedRuntime(
   try {
     const daemonBootstrap = {
       dataDir: options.dataDir,
+      ...(options.profilePath !== undefined ? { profilePath: options.profilePath } : {}),
       approvalChannelIds: options.approvalChannelIds,
       ...(options.webEnabled && options.webPort > 0
         ? { protectedLoopbackPorts: [options.webPort] }
@@ -195,6 +214,7 @@ export async function startSupervisedRuntime(
         webPort: options.webPort,
         enableExternalInbound: options.enableExternalInbound,
         channelsConfig: options.channelsConfig ?? {},
+        slackInternalUserIds,
       })}\n`,
     );
     const chReady = await waitForReadyLine(channelsChild, 'sd2-channels');
