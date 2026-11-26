@@ -10,6 +10,7 @@ import { ChannelInboundSpool } from '@sheepdog/channel/runtime';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   SLACK_CAPABILITIES,
+  buildSlackBlocks,
   createSlackChannelPlugin,
   handleSlackEventsApiRequest,
   normalizeSlackEvent,
@@ -596,6 +597,20 @@ describe('Spec 006 Wave 2 C7: @sheepdog/channel-slack E2E', () => {
       const extDm = await plugin.fetchAudience!('slack:DEXTUSER1');
       expect(extDm).toMatchObject({ channelKind: 'dm', hasExternalOrg: true, memberCount: 2 });
       expect(SLACK_CAPABILITIES.idempotencyWindowMs).toBe(0);
+
+      // P2-6: Non-approval Slack messages escape <!channel> / <!here> mrkdwn broadcasts
+      const rendered = buildSlackBlocks({
+        outboxId: 'ob_esc_1',
+        kind: 'reply',
+        channelId: 'slack:C12345',
+        externalChannelId: 'C12345',
+        idempotencyKey: 'ob_esc_1',
+        body: 'Ping <!channel> & <!here>',
+      });
+      const section = rendered.blocks.find((b) => b.type === 'section') as
+        | { text?: { text?: string } }
+        | undefined;
+      expect(section?.text?.text).toContain('&lt;!channel&gt; &amp; &lt;!here&gt;');
     } finally {
       spool.close();
       await mock.close();

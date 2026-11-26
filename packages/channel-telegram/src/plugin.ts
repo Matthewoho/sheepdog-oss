@@ -263,7 +263,7 @@ export function normalizeTelegramUpdate(
       event: {
         type: 'message_revise',
         platform: 'telegram',
-        sourceId: String(messageId),
+        sourceId: `${String(chatId)}:${String(messageId)}`,
         channelId: `telegram:${String(chatId)}`,
         channelKind: mapTelegramChatKind(chatObj),
         senderRef,
@@ -313,7 +313,7 @@ export function normalizeTelegramUpdate(
       event: {
         type: 'message_upsert',
         platform: 'telegram',
-        sourceId: String(messageId),
+        sourceId: `${String(chatId)}:${String(messageId)}`,
         channelId: `telegram:${String(chatId)}`,
         channelKind: mapTelegramChatKind(chatObj),
         senderRef,
@@ -687,11 +687,14 @@ export function createTelegramChannelPlugin(options: TelegramChannelOptions): Ch
         throw new Error('Telegram inbound poller is already running');
       }
 
-      // Check getWebhookInfo BEFORE starting getUpdates!
+      // Check getWebhookInfo BEFORE starting getUpdates (fail closed if webhook check fails!)
       const probeRes = await this.probe(signal);
       if (probeRes.competingConsumerDetected === true) {
         sink.onCompetingConsumer('telegram', probeRes.details);
         return;
+      }
+      if (!probeRes.ok) {
+        throw new Error(`Telegram probe failed before getUpdates start: ${probeRes.details}`);
       }
 
       const ac = new AbortController();
@@ -763,9 +766,15 @@ export function createTelegramChannelPlugin(options: TelegramChannelOptions): Ch
                 currentOffset = Math.max(currentOffset, updateId + 1);
                 writePersistedOffsetAtomic(options.offsetFilePath, currentOffset);
               }
-            } catch {
+            } catch (err) {
               if (!ac.signal.aborted) {
-                await sleepAbortable(backoffMs, ac.signal);
+                const waitMs =
+                  err instanceof ChannelDeliveryError &&
+                  err.errorKind === 'rate_limited' &&
+                  err.retryAfterMs !== undefined
+                    ? err.retryAfterMs
+                    : backoffMs;
+                await sleepAbortable(waitMs, ac.signal);
                 backoffMs = Math.min(backoffMs * 2, 15_000);
               }
             }

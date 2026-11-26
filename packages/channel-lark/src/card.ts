@@ -74,7 +74,6 @@ export function buildLarkCardV2(message: OutboundMessage): Record<string, unknow
             type: 'callback',
             value: {
               action_token: btn.tokenId,
-              outbox_id: message.outboxId,
             },
           },
         ],

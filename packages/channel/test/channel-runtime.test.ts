@@ -483,4 +483,105 @@ describe('@sheepdog/channel core & runtime', () => {
       spool.close();
     }
   });
+
+  it('Wave 2 P1-1 regression: scopes spool dedupKey and signalId by channelId so same native message IDs across chats never collide', async () => {
+    const dir = makeTempDir('sd2-cross-chat-');
+    const daemon = await startGatedDaemon({
+      dataDir: dir,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      gate: { profile: STARTER_PROFILE, profileStateDir: dir },
+    });
+    daemons.push(daemon);
+
+    const chTok = addToken(dir, 'system:channel').token;
+    const chClient = new SheepdogClient({ dataDir: dir, token: chTok });
+    const spool = new ChannelInboundSpool({ dataDir: dir });
+
+    try {
+      // Two different Telegram supergroups both emitting identical native sourceId '5'
+      const tgA = spool.appendInbound({
+        type: 'message_upsert',
+        platform: 'telegram',
+        sourceId: '5',
+        channelId: 'telegram:-1001',
+        channelKind: 'group',
+        senderRef: '111',
+        senderKind: 'human',
+        isSelfBot: false,
+        sentAt: 1750000001000,
+        body: 'Message 5 in chat A',
+      });
+      const tgB = spool.appendInbound({
+        type: 'message_upsert',
+        platform: 'telegram',
+        sourceId: '5',
+        channelId: 'telegram:-1002',
+        channelKind: 'group',
+        senderRef: '222',
+        senderKind: 'human',
+        isSelfBot: false,
+        sentAt: 1750000002000,
+        body: 'Message 5 in chat B',
+      });
+      expect(tgA.inserted).toBe(true);
+      expect(tgB.inserted).toBe(true);
+      expect(tgA.dedupKey).not.toBe(tgB.dedupKey);
+
+      // Two different Slack channels emitting identical ts
+      const slA = spool.appendInbound({
+        type: 'message_upsert',
+        platform: 'slack',
+        sourceId: '1750000005.000001',
+        channelId: 'slack:CAAA001',
+        channelKind: 'group',
+        senderRef: 'U1',
+        senderKind: 'human',
+        isSelfBot: false,
+        sentAt: 1750000005000,
+        body: 'Slack A',
+      });
+      const slB = spool.appendInbound({
+        type: 'message_upsert',
+        platform: 'slack',
+        sourceId: '1750000005.000001',
+        channelId: 'slack:CBBB002',
+        channelKind: 'group',
+        senderRef: 'U2',
+        senderKind: 'human',
+        isSelfBot: false,
+        sentAt: 1750000005000,
+        body: 'Slack B',
+      });
+      expect(slA.inserted).toBe(true);
+      expect(slB.inserted).toBe(true);
+      expect(slA.dedupKey).not.toBe(slB.dedupKey);
+
+      const drained = await drainSpoolBatch({ spool, client: chClient });
+      expect(drained).toBe(4);
+      expect(spool.countPending()).toBe(0);
+
+      // Revising chat B's message '5' MUST NOT alter chat A's signal!
+      spool.appendInbound({
+        type: 'message_revise',
+        platform: 'telegram',
+        sourceId: '5',
+        channelId: 'telegram:-1002',
+        channelKind: 'group',
+        senderRef: '222',
+        isSelfBot: false,
+        revisedAt: 1750000009000,
+        body: 'Edited message 5 in chat B',
+      });
+      const drainedRev = await drainSpoolBatch({ spool, client: chClient });
+      expect(drainedRev).toBe(1);
+
+      const sigA = await chClient.signalGet('telegram:telegram:-1001:5');
+      const sigB = await chClient.signalGet('telegram:telegram:-1002:5');
+      expect(sigA.signal.rev).toBe(1);
+      expect(sigB.signal.rev).toBe(2);
+    } finally {
+      spool.close();
+    }
+  });
 });

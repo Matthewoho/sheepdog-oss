@@ -26,6 +26,10 @@ function clampSectionMrkdwn(text: string): string {
   return `${text.slice(0, SLACK_SECTION_MAX_CHARS - suffix.length)}${suffix}`;
 }
 
+function escapeSlackMrkdwn(raw: string): string {
+  return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function formatCodeFencedBody(raw: string): string {
   const safe = sanitizeCardText(raw).replace(/```/g, "'''");
   return `\`\`\`\n${safe}\n\`\`\``;
@@ -57,15 +61,15 @@ export function buildSlackBlocks(message: OutboundMessage): SlackBlockPayload {
 
   const lines: string[] = [];
   if (safeSummary !== undefined && safeSummary.length > 0) {
-    lines.push(`*${safeSummary}*`);
+    lines.push(`*${escapeSlackMrkdwn(safeSummary)}*`);
   }
   if (message.kind === 'approval_card' || message.kind === 'ask') {
     lines.push(formatCodeFencedBody(message.body));
   } else {
-    lines.push(safeBody);
+    lines.push(escapeSlackMrkdwn(safeBody));
   }
   if (safeNotice !== undefined && safeNotice.length > 0) {
-    lines.push(`_${safeNotice}_`);
+    lines.push(`_${escapeSlackMrkdwn(safeNotice)}_`);
   }
 
   blocks.push({
@@ -141,7 +145,9 @@ export function buildSlackCardUpdateBlocks(update: ChannelCardUpdate): {
       },
     });
   }
-  const sectionText = clampSectionMrkdwn(`*[${safeStatus}]*\n${safeBody}`);
+  const sectionText = clampSectionMrkdwn(
+    `*[${escapeSlackMrkdwn(safeStatus)}]*\n${escapeSlackMrkdwn(safeBody)}`,
+  );
   blocks.push({
     type: 'section',
     text: {

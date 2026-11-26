@@ -24,6 +24,7 @@ export {
   LARK_UUID_MAX_CHARS,
   createExperimentalLarkWsTransport,
   createLarkChannelPlugin,
+  formatLarkUuid,
   normalizeLarkEventPayload,
   parseLarkUserCount,
   type LarkChannelOptions,

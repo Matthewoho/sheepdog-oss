@@ -249,7 +249,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
     ws: WebSocket,
     rawText: string,
     sink: ChannelInboundSink,
-  ): Promise<'ok' | 'halt' | 'reconnect'> {
+  ): Promise<'ok' | 'hello_ok' | 'halt' | 'reconnect'> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawText);
@@ -269,7 +269,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         );
         return 'halt';
       }
-      return 'ok';
+      return 'hello_ok';
     }
 
     if (envType === 'disconnect') {
@@ -647,8 +647,9 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
               }, sleepDriftCheckMs);
               driftTimer.unref();
 
+              let envelopeChain: Promise<void> = Promise.resolve();
+
               ws.addEventListener('open', () => {
-                backoffMs = reconnectBaseDelayMs;
                 if (!connectedOnce) {
                   connectedOnce = true;
                   firstConnectGate.resolve();
@@ -657,9 +658,13 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
 
               ws.addEventListener('message', (ev) => {
                 const rawText = wsMessageDataToString(ev.data);
-                void processSocketEnvelope(ws, rawText, sink)
-                  .then((action) => {
-                    if (action === 'halt') {
+                envelopeChain = envelopeChain.then(async () => {
+                  if (settled) return;
+                  try {
+                    const action = await processSocketEnvelope(ws, rawText, sink);
+                    if (action === 'hello_ok') {
+                      backoffMs = reconnectBaseDelayMs;
+                    } else if (action === 'halt') {
                       halted = true;
                       try {
                         ws.close(1000, 'halted');
@@ -675,8 +680,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
                       }
                       finish();
                     }
-                  })
-                  .catch(() => {
+                  } catch {
                     // Spool failed -> intentionally DO NOT send ACK; close socket so Slack redelivers on reconnect!
                     try {
                       ws.close(1011, 'spool_failure');
@@ -684,7 +688,8 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
                       // ignore
                     }
                     finish();
-                  });
+                  }
+                });
               });
 
               ws.addEventListener('error', () => {
@@ -712,7 +717,14 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         }
       })();
 
-      await firstConnectPromise;
+      try {
+        await firstConnectPromise;
+      } catch (err) {
+        ac.abort();
+        if (inboundAbort === ac) inboundAbort = null;
+        inboundLoop = null;
+        throw err;
+      }
     },
 
     async stopInbound(): Promise<void> {

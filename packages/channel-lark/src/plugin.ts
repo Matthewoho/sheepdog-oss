@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   ChannelDeliveryError,
   parseCanonicalChannelId,
@@ -29,6 +30,18 @@ import {
 /** 50-minute safety margin inside Lark's 1-hour `uuid` deduplication window (Spec 006 §3.4 / §3.7). */
 export const LARK_UUID_IDEMPOTENCY_WINDOW_MS = 3_000_000;
 export const LARK_UUID_MAX_CHARS = 50;
+
+/**
+ * Produces a collision-free Lark `uuid` within the 50-char API limit (leaving room for `_txt` fallback).
+ * Long keys (e.g. `card:<askRef>:<channelId>`) are SHA-256 hashed instead of prefix-truncated.
+ */
+export function formatLarkUuid(idempotencyKey: string): string {
+  if (idempotencyKey.length <= LARK_UUID_MAX_CHARS - 4) {
+    return idempotencyKey;
+  }
+  const digest = createHash('sha256').update(idempotencyKey, 'utf8').digest('hex').slice(0, 42);
+  return `sd_${digest}`;
+}
 
 export const LARK_CAPABILITIES: ChannelCapabilities = {
   interactiveCards: true,
@@ -425,12 +438,14 @@ export function createExperimentalLarkWsTransport(options: {
             await new Promise<void>((resolveSession) => {
               let settled = false;
               let pingTimer: NodeJS.Timeout | null = null;
+              let stableTimer: NodeJS.Timeout | null = null;
               let pingSeq = 1n;
 
               const finish = (): void => {
                 if (!settled) {
                   settled = true;
                   if (pingTimer !== null) clearInterval(pingTimer);
+                  if (stableTimer !== null) clearTimeout(stableTimer);
                   ac.signal.removeEventListener('abort', onAbortWs);
                   if (activeWs === ws) activeWs = null;
                   resolveSession();
@@ -448,7 +463,11 @@ export function createExperimentalLarkWsTransport(options: {
               ac.signal.addEventListener('abort', onAbortWs, { once: true });
 
               ws.addEventListener('open', () => {
-                backoffMs = options.reconnectBaseDelayMs ?? 1_000;
+                // Only reset reconnect backoff after connection stays stable >= 5s (prevent immediate-drop thrash)
+                stableTimer = setTimeout(() => {
+                  backoffMs = options.reconnectBaseDelayMs ?? 1_000;
+                }, 5_000);
+                stableTimer.unref();
                 pingTimer = setInterval(() => {
                   if (ws.readyState === globalThis.WebSocket.OPEN) {
                     ws.send(buildPbbp2PingFrame(serviceId, pingSeq));
@@ -565,7 +584,14 @@ export function createExperimentalLarkWsTransport(options: {
         }
       })();
 
-      await firstReady;
+      try {
+        await firstReady;
+      } catch (err) {
+        ac.abort();
+        if (abortCtrl === ac) abortCtrl = null;
+        loopPromise = null;
+        throw err;
+      }
     },
 
     async stop(): Promise<void> {
@@ -774,7 +800,7 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
 
     async send(message: OutboundMessage, signal?: AbortSignal): Promise<ChannelSendResult> {
       const token = await getTenantAccessToken(signal);
-      const uuid = message.idempotencyKey.slice(0, LARK_UUID_MAX_CHARS);
+      const uuid = formatLarkUuid(message.idempotencyKey);
       const useCard =
         message.kind === 'approval_card' ||
         (message.actionButtons !== undefined && message.actionButtons.length > 0);
@@ -957,7 +983,7 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
 
       const chatMode = getStr(dataObj, 'chat_mode');
       const groupMsgType = getStr(dataObj, 'group_message_type');
-      const external = getBool(dataObj, 'external') === true;
+      const externalOpt = getBool(dataObj, 'external');
       const now = Date.now();
 
       if (chatMode === 'p2p') {
@@ -966,11 +992,16 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
         return {
           channelId: parsed.canonical,
           channelKind: 'dm',
-          hasExternalOrg: external || !peerInternal,
+          hasExternalOrg: externalOpt === true || !peerInternal,
           memberCount: 2,
           observedAt: now,
           ttlMs: audienceTtlMs,
         };
+      }
+
+      // Fail closed if Feishu omitted the boolean `external` flag on a group chat!
+      if (externalOpt === undefined) {
+        return null;
       }
 
       const userCount = parseLarkUserCount(Reflect.get(dataObj, 'user_count'));
@@ -984,7 +1015,7 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
       return {
         channelId: parsed.canonical,
         channelKind,
-        hasExternalOrg: external,
+        hasExternalOrg: externalOpt,
         memberCount: userCount,
         observedAt: now,
         ttlMs: audienceTtlMs,

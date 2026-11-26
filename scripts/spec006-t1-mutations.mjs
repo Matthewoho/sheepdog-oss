@@ -319,7 +319,7 @@ const MUTATIONS = [
     testCmd: ['pnpm', '--filter', '@sheepdog/channel-slack', 'exec', 'vitest', 'run', 'test/slack-e2e.test.ts'],
   },
   {
-    id: 'M15',
+    id: 'M15a',
     desc: 'Send Slack Socket Mode ACK BEFORE committing event to channel-spool.db',
     edits: [
       {
@@ -340,6 +340,41 @@ const MUTATIONS = [
     ],
     buildPkgs: ['@sheepdog/channel-slack'],
     testCmd: ['pnpm', '--filter', '@sheepdog/channel-slack', 'exec', 'vitest', 'run', 'test/slack-e2e.test.ts'],
+  },
+  {
+    id: 'M15b',
+    desc: 'Advance and persist Telegram offset BEFORE committing event to channel-spool.db',
+    edits: [
+      {
+        relFile: 'packages/channel-telegram/src/plugin.ts',
+        old: `                if (normalized.event !== null) {
+                  await sink.onEvent(normalized.event);
+                }
+                if (normalized.callbackQueryId !== undefined) {
+                  await callTelegramApi(
+                    'answerCallbackQuery',
+                    { callback_query_id: normalized.callbackQueryId },
+                    { signal: ac.signal },
+                  ).catch(() => undefined);
+                }
+                currentOffset = Math.max(currentOffset, updateId + 1);
+                writePersistedOffsetAtomic(options.offsetFilePath, currentOffset);`,
+        next: `                currentOffset = Math.max(currentOffset, updateId + 1);
+                writePersistedOffsetAtomic(options.offsetFilePath, currentOffset);
+                if (normalized.event !== null) {
+                  await sink.onEvent(normalized.event);
+                }
+                if (normalized.callbackQueryId !== undefined) {
+                  await callTelegramApi(
+                    'answerCallbackQuery',
+                    { callback_query_id: normalized.callbackQueryId },
+                    { signal: ac.signal },
+                  ).catch(() => undefined);
+                }`,
+      },
+    ],
+    buildPkgs: ['@sheepdog/channel-telegram'],
+    testCmd: ['pnpm', '--filter', '@sheepdog/channel-telegram', 'exec', 'vitest', 'run', 'test/telegram-e2e.test.ts'],
   },
   {
     id: 'M16',

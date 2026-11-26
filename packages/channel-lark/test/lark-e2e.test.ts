@@ -19,6 +19,7 @@ import {
   createLarkChannelPlugin,
   decodePbbp2Frame,
   encodePbbp2Frame,
+  formatLarkUuid,
   getPbbp2Header,
   parseLarkUserCount,
   parseLarkWebhookEvent,
@@ -217,6 +218,13 @@ async function startMockLarkServer(): Promise<{
           reply(200, {
             code: 0,
             data: { chat_mode: 'p2p', external: false, owner_id: 'ou_test_owner_0001' },
+          });
+          return;
+        }
+        if (chatId === 'oc_test_missing_ext') {
+          reply(200, {
+            code: 0,
+            data: { chat_mode: 'group', user_count: '8' },
           });
           return;
         }
@@ -553,7 +561,15 @@ describe('Spec 006 Wave 2 C9: @sheepdog/channel-lark E2E', () => {
       expect(await plugin.fetchAudience!('lark:oc_test_bad_count')).toBeNull();
       const p2pAud = await plugin.fetchAudience!('lark:oc_test_p2p_int');
       expect(p2pAud).toMatchObject({ channelKind: 'dm', hasExternalOrg: false, memberCount: 2 });
+      expect(await plugin.fetchAudience!('lark:oc_test_missing_ext')).toBeNull();
       expect(LARK_CAPABILITIES.idempotencyWindowMs).toBe(LARK_UUID_IDEMPOTENCY_WINDOW_MS);
+
+      // P2-8: Long >50-char idempotency keys hash deterministically without prefix collision
+      const u1 = formatLarkUuid(`card:${'a'.repeat(50)}:lark:oc_test_chat_1`);
+      const u2 = formatLarkUuid(`card:${'a'.repeat(50)}:lark:oc_test_chat_2`);
+      expect(u1.length).toBeLessThanOrEqual(46);
+      expect(u2.length).toBeLessThanOrEqual(46);
+      expect(u1).not.toBe(u2);
     } finally {
       spool.close();
       await mock.close();

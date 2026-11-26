@@ -197,19 +197,16 @@ afterEach(() => {
 });
 
 describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
-  it('enforces Spool-Before-Offset (M15), halts on 409 & active webhook, guards 64B callback_data, redacts URL bot tokens, tolerates not-modified edits, and marks non-private chats external', async () => {
+  it('enforces Spool-Before-Offset (M15b), active-webhook halt, and cross-chat message_id isolation (P1-1)', async () => {
     const botToken = '123456789:AAFakeSecretTelegramToken_9876543210';
     const mock = await startMockTelegramServer(botToken);
-    const dataDir = makeTmp('sd2-tg-e2e-');
+    const dataDir = makeTmp('sd2-tg-spool-');
     const offsetPath = join(dataDir, 'tg.offset');
     const spool = new ChannelInboundSpool({ dataDir });
-    const redactor = new SecretRedactor();
-
     const plugin = createTelegramChannelPlugin({
       botToken,
       apiBaseUrl: mock.baseUrl,
       offsetFilePath: offsetPath,
-      redactor,
       internalUserIds: ['10001'],
       pollTimeoutSec: 1,
     });
@@ -219,7 +216,7 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
       expect(TELEGRAM_CAPABILITIES.idempotencyWindowMs).toBe(0);
       expect(TELEGRAM_CAPABILITIES.maxCallbackBytes).toBe(TELEGRAM_MAX_CALLBACK_BYTES);
 
-      // 1. Active webhook MUST be rejected immediately on probe & startInbound (competing consumer!)
+      // Active webhook MUST be rejected immediately on probe & startInbound (competing consumer!)
       mock.state.webhookUrl = 'https://other-bot.example/webhook';
       const badProbe = await plugin.probe();
       expect(badProbe.ok).toBe(false);
@@ -237,7 +234,7 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
       expect(webhookHaltCalled).toBe(true);
       expect(mock.state.getUpdatesRequests).toHaveLength(0);
 
-      // Clear webhook -> normal polling
+      // Clear webhook -> Spool-Before-Offset crash test (M15b)
       mock.state.webhookUrl = '';
       mock.state.updatesQueue.push(
         {
@@ -261,7 +258,6 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
         },
       );
 
-      // 2. Spool-Before-Offset crash test (M15): crash on first sink.onEvent -> offset MUST NOT advance!
       let failOnce = true;
       const events: ChannelInboundEvent[] = [];
       const ac = new AbortController();
@@ -281,8 +277,9 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
         ac.signal,
       );
 
-      await waitUntil(() => events.length === 2 && existsSync(offsetPath) && readFileSync(offsetPath, 'utf8').trim() === '702');
-      // Verify update_id 700 was retried and NEVER lost, and offset advanced to 702 only after spool commit!
+      await waitUntil(
+        () => events.length === 2 && existsSync(offsetPath) && readFileSync(offsetPath, 'utf8').trim() === '702',
+      );
       expect(events[0]?.type).toBe('message_upsert');
       expect(events[1]?.type).toBe('action_callback');
       expect(readFileSync(offsetPath, 'utf8').trim()).toBe('702');
@@ -290,9 +287,61 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
       expect(mock.state.getUpdatesRequests[0]?.allowed_updates).toContain('chat_member');
       await plugin.stopInbound!();
 
-      // 3. HTTP 409 Conflict -> halts immediately, NEVER retries!
-      mock.state.conflictOnGetUpdates = true;
-      mock.state.conflict409SentCount = 0;
+      // P1-1 regression: two different supergroups with identical message_id=5 MUST yield distinct sourceIds and spool rows!
+      const chatAMsg = normalizeTelegramUpdate(
+        {
+          update_id: 901,
+          message: {
+            message_id: 5,
+            chat: { id: -1001, type: 'supergroup' },
+            from: { id: 101, is_bot: false },
+            date: 1750000001,
+            text: 'Group A msg 5',
+          },
+        },
+        undefined,
+      );
+      const chatBMsg = normalizeTelegramUpdate(
+        {
+          update_id: 902,
+          message: {
+            message_id: 5,
+            chat: { id: -1002, type: 'supergroup' },
+            from: { id: 202, is_bot: false },
+            date: 1750000002,
+            text: 'Group B msg 5',
+          },
+        },
+        undefined,
+      );
+      expect(chatAMsg.event?.type).toBe('message_upsert');
+      expect(chatBMsg.event?.type).toBe('message_upsert');
+      if (chatAMsg.event?.type === 'message_upsert' && chatBMsg.event?.type === 'message_upsert') {
+        expect(chatAMsg.event.sourceId).toBe('-1001:5');
+        expect(chatBMsg.event.sourceId).toBe('-1002:5');
+      }
+      const spA = spool.appendInbound(chatAMsg.event!);
+      const spB = spool.appendInbound(chatBMsg.event!);
+      expect(spA.inserted).toBe(true);
+      expect(spB.inserted).toBe(true);
+      expect(spA.dedupKey).not.toBe(spB.dedupKey);
+    } finally {
+      spool.close();
+      await mock.close();
+    }
+  });
+
+  it('halts immediately on HTTP 409 Conflict with zero retries', async () => {
+    const botToken = '123456789:AAFakeSecretTelegramToken_409Conflict';
+    const mock = await startMockTelegramServer(botToken);
+    mock.state.conflictOnGetUpdates = true;
+    const plugin = createTelegramChannelPlugin({
+      botToken,
+      apiBaseUrl: mock.baseUrl,
+      pollTimeoutSec: 1,
+    });
+
+    try {
       let conflictDetected = 0;
       await plugin.startInbound!(
         {
@@ -304,11 +353,28 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
         new AbortController().signal,
       );
       await waitUntil(() => conflictDetected === 1);
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 250));
       expect(mock.state.conflict409SentCount).toBe(1);
+      expect(mock.state.getUpdatesRequests).toHaveLength(1);
       await plugin.stopInbound!();
+    } finally {
+      await mock.close();
+    }
+  });
 
-      // 4. callback_data > 64 bytes MUST throw permanent error; 36-byte act_<32hex> succeeds!
+  it('guards 64B callback_data, tolerates not-modified edits, scrubs bot tokens from errors, classifies audience, and refuses migrate_to_chat_id auto-follow', async () => {
+    const botToken = '123456789:AAFakeSecretTelegramToken_SendAudit01';
+    const mock = await startMockTelegramServer(botToken);
+    const redactor = new SecretRedactor();
+    const plugin = createTelegramChannelPlugin({
+      botToken,
+      apiBaseUrl: mock.baseUrl,
+      redactor,
+      internalUserIds: ['10001'],
+    });
+
+    try {
+      // callback_data > 64 bytes MUST throw permanent error; 36-byte act_<32hex> succeeds!
       await expect(
         plugin.send({
           outboxId: 'ob_tg_big',
@@ -317,9 +383,7 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
           externalChannelId: '10001',
           idempotencyKey: 'ob_tg_big',
           body: 'Approve?',
-          actionButtons: [
-            { tokenId: 'x'.repeat(65), actionKind: 'approve', label: 'Too long' },
-          ],
+          actionButtons: [{ tokenId: 'x'.repeat(65), actionKind: 'approve', label: 'Too long' }],
         }),
       ).rejects.toSatisfy((e: unknown) => e instanceof ChannelDeliveryError && e.errorKind === 'permanent');
 
@@ -336,7 +400,7 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
       });
       expect(sent.externalMessageId).toBe('501');
 
-      // 5. editMessageText tolerates "message is not modified" as success!
+      // editMessageText tolerates "message is not modified" as success!
       mock.state.returnNotModifiedOnEdit = true;
       await expect(
         plugin.updateMessage!(
@@ -345,7 +409,7 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
         ),
       ).resolves.toBeUndefined();
 
-      // 6. SecretRedactor scrubs botToken from ALL thrown errors!
+      // SecretRedactor scrubs botToken from ALL thrown errors!
       mock.state.return500OnSend = true;
       let caughtErrMsg = '';
       try {
@@ -364,7 +428,7 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
       expect(caughtErrMsg).not.toContain(botToken);
       expect(caughtErrMsg).not.toContain('AAFakeSecretTelegramToken');
 
-      // 7. Audience classification: non-private ALWAYS hasExternalOrg=true; private checks internalUserIds
+      // Audience classification: non-private ALWAYS hasExternalOrg=true; private checks internalUserIds
       const intDm = await plugin.fetchAudience!('telegram:10001');
       expect(intDm).toMatchObject({ channelKind: 'dm', hasExternalOrg: false, memberCount: 2 });
       const extDm = await plugin.fetchAudience!('telegram:20002');
@@ -376,7 +440,7 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
         memberCount: 27,
       });
 
-      // 8. migrate_to_chat_id MUST NOT auto-follow to the new chat; emits audience_changed on old chat!
+      // migrate_to_chat_id MUST NOT auto-follow to the new chat; emits audience_changed on old chat!
       const mig = normalizeTelegramUpdate(
         {
           update_id: 900,
@@ -393,7 +457,6 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
         channelId: 'telegram:-12345',
       });
     } finally {
-      spool.close();
       await mock.close();
     }
   });

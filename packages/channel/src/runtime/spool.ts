@@ -137,16 +137,20 @@ function acquireSpoolLock(dataDir: string): () => void {
 function deriveDedupKey(ev: ChannelInboundEvent): string {
   switch (ev.type) {
     case 'message_upsert':
-      return `upsert:${ev.platform}:${ev.sourceId}`;
+      return `upsert:${ev.channelId}:${ev.sourceId}`;
     case 'message_revise':
-      return `revise:${ev.platform}:${ev.sourceId}:${String(ev.revisedAt)}`;
+      return `revise:${ev.channelId}:${ev.sourceId}:${String(ev.revisedAt)}`;
     case 'message_redact':
-      return `redact:${ev.platform}:${ev.sourceId}`;
+      return `redact:${ev.channelId}:${ev.sourceId}`;
     case 'action_callback':
       return `action:${ev.platform}:${ev.callbackId}`;
     case 'audience_changed':
       return `audience:${ev.platform}:${ev.channelId}:${String(ev.observedAt)}`;
   }
+}
+
+function scopedSourceIdForChannel(channelId: string, sourceId: string): string {
+  return `${channelId}:${sourceId}`;
 }
 
 function readStrCol(r: object, k: string): string {
@@ -604,7 +608,7 @@ function buildSkeletonBaseFromUpsert(
 ): SignalSkeletonBase {
   return {
     source: ev.platform,
-    sourceId: ev.sourceId,
+    sourceId: scopedSourceIdForChannel(ev.channelId, ev.sourceId),
     channel: {
       id: ev.channelId,
       kind: ev.channelKind,
@@ -629,7 +633,7 @@ export function toIntakeSourceRecord(ev: ChannelInboundEvent): SourceRecord | nu
     if (ev.isSelfBot) return null;
     return {
       kind: 'upsert',
-      sourceId: ev.sourceId,
+      sourceId: scopedSourceIdForChannel(ev.channelId, ev.sourceId),
       body: ev.body,
       skeleton: buildSkeletonBaseFromUpsert(ev),
     };
@@ -637,7 +641,7 @@ export function toIntakeSourceRecord(ev: ChannelInboundEvent): SourceRecord | nu
   if (ev.type === 'message_redact') {
     return {
       kind: 'gone',
-      sourceId: ev.sourceId,
+      sourceId: scopedSourceIdForChannel(ev.channelId, ev.sourceId),
     };
   }
   return null;
@@ -704,7 +708,10 @@ export async function drainSpoolBatch(options: {
         processed += 1;
         continue;
       }
-      const signalId = makeSignalId(ev.platform, ev.sourceId);
+      const signalId = makeSignalId(
+        ev.platform,
+        scopedSourceIdForChannel(ev.channelId, ev.sourceId),
+      );
       const base = buildSkeletonBaseFromUpsert(ev);
       const prepared = prepareUpsertBody(signalId, base, ev.body);
       const fullSkeleton = buildFullSkeleton(
@@ -750,7 +757,10 @@ export async function drainSpoolBatch(options: {
         processed += 1;
         continue;
       }
-      const signalId = makeSignalId(ev.platform, ev.sourceId);
+      const signalId = makeSignalId(
+        ev.platform,
+        scopedSourceIdForChannel(ev.channelId, ev.sourceId),
+      );
       if (uncertainSignals.has(signalId)) {
         continue;
       }
@@ -823,7 +833,10 @@ export async function drainSpoolBatch(options: {
     }
 
     if (ev.type === 'message_redact') {
-      const signalId = makeSignalId(ev.platform, ev.sourceId);
+      const signalId = makeSignalId(
+        ev.platform,
+        scopedSourceIdForChannel(ev.channelId, ev.sourceId),
+      );
       if (uncertainSignals.has(signalId)) {
         continue;
       }
