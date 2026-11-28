@@ -1,10 +1,118 @@
-import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { accessSync, constants, existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { SheepdogClient } from '@sheepdog/client';
 import type { HostKind, HostPlugin } from '@sheepdog/delivery';
-import { AntigravityDesktopHost } from '@sheepdog/host-antigravity';
+import { AntigravityDesktopHost, type AgentApiEnv } from '@sheepdog/host-antigravity';
 import { SheepdogOrchestrator } from '@sheepdog/orchestrator';
 import { loadConfiguredProfile } from './config.js';
+
+function isExecutable(p: string): boolean {
+  try {
+    accessSync(p, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveAgentApiBinary(): string | undefined {
+  const fromEnv = process.env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
+  if (fromEnv !== undefined && fromEnv.length > 0 && isExecutable(fromEnv)) {
+    return fromEnv;
+  }
+  const candidates = [
+    '/Applications/Antigravity.app/Contents/Resources/app/bin/agentapi',
+    '/Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/agentapi',
+    join(homedir(), '.local', 'bin', 'agentapi'),
+  ];
+  for (const c of candidates) {
+    if (isExecutable(c)) return c;
+  }
+  try {
+    const found = execFileSync('which', ['agentapi'], {
+      encoding: 'utf8',
+      timeout: 2_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (found.length > 0 && isExecutable(found)) return found;
+  } catch {
+    // not in PATH
+  }
+  return undefined;
+}
+
+/**
+ * Discovers live Antigravity Desktop Language Server & `agentapi` environment:
+ * 1. Prefers live `ANTIGRAVITY_*` env vars injected by Antigravity sidecar runtime.
+ * 2. Falls back to read-only local process inspection (`ps` + `lsof`) on macOS.
+ */
+function discoverAntigravityDesktopEnv(): Promise<AgentApiEnv> {
+  const exe = resolveAgentApiBinary();
+  const appDataDir =
+    process.env.ANTIGRAVITY_APP_DATA_DIR?.trim() || join(homedir(), '.gemini', 'antigravity');
+  const envAddr = process.env.ANTIGRAVITY_LS_ADDRESS?.trim();
+  const envCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+  const projectId = process.env.ANTIGRAVITY_PROJECT_ID?.trim();
+  const sourceMetadata = process.env.ANTIGRAVITY_SOURCE_METADATA?.trim();
+
+  if (exe !== undefined && envAddr !== undefined && envAddr.length > 0 && envCsrf !== undefined && envCsrf.length > 0) {
+    return Promise.resolve({
+      ANTIGRAVITY_AGENTAPI_EXE: exe,
+      ANTIGRAVITY_LS_ADDRESS: envAddr,
+      ANTIGRAVITY_CSRF_TOKEN: envCsrf,
+      ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+      ...(projectId !== undefined && projectId.length > 0 ? { ANTIGRAVITY_PROJECT_ID: projectId } : {}),
+      ...(sourceMetadata !== undefined && sourceMetadata.length > 0
+        ? { ANTIGRAVITY_SOURCE_METADATA: sourceMetadata }
+        : {}),
+    });
+  }
+
+  // Fallback: discover live language_server process CSRF token & listening loopback port
+  if (exe !== undefined) {
+    try {
+      const psOut = execFileSync('ps', ['-eo', 'pid=,command='], {
+        encoding: 'utf8',
+        timeout: 3_000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      for (const line of psOut.split('\n')) {
+        if (!line.includes('language_server') || !line.includes('--csrf_token')) continue;
+        const mPid = /^\s*(\d+)\s+/.exec(line);
+        const mCsrf = /--csrf_token(?:=|\s+)([^\s]+)/.exec(line);
+        if (mPid?.[1] === undefined || mCsrf?.[1] === undefined) continue;
+        const pid = mPid[1];
+        const csrf = mCsrf[1];
+        const lsofOut = execFileSync('lsof', ['-a', '-p', pid, '-iTCP', '-sTCP:LISTEN', '-P', '-n'], {
+          encoding: 'utf8',
+          timeout: 3_000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const mPort = /127\.0\.0\.1:(\d+)\s+\(LISTEN\)/.exec(lsofOut);
+        if (mPort?.[1] !== undefined) {
+          return Promise.resolve({
+            ANTIGRAVITY_AGENTAPI_EXE: exe,
+            ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${mPort[1]}`,
+            ANTIGRAVITY_CSRF_TOKEN: csrf,
+            ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+          });
+        }
+      }
+    } catch {
+      // fall through to explicit error
+    }
+  }
+
+  return Promise.reject(
+    new Error(
+      'Unable to discover live Antigravity Desktop environment (ANTIGRAVITY_AGENTAPI_EXE / ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN)',
+    ),
+  );
+}
 
 interface OrchestratorWorkerBootstrap {
   readonly dataDir: string;
@@ -127,11 +235,31 @@ async function main(): Promise<void> {
           token: cfg.orchestratorToken,
         });
 
+        const mcpConfigPath = join(homedir(), '.gemini', 'antigravity', 'mcp_config.json');
+        const expectedMcpBin = resolve(
+          dirname(fileURLToPath(import.meta.url)),
+          '..',
+          '..',
+          'mcp',
+          'dist',
+          'bin',
+          'sd2-mcp.js',
+        );
         const hosts = new Map<HostKind, HostPlugin>();
         hosts.set(
           'antigravity-desktop',
           new AntigravityDesktopHost({
             envCachePath: join(cfg.dataDir, 'agentapi-env.json'),
+            discoverEnv: discoverAntigravityDesktopEnv,
+            ...(existsSync(mcpConfigPath) && existsSync(expectedMcpBin)
+              ? {
+                  mcpProbe: {
+                    mcpConfigPath,
+                    serverName: 'sheepdog',
+                    expectedBinaryPath: expectedMcpBin,
+                  },
+                }
+              : {}),
           }),
         );
 

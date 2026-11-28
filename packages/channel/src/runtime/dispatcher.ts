@@ -109,9 +109,11 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
       : undefined;
 
   const cardTone =
-    cardToneVal === 'amber' || cardToneVal === 'blue' || cardToneVal === 'neutral'
-      ? cardToneVal
-      : undefined;
+    cardToneVal === 'orange'
+      ? 'amber'
+      : cardToneVal === 'amber' || cardToneVal === 'blue' || cardToneVal === 'neutral'
+        ? cardToneVal
+        : undefined;
 
   return {
     outboxId: entry.outboxId,

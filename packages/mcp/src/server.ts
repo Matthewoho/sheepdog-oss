@@ -5,7 +5,6 @@ import type { Readable, Writable } from 'node:stream';
 import { SheepdogClient, SheepdogRpcError } from '@sheepdog/client';
 import {
   DeliverySchema,
-  ObligationSchema,
   RiskTagSchema,
   type RiskTag,
 } from '@sheepdog/kernel';
@@ -18,7 +17,8 @@ export const MCP_PROTOCOL_VERSION = '2025-06-18';
 
 export interface McpServerOptions {
   readonly dataDir: string;
-  readonly partyId: string;
+  /** Optional in shared desktop host-adapter mode (e.g. Antigravity Desktop global mcp_config.json), where sd2d derives partyId from bound sessionId. */
+  readonly partyId?: string;
   readonly token: string;
   readonly boundSessionId?: string;
   readonly boundDeliveryId?: string;
@@ -585,85 +585,51 @@ export class SheepdogMcpServer {
             true,
           );
         }
-        const obRes = await this.client.queryObligation(parsed.data.obligationId);
-        const obParsed = ObligationSchema.safeParse(obRes.obligation);
-        if (!obParsed.success) {
-          return makeToolResult({ ok: false, error: 'invalid_obligation_state' }, true);
-        }
         const p = parsed.data;
-        const cmdId = `mcp:ob:${p.action}:${p.obligationId}:${randomUUID().slice(0, 12)}`;
-        let cmdType: string;
-        let cmdPayload: Record<string, unknown>;
-        switch (p.action) {
-          case 'acknowledge':
-            cmdType = 'obligation.acknowledge';
-            cmdPayload = { obligationId: p.obligationId };
-            break;
-          case 'claim':
-            cmdType = 'obligation.claim';
-            cmdPayload = {
-              obligationId: p.obligationId,
-              source: 'debtor',
-              ...(p.note !== undefined ? { note: p.note } : {}),
-            };
-            break;
-          case 'confirm':
-            cmdType = 'obligation.confirm';
-            cmdPayload = { obligationId: p.obligationId };
-            break;
-          case 'dispute':
-            if (p.reason === undefined) {
-              return makeToolResult(
-                { ok: false, error: 'invalid_arguments', message: 'dispute requires reason' },
-                true,
-              );
-            }
-            cmdType = 'obligation.dispute';
-            cmdPayload = { obligationId: p.obligationId, reason: p.reason };
-            break;
-          case 'settle':
-            return makeToolResult(
-              {
-                ok: false,
-                error: 'forbidden_self_settle',
-                message:
-                  "Only 'system' may settle obligations with verified evidence; use action='claim' (debtor) or action='confirm' (creditor).",
-              },
-              true,
-            );
-          case 'drop':
-            if (p.reason === undefined) {
-              return makeToolResult(
-                { ok: false, error: 'invalid_arguments', message: 'drop requires reason' },
-                true,
-              );
-            }
-            cmdType = 'obligation.drop';
-            cmdPayload = { obligationId: p.obligationId, reason: p.reason };
-            break;
-          case 'delegate':
-            if (p.to === undefined || p.ackObligationId === undefined) {
-              return makeToolResult(
-                { ok: false, error: 'invalid_arguments', message: 'delegate requires to and ackObligationId' },
-                true,
-              );
-            }
-            cmdType = 'obligation.delegate';
-            cmdPayload = {
-              obligationId: p.obligationId,
-              to: p.to,
-              ackObligationId: p.ackObligationId,
-            };
-            break;
+        if (p.action === 'settle') {
+          return makeToolResult(
+            {
+              ok: false,
+              error: 'forbidden_self_settle',
+              message:
+                "Only 'system' may settle obligations with verified evidence; use action='claim' (debtor) or action='confirm' (creditor).",
+            },
+            true,
+          );
         }
-        const submitRes = await this.client.submit({
-          id: cmdId,
-          type: cmdType,
-          actor: this.options.partyId,
-          expectedRev: obParsed.data.rev,
-          payload: cmdPayload,
-        });
-        return makeToolResult(submitRes);
+        if (p.action === 'dispute' && p.reason === undefined) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: 'dispute requires reason' },
+            true,
+          );
+        }
+        if (p.action === 'drop' && p.reason === undefined) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: 'drop requires reason' },
+            true,
+          );
+        }
+        if (p.action === 'delegate' && (p.to === undefined || p.ackObligationId === undefined)) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: 'delegate requires to and ackObligationId' },
+            true,
+          );
+        }
+        // Route through session-verified `gate.obligationUpdate` so both party:* AND shared desktop host
+        // adapters (which are forbidden from direct kernel `submit`) work securely with zero privilege escalation!
+        const gateObRes = await this.client.gateObligationUpdate(
+          {
+            obligationId: p.obligationId,
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+            action: p.action,
+            ...(p.note !== undefined ? { note: p.note } : {}),
+            ...(p.reason !== undefined ? { reason: p.reason } : {}),
+            ...(p.to !== undefined ? { to: p.to } : {}),
+            ...(p.ackObligationId !== undefined ? { ackObligationId: p.ackObligationId } : {}),
+          },
+          this.rpcTimeoutMs,
+        );
+        return makeToolResult(gateObRes, !gateObRes.ok);
       }
 
       case 'sheepdog_receipt': {
@@ -896,19 +862,14 @@ export class SheepdogMcpServer {
           ctxRes.rulesAcked || this.ackedVersionsByDelivery.get(del.id) === policyVersion;
 
         if (!ctxRes.rulesAcked) {
-          const submitRes = await this.client.submit({
-            id: `mcp:ackRules:${del.id}:${policyVersion}:${String(del.rev)}`,
-            type: 'delivery.ackRules',
-            actor: this.options.partyId,
-            expectedRev: del.rev,
-            payload: { deliveryId: del.id, state: 'read' },
-          });
-          if ('outcome' in submitRes && submitRes.outcome === 'rejected') {
-            return makeToolResult(
-              { ok: false, error: submitRes.rejection.code, message: submitRes.rejection.message },
-              true,
-            );
-          }
+          await this.client.gateAckRules(
+            {
+              deliveryId: del.id,
+              ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+              policyVersion,
+            },
+            this.rpcTimeoutMs,
+          );
         }
         this.ackedVersionsByDelivery.set(del.id, policyVersion);
         const rules = alreadyAckedSameVersion ? (compactRules ?? fullRules.slice(0, 1000)) : fullRules;

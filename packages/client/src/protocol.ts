@@ -517,6 +517,49 @@ export const GateReceiptResultSchema = z
   .strict();
 export type GateReceiptResult = z.infer<typeof GateReceiptResultSchema>;
 
+export const GateAckRulesParamsSchema = z
+  .object({
+    deliveryId: NonEmptyStringSchema,
+    sessionId: NonEmptyStringSchema.optional(),
+    policyVersion: NonEmptyStringSchema.optional(),
+  })
+  .strict();
+export type GateAckRulesParams = z.infer<typeof GateAckRulesParamsSchema>;
+
+export const GateAckRulesResultSchema = z
+  .object({
+    ok: z.literal(true),
+    deliveryId: NonEmptyStringSchema,
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type GateAckRulesResult = z.infer<typeof GateAckRulesResultSchema>;
+
+export const GateObligationUpdateParamsSchema = z
+  .object({
+    obligationId: NonEmptyStringSchema,
+    sessionId: NonEmptyStringSchema.optional(),
+    action: z.enum(['acknowledge', 'claim', 'confirm', 'dispute', 'drop', 'delegate']),
+    note: z.string().optional(),
+    reason: z.string().optional(),
+    to: NonEmptyStringSchema.optional(),
+    ackObligationId: NonEmptyStringSchema.optional(),
+  })
+  .strict();
+export type GateObligationUpdateParams = z.infer<typeof GateObligationUpdateParamsSchema>;
+
+export const GateObligationUpdateResultSchema = z
+  .object({
+    ok: z.boolean(),
+    outcome: z.enum(['accepted', 'rejected']),
+    obligationId: NonEmptyStringSchema,
+    errorCode: z.string().optional(),
+    message: z.string().optional(),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type GateObligationUpdateResult = z.infer<typeof GateObligationUpdateResultSchema>;
+
 export const SaySubmitOptionSchema = z
   .object({
     id: NonEmptyStringSchema,

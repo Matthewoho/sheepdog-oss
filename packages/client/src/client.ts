@@ -14,6 +14,10 @@ import type {
   ControlSubmitParams,
   ControlSubmitResult,
   EventsReadResult,
+  GateAckRulesParams,
+  GateAckRulesResult,
+  GateObligationUpdateParams,
+  GateObligationUpdateResult,
   GateReceiptParams,
   GateReceiptResult,
   GateStopParams,
@@ -308,6 +312,30 @@ export class SheepdogClient {
     const { connection } = await this.connect();
     try {
       return await connection.gateReceipt(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async gateAckRules(
+    params: GateAckRulesParams,
+    timeoutMs?: number,
+  ): Promise<GateAckRulesResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.gateAckRules(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async gateObligationUpdate(
+    params: GateObligationUpdateParams,
+    timeoutMs?: number,
+  ): Promise<GateObligationUpdateResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.gateObligationUpdate(params, timeoutMs);
     } finally {
       await connection.close().catch(() => undefined);
     }

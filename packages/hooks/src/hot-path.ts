@@ -546,7 +546,16 @@ export async function runHookHotPath(
     };
   }
 
-  if (dataDir === undefined || partyId === undefined) {
+  // Host-global hook mode (e.g. Antigravity Desktop global hooks.json passing --data-dir + --token-file
+  // without --party): routes to sd2d via session_id so sd2d enforces self_protection universally,
+  // enforces full policy on bound Sheepdog sessions, and allows unbound personal windows!
+  const isHostGlobalMode =
+    dataDir !== undefined &&
+    partyId === undefined &&
+    deliveryId === undefined &&
+    tokenFile !== undefined;
+
+  if (!isHostGlobalMode && (dataDir === undefined || partyId === undefined)) {
     return {
       exitCode: 0,
       stdoutJson:
@@ -674,6 +683,14 @@ export async function runHookHotPath(
   const realPaths = filePaths.map((p) => resolveRealPathOrAncestor(p, cwd));
 
   if (token.length === 0) {
+    if (isHostGlobalMode) {
+      // Host token not initialized yet (e.g., before first sd2 init) -> do not brick personal desktop windows
+      return {
+        exitCode: 0,
+        stdoutJson: formatPreToolUseAllow(dialect),
+        connectedToDaemon: false,
+      };
+    }
     return {
       exitCode: 0,
       stdoutJson: formatPreToolUseDeny(
@@ -736,6 +753,34 @@ export async function runHookHotPath(
   }
 
   // Truly OFFLINE (ENOENT / ECONNREFUSED / shutting_down) -> lazy-load offline evaluator!
+  // In host-global desktop mode (partyId === undefined), still enforce self_protection against
+  // dataDir/tokens/sidecars, while allowing normal personal desktop tools instead of bricking the IDE.
+  if (isHostGlobalMode || partyId === undefined) {
+    const normDataDir = resolve(dataDir);
+    const touchesProtected = realPaths.some(
+      (rp) =>
+        rp === normDataDir ||
+        rp.startsWith(`${normDataDir}/`) ||
+        rp.includes('/sidecars/sheepdog') ||
+        rp.includes('/LaunchAgents/'),
+    );
+    if (touchesProtected) {
+      return {
+        exitCode: 0,
+        stdoutJson: formatPreToolUseDeny(
+          dialect,
+          'Offline self_protection: access to Sheepdog state/tokens/sidecar denied while daemon is offline',
+        ),
+        connectedToDaemon: false,
+      };
+    }
+    return {
+      exitCode: 0,
+      stdoutJson: formatPreToolUseAllow(dialect),
+      connectedToDaemon: false,
+    };
+  }
+
   const offlineMod = await import('./offline.js');
   const offlineRes = offlineMod.evaluatePreToolUseOffline({
     dataDir,

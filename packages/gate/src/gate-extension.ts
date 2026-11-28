@@ -8,6 +8,8 @@ import {
   AudienceUpsertParamsSchema,
   CliControlKindSchema,
   ControlSubmitParamsSchema,
+  GateAckRulesParamsSchema,
+  GateObligationUpdateParamsSchema,
   GateReceiptParamsSchema,
   GateStopParamsSchema,
   GateToolCallParamsSchema,
@@ -60,6 +62,7 @@ import {
   getDelivery,
   getGrant,
   getItem,
+  getObligation,
   getParty,
   getSignal,
   isSignalBodyAvailable,
@@ -420,6 +423,8 @@ export const GATE_RPC_METHODS: readonly string[] = [
   'gate.toolCall',
   'gate.stop',
   'gate.receipt',
+  'gate.ackRules',
+  'gate.obligationUpdate',
   'say.submit',
   'query.context',
   'query.signalBody',
@@ -2232,6 +2237,234 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               ok: true,
               deliveryId: delivery.id,
               noteHash,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'gate.ackRules': {
+          const parsed = GateAckRulesParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for gate.ackRules',
+            };
+          }
+          const p = parsed.data;
+          const delivery = getDelivery(ctx.getState(), p.deliveryId);
+          if (delivery === undefined) {
+            return {
+              ok: false,
+              code: 'not_found',
+              message: `Delivery '${p.deliveryId}' not found`,
+            };
+          }
+          let actorPartyId: string;
+          let submitPrincipal: string;
+          if (parsedPrincipal.kind === 'party') {
+            if (isLambPartyId(parsedPrincipal.partyId)) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: 'Lamb sessions cannot acknowledge delivery rules',
+              };
+            }
+            if (delivery.targetParty !== parsedPrincipal.partyId) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: `Delivery '${p.deliveryId}' does not belong to '${parsedPrincipal.partyId}'`,
+              };
+            }
+            actorPartyId = parsedPrincipal.partyId;
+            submitPrincipal = principal;
+          } else if (isHostSystemPrincipal(principal)) {
+            const bound =
+              p.sessionId !== undefined ? sessionIndex.bySession.get(p.sessionId) : undefined;
+            if (bound === undefined || bound.closed === true) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: 'Unbound host session cannot invoke gate.ackRules',
+              };
+            }
+            if (isLambPartyId(bound.ownerParty) || bound.ownerParty !== delivery.targetParty) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: `Session '${p.sessionId ?? ''}' is not authorized to acknowledge rules for '${delivery.targetParty}'`,
+              };
+            }
+            actorPartyId = bound.ownerParty;
+            submitPrincipal = `party:${bound.ownerParty}`;
+          } else {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'gate.ackRules' is restricted to party:* or host principals",
+            };
+          }
+          const cmdId = `ackRules:${delivery.id}:${p.policyVersion ?? 'v1'}:${String(delivery.rev)}`;
+          const res = await ctx.submitInternal({
+            id: cmdId,
+            type: 'delivery.ackRules',
+            actor: actorPartyId,
+            expectedRev: delivery.rev,
+            principal: submitPrincipal,
+            payload: { deliveryId: delivery.id, state: 'read' },
+          });
+          if (res.outcome === 'rejected' && res.rejection.code !== 'invalid_state') {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: `${res.rejection.code}: ${res.rejection.message}`,
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              ok: true as const,
+              deliveryId: delivery.id,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'gate.obligationUpdate': {
+          const parsed = GateObligationUpdateParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message:
+                parsed.error.issues[0]?.message ?? 'Invalid params for gate.obligationUpdate',
+            };
+          }
+          const p = parsed.data;
+          let actorPartyId: string;
+          let submitPrincipal: string;
+          if (parsedPrincipal.kind === 'party') {
+            if (isLambPartyId(parsedPrincipal.partyId)) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: 'Lamb sessions cannot update obligations',
+              };
+            }
+            actorPartyId = parsedPrincipal.partyId;
+            submitPrincipal = principal;
+          } else if (isHostSystemPrincipal(principal)) {
+            const bound =
+              p.sessionId !== undefined ? sessionIndex.bySession.get(p.sessionId) : undefined;
+            if (bound === undefined || bound.closed === true) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: 'Unbound host session cannot invoke gate.obligationUpdate',
+              };
+            }
+            if (isLambPartyId(bound.ownerParty)) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: 'Lamb sessions cannot update obligations',
+              };
+            }
+            actorPartyId = bound.ownerParty;
+            submitPrincipal = `party:${bound.ownerParty}`;
+          } else {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'gate.obligationUpdate' is restricted to party:* or host principals",
+            };
+          }
+          const ob = getObligation(ctx.getState(), p.obligationId);
+          if (ob === undefined) {
+            return {
+              ok: false,
+              code: 'not_found',
+              message: `Obligation '${p.obligationId}' not found`,
+            };
+          }
+          let cmdType: string;
+          let cmdPayload: Record<string, unknown>;
+          switch (p.action) {
+            case 'acknowledge':
+              cmdType = 'obligation.acknowledge';
+              cmdPayload = { obligationId: p.obligationId };
+              break;
+            case 'claim':
+              cmdType = 'obligation.claim';
+              cmdPayload = {
+                obligationId: p.obligationId,
+                source: 'debtor',
+                ...(p.note !== undefined ? { note: p.note } : {}),
+              };
+              break;
+            case 'confirm':
+              cmdType = 'obligation.confirm';
+              cmdPayload = { obligationId: p.obligationId };
+              break;
+            case 'dispute':
+              if (p.reason === undefined) {
+                return { ok: false, code: 'bad_request', message: 'dispute requires reason' };
+              }
+              cmdType = 'obligation.dispute';
+              cmdPayload = { obligationId: p.obligationId, reason: p.reason };
+              break;
+            case 'drop':
+              if (p.reason === undefined) {
+                return { ok: false, code: 'bad_request', message: 'drop requires reason' };
+              }
+              cmdType = 'obligation.drop';
+              cmdPayload = { obligationId: p.obligationId, reason: p.reason };
+              break;
+            case 'delegate':
+              if (p.to === undefined || p.ackObligationId === undefined) {
+                return {
+                  ok: false,
+                  code: 'bad_request',
+                  message: 'delegate requires to and ackObligationId',
+                };
+              }
+              cmdType = 'obligation.delegate';
+              cmdPayload = {
+                obligationId: p.obligationId,
+                to: p.to,
+                ackObligationId: p.ackObligationId,
+              };
+              break;
+          }
+          const cmdId = `gate_ob:${p.action}:${p.obligationId}:${String(ob.rev)}:${sha256Hex(`${actorPartyId}:${String(ctx.clock())}`).slice(0, 12)}`;
+          const res = await ctx.submitInternal({
+            id: cmdId,
+            type: cmdType,
+            actor: actorPartyId,
+            expectedRev: ob.rev,
+            principal: submitPrincipal,
+            payload: cmdPayload,
+          });
+          if (res.outcome === 'rejected') {
+            return {
+              ok: true,
+              result: {
+                ok: false,
+                outcome: 'rejected' as const,
+                obligationId: p.obligationId,
+                errorCode: res.rejection.code,
+                message: res.rejection.message,
+                seq: ctx.getSeq(),
+              },
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              outcome: 'accepted' as const,
+              obligationId: p.obligationId,
               seq: ctx.getSeq(),
             },
           };

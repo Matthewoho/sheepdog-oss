@@ -1652,7 +1652,12 @@ export function openOutboxStore(dataDir: string): OutboxStore {
           return { ok: true, status: 'pending' };
         }
 
-        if (row.status !== 'ambiguous' && row.status !== 'quarantined_legacy') {
+        if (
+          row.status !== 'ambiguous' &&
+          row.status !== 'quarantined_legacy' &&
+          row.status !== 'failed_permanent' &&
+          row.status !== 'audience_drifted'
+        ) {
           return { ok: false, reason: `cannot_resolve_status_${row.status}` };
         }
 

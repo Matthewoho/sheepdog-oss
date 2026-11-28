@@ -1,5 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { NoticeActionButtonSpec, SheepdogClient } from '@sheepdog/client';
@@ -329,6 +338,39 @@ export class SheepdogOrchestrator {
       });
     } catch {
       // Hub may have been revoked between check and submit
+    }
+  }
+
+  private async mirrorItemToVerifiedHub(
+    item: Item,
+    statusNote: string,
+    state: State,
+  ): Promise<void> {
+    const hubCh = Array.from(this.verifiedOwnerOnlyHubIds)[0];
+    if (hubCh === undefined) return;
+    const excludedRaw = this.store.getMeta('hub_excluded_items');
+    const excluded = new Set<string>(
+      excludedRaw !== null && excludedRaw.length > 0 ? excludedRaw.split(',') : [],
+    );
+    if (excluded.has(item.id)) return;
+    const openSorted = listItems(state)
+      .filter((it) => it.status === 'open' && !excluded.has(it.id))
+      .sort((a, b) => a.openedAt - b.openedAt);
+    const idx = openSorted.findIndex((it) => it.id === item.id);
+    const tNum = idx >= 0 ? `T-${String(idx + 1)}` : 'T-0';
+    try {
+      await this.client.noticeSubmit({
+        mode: 'notice',
+        partyId: 'system',
+        itemId: item.id,
+        channelId: hubCh,
+        upsertKey: `hub:item:${item.id}`,
+        title: `${tNum} [${item.id}] ${item.title.slice(0, 80)}`,
+        body: `负责席位: ${item.responsible} | 状态: ${item.status}${item.stop !== undefined ? ' (STOPPED)' : ''}\n${statusNote}`,
+        cardTone: item.stop !== undefined ? 'orange' : 'blue',
+      });
+    } catch {
+      // Hub may have been dynamically revoked between check and submit
     }
   }
 
@@ -699,8 +741,20 @@ export class SheepdogOrchestrator {
       return;
     }
 
+    if (ev.type === 'item.opened') {
+      if (this.verifiedOwnerOnlyHubIds.size > 0) {
+        const { state } = await this.fetchKernelState();
+        const opened = getItem(state, ev.payload.itemId);
+        if (opened !== undefined) {
+          await this.mirrorItemToVerifiedHub(opened, '新事项已立案并同步到聚合台。', state);
+        }
+        await this.upsertHubPinnedIndex(state);
+      }
+      return;
+    }
+
     if (ev.type === 'item.handedOff') {
-      // U-090: Announce handoff in Hub/Owner channel
+      // U-090: Announce handoff in Hub/Owner channel + update Hub T-n mirror & pinned index
       await this.emitOwnerAlert(
         `handoff:${ev.payload.itemId}:${ev.payload.to}:${String(ev.at)}`,
         `Item Handed Off (${ev.payload.itemId})`,
@@ -710,6 +764,18 @@ export class SheepdogOrchestrator {
           itemId: ev.payload.itemId,
         },
       );
+      if (this.verifiedOwnerOnlyHubIds.size > 0) {
+        const { state } = await this.fetchKernelState();
+        const moved = getItem(state, ev.payload.itemId);
+        if (moved !== undefined) {
+          await this.mirrorItemToVerifiedHub(
+            moved,
+            `事项已从 ${ev.payload.from} 转交给 ${ev.payload.to}。`,
+            state,
+          );
+        }
+        await this.upsertHubPinnedIndex(state);
+      }
       return;
     }
 
@@ -756,6 +822,10 @@ export class SheepdogOrchestrator {
               );
             }
           }
+        }
+        if (this.verifiedOwnerOnlyHubIds.size > 0) {
+          await this.mirrorItemToVerifiedHub(closedItem, '事项已结案关闭。', state);
+          await this.upsertHubPinnedIndex(state);
         }
       }
       return;
@@ -1721,28 +1791,38 @@ export class SheepdogOrchestrator {
 
       case 'notice_retry': {
         const outboxId = getStrField(payload, 'outboxId');
-        if (outboxId !== undefined) {
-          await this.client
-            .outboxResolveAmbiguous({
-              outboxId,
-              resolution: 'force_resend',
-              note: `control:${signalId}`,
-            })
-            .catch(() => undefined);
+        if (outboxId === undefined) {
+          outcome = 'error:missing_outbox_id';
+          break;
+        }
+        try {
+          const res = await this.client.outboxResolveAmbiguous({
+            outboxId,
+            resolution: 'force_resend',
+            note: `control:${signalId}`,
+          });
+          outcome = res.ok ? `ok:${res.status}` : `rejected:${res.status}`;
+        } catch (err: unknown) {
+          outcome = `error:${err instanceof Error ? err.message : String(err)}`;
         }
         break;
       }
 
       case 'notice_ack': {
         const outboxId = getStrField(payload, 'outboxId');
-        if (outboxId !== undefined) {
-          await this.client
-            .outboxResolveAmbiguous({
-              outboxId,
-              resolution: 'confirm_sent',
-              note: `control:${signalId}`,
-            })
-            .catch(() => undefined);
+        if (outboxId === undefined) {
+          outcome = 'error:missing_outbox_id';
+          break;
+        }
+        try {
+          const res = await this.client.outboxResolveAmbiguous({
+            outboxId,
+            resolution: 'confirm_sent',
+            note: `control:${signalId}`,
+          });
+          outcome = res.ok ? `ok:${res.status}` : `rejected:${res.status}`;
+        } catch (err: unknown) {
+          outcome = `error:${err instanceof Error ? err.message : String(err)}`;
         }
         break;
       }
@@ -2207,15 +2287,63 @@ export class SheepdogOrchestrator {
     }
   }
 
+  private loadDownloadedMediaBySignalIds(
+    targetSignalIds: readonly SignalId[],
+  ): ReadonlyMap<string, readonly string[]> {
+    const want = new Set<string>(targetSignalIds);
+    const out = new Map<string, string[]>();
+    if (want.size === 0) return out;
+    const mediaIndexPath = join(this.dataDir, 'media-attachments.jsonl');
+    if (!existsSync(mediaIndexPath)) return out;
+    try {
+      const lines = readFileSync(mediaIndexPath, 'utf8').split('\n');
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.length === 0) continue;
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (parsed === null || typeof parsed !== 'object') continue;
+          const sid: unknown = Reflect.get(parsed, 'signalId');
+          const att: unknown = Reflect.get(parsed, 'attachment');
+          if (typeof sid !== 'string' || !want.has(sid) || att === null || typeof att !== 'object') {
+            continue;
+          }
+          const localPath: unknown = Reflect.get(att, 'localPath');
+          const mimeType: unknown = Reflect.get(att, 'mimeType');
+          const name: unknown = Reflect.get(att, 'name');
+          const bytes: unknown = Reflect.get(att, 'bytes');
+          if (typeof localPath !== 'string' || localPath.length === 0) continue;
+          const label = typeof name === 'string' && name.length > 0 ? name : 'attachment';
+          const mime = typeof mimeType === 'string' ? mimeType : 'application/octet-stream';
+          const sizeStr = typeof bytes === 'number' ? `${String(bytes)}B` : 'unknown';
+          const arr = out.get(sid) ?? [];
+          arr.push(`[media: ${label} (${mime}, ${sizeStr}) -> ${localPath}]`);
+          out.set(sid, arr);
+        } catch {
+          // ignore corrupt jsonl line
+        }
+      }
+    } catch {
+      // ignore read failure
+    }
+    return out;
+  }
+
   private async buildDeliveryPromptInput(
     del: Delivery,
     state: State,
     reminder?: string,
   ): Promise<DeliveryPromptInput> {
+    const mediaBySignal = this.loadDownloadedMediaBySignalIds(del.signalIds);
     const signals: DeliveryPromptSignalEntry[] = [];
     for (const sigId of del.signalIds) {
       const sigState = getSignal(state, sigId);
-      const body = (await this.fetchSignalBodySafe(sigId)) ?? '';
+      const rawBody = (await this.fetchSignalBodySafe(sigId)) ?? '';
+      const mediaNotes = mediaBySignal.get(sigId);
+      const body =
+        mediaNotes !== undefined && mediaNotes.length > 0
+          ? `${rawBody}\n${mediaNotes.join('\n')}`.trim()
+          : rawBody;
       signals.push({
         signalId: sigId,
         rev: sigState?.rev ?? 1,

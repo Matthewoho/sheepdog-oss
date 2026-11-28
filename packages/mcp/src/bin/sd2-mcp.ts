@@ -33,6 +33,7 @@ async function main(): Promise<void> {
 
   const dataDir = readArg(argv, '--data-dir') ?? envCtx.dataDir;
   const partyId = readArg(argv, '--party') ?? envCtx.partyId;
+  const hostMode = readArg(argv, '--host');
   const tokenFile = readArg(argv, '--token-file') ?? envCtx.tokenFile;
   const boundSessionId = readArg(argv, '--session-id') ?? envCtx.sessionId;
   const boundDeliveryId = readArg(argv, '--delivery-id') ?? envCtx.deliveryId;
@@ -40,9 +41,10 @@ async function main(): Promise<void> {
     readArg(argv, '--profile-digest') ??
     (dataDir !== undefined ? readDigestFromPolicySnapshot(dataDir) : undefined);
 
-  if (dataDir === undefined || partyId === undefined || tokenFile === undefined) {
+  const isSharedHostMode = hostMode === 'antigravity' || hostMode === 'codex';
+  if (dataDir === undefined || tokenFile === undefined || (!isSharedHostMode && partyId === undefined)) {
     process.stderr.write(
-      'sd2-mcp requires --data-dir, --party, and --token-file (or SD2_* env vars)\n',
+      'sd2-mcp requires --data-dir and --token-file plus either --party <id> or --host <antigravity|codex> (or SD2_* env vars)\n',
     );
     process.exit(1);
   }
@@ -59,7 +61,7 @@ async function main(): Promise<void> {
 
   const server = new SheepdogMcpServer({
     dataDir,
-    partyId,
+    ...(partyId !== undefined ? { partyId } : {}),
     token,
     ...(boundSessionId !== undefined ? { boundSessionId } : {}),
     ...(boundDeliveryId !== undefined ? { boundDeliveryId } : {}),

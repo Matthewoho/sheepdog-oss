@@ -6,6 +6,8 @@ import {
   AudienceUpsertResultSchema,
   ControlSubmitResultSchema,
   EventsReadResultSchema,
+  GateAckRulesResultSchema,
+  GateObligationUpdateResultSchema,
   GateReceiptResultSchema,
   GateStopResultSchema,
   GateToolCallResultSchema,
@@ -45,6 +47,10 @@ import {
   type ControlSubmitParams,
   type ControlSubmitResult,
   type EventsReadResult,
+  type GateAckRulesParams,
+  type GateAckRulesResult,
+  type GateObligationUpdateParams,
+  type GateObligationUpdateResult,
   type GateReceiptParams,
   type GateReceiptResult,
   type GateStopParams,
@@ -398,6 +404,22 @@ export class SheepdogConnection {
   async gateReceipt(params: GateReceiptParams, timeoutMs?: number): Promise<GateReceiptResult> {
     const raw = await this.call('gate.receipt', { ...params }, timeoutMs);
     return GateReceiptResultSchema.parse(raw);
+  }
+
+  async gateAckRules(
+    params: GateAckRulesParams,
+    timeoutMs?: number,
+  ): Promise<GateAckRulesResult> {
+    const raw = await this.call('gate.ackRules', { ...params }, timeoutMs);
+    return GateAckRulesResultSchema.parse(raw);
+  }
+
+  async gateObligationUpdate(
+    params: GateObligationUpdateParams,
+    timeoutMs?: number,
+  ): Promise<GateObligationUpdateResult> {
+    const raw = await this.call('gate.obligationUpdate', { ...params }, timeoutMs);
+    return GateObligationUpdateResultSchema.parse(raw);
   }
 
   async saySubmit(params: SaySubmitParams, timeoutMs?: number): Promise<SaySubmitResult> {

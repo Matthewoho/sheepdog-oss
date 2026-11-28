@@ -1,8 +1,10 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SheepdogClient } from '@sheepdog/client';
 import {
@@ -1094,6 +1096,268 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
             e.payloadJson.includes('Hub Security Alert'),
         ),
       ).toBe(true);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('Round 2 Audit Fixes: host-global sd2-hook (no --party) and shared-host sd2-mcp (gate.ackRules + gate.obligationUpdate)', async () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const hookBin = resolve(testDir, '../../hooks/dist/bin/sd2-hook.js');
+    const mcpBin = resolve(testDir, '../../mcp/dist/bin/sd2-mcp.js');
+    const dir = makeTempDir('sd2-r2-host-');
+    const now = 1_765_000_000_000;
+
+    const profile = compileProfile({
+      ...STARTER_PROFILE_DATA,
+      lexicon: {
+        ...STARTER_PROFILE_DATA.lexicon,
+        parties: [
+          { id: 'owner', kind: 'seat', roles: ['owner'], displayName: 'Owner' },
+          { id: 'triage', kind: 'seat', roles: ['triage'], displayName: 'Triage' },
+          { id: 'worker', kind: 'seat', roles: [], displayName: 'Worker' },
+        ],
+      },
+    });
+    const profilesDir = join(dir, 'profiles');
+    mkdirSync(profilesDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(profilesDir, `${profile.digest}.json`), JSON.stringify(profile.data), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+
+    const daemon = await startGatedDaemon({
+      dataDir: dir,
+      clock: () => now,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      gate: { profile, profileStateDir: dir },
+    });
+    daemons.push(daemon);
+
+    try {
+      const adminTok = addToken(dir, 'system:admin').token;
+      const hostTok = ensurePersistentPrincipalToken(dir, 'system:host-antigravity');
+      const cliTokPath = getPrincipalTokenPath(dir, 'system:cli');
+      ensurePersistentPrincipalToken(dir, 'system:cli');
+      const adminClient = new SheepdogClient({ dataDir: dir, token: adminTok });
+
+      const syncPlan = compileProfileSyncCommands(initialState(), profile, 0);
+      expect(syncPlan.ok).toBe(true);
+      if (!syncPlan.ok) {
+        throw new Error('syncPlan failed');
+      }
+      for (const cmd of syncPlan.commands) {
+        await adminClient.submit({
+          id: `r2-boot:${cmd.id}`,
+          type: cmd.type,
+          actor: 'system',
+          payload: cmd.payload,
+        });
+      }
+      const bindRes = await adminClient.submit({
+        id: 'r2-bind-sess',
+        type: 'session.bind',
+        actor: 'system',
+        payload: {
+          hostSessionRef: 'sess-r2-worker',
+          partyId: 'worker',
+          hostKind: 'antigravity-desktop',
+          lifecycle: 'standing',
+        },
+      });
+      expect(bindRes).toMatchObject({ outcome: 'accepted' });
+      await adminClient.submit({
+        id: 'r2-item-open',
+        type: 'item.open',
+        actor: 'system',
+        payload: { itemId: 'item-r2-1', title: 'R2 Item', responsible: 'worker' },
+      });
+      const obRes0 = await adminClient.submit({
+        id: 'r2-ob-create',
+        type: 'obligation.create',
+        actor: 'system',
+        payload: {
+          obligationId: 'ob-r2-1',
+          itemId: 'item-r2-1',
+          debtor: 'worker',
+          creditor: 'owner',
+          owes: 'response',
+        },
+      });
+      expect(obRes0).toMatchObject({ outcome: 'accepted' });
+      const planRes0 = await adminClient.submit({
+        id: 'r2-del-plan',
+        type: 'delivery.plan',
+        actor: 'system',
+        payload: {
+          deliveryId: 'del-r2-1',
+          targetParty: 'worker',
+          itemId: 'item-r2-1',
+          obligationIds: ['ob-r2-1'],
+          signalIds: [],
+          priority: 'normal',
+          receiptRequired: false,
+        },
+      });
+      expect(planRes0).toMatchObject({ outcome: 'accepted' });
+      const dispRes0 = await adminClient.submit({
+        id: 'r2-del-disp',
+        type: 'delivery.dispatch',
+        actor: 'system',
+        payload: {
+          deliveryId: 'del-r2-1',
+          attempt: 1,
+          payloadHash: 'a'.repeat(64),
+          payloadBytes: 10,
+          mode: 'turn',
+          hostSessionRef: 'sess-r2-worker',
+        },
+      });
+      expect(dispRes0).toMatchObject({ outcome: 'accepted' });
+      const startRes0 = await adminClient.submit({
+        id: 'r2-del-start',
+        type: 'delivery.start',
+        actor: 'system',
+        payload: {
+          deliveryId: 'del-r2-1',
+          hostSessionRef: 'sess-r2-worker',
+          evidenceKind: 'host_ack',
+        },
+      });
+      expect(startRes0).toMatchObject({ outcome: 'accepted' });
+
+      const runGlobalHook = (stdinObj: Record<string, unknown>): Promise<Record<string, unknown>> =>
+        new Promise((resolveHook, rejectHook) => {
+          const child = spawn(
+            process.execPath,
+            [
+              hookBin,
+              '--event',
+              'pre-tool-use',
+              '--host',
+              'antigravity',
+              '--data-dir',
+              dir,
+              '--token-file',
+              hostTok.tokenPath,
+            ],
+            { stdio: ['pipe', 'pipe', 'pipe'] },
+          );
+          let out = '';
+          child.stdout.on('data', (c: Buffer) => {
+            out += c.toString('utf8');
+          });
+          child.once('error', rejectHook);
+          child.once('exit', () => {
+            try {
+              resolveHook(JSON.parse(out.trim()) as Record<string, unknown>);
+            } catch (err) {
+              rejectHook(err instanceof Error ? err : new Error(out));
+            }
+          });
+          child.stdin.end(JSON.stringify(stdinObj));
+        });
+
+      // 1. Unbound personal window harmless tool -> MUST ALLOW (NEW-P0-1 fixed!)
+      const allowPersonal = await runGlobalHook({
+        conversationId: 'personal-window-999',
+        toolCall: { name: 'run_command', args: { CommandLine: 'ls /tmp' } },
+      });
+      expect(allowPersonal.decision).toBe('allow');
+
+      // 2. Unbound personal window touching sd2 tokens -> MUST DENY (self_protection)
+      const denyPersonalToken = await runGlobalHook({
+        conversationId: 'personal-window-999',
+        toolCall: { name: 'run_command', args: { CommandLine: `cat ${cliTokPath}` } },
+      });
+      expect(denyPersonalToken.decision).toBe('deny');
+
+      // 3. Bound managed session invoking `sd2` CLI -> MUST DENY
+      const denyBoundCli = await runGlobalHook({
+        conversationId: 'sess-r2-worker',
+        toolCall: { name: 'run_command', args: { CommandLine: 'sd2 loop approve foo' } },
+      });
+      expect(denyBoundCli.decision).toBe('deny');
+
+      // 4. Shared-host sd2-mcp (`--host antigravity`, NO `--party`, NEW-P0-2 fixed!)
+      const mcpChild = spawn(
+        process.execPath,
+        [
+          mcpBin,
+          '--data-dir',
+          dir,
+          '--host',
+          'antigravity',
+          '--token-file',
+          hostTok.tokenPath,
+          '--profile-digest',
+          profile.digest,
+        ],
+        { stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+      let mcpBuf = '';
+      const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+      mcpChild.stdout.on('data', (chunk: Buffer) => {
+        mcpBuf += chunk.toString('utf8');
+        while (true) {
+          const nl = mcpBuf.indexOf('\n');
+          if (nl < 0) break;
+          const line = mcpBuf.slice(0, nl).trim();
+          mcpBuf = mcpBuf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          const id = typeof msg.id === 'number' ? msg.id : -1;
+          const fn = pending.get(id);
+          if (fn) {
+            pending.delete(id);
+            fn(msg);
+          }
+        }
+      });
+      let reqId = 1;
+      const rpc = (method: string, params: Record<string, unknown> = {}) =>
+        new Promise<Record<string, unknown>>((resolveRpc) => {
+          const id = reqId++;
+          pending.set(id, resolveRpc);
+          mcpChild.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+        });
+
+      try {
+        await rpc('initialize', { protocolVersion: '2025-06-18' });
+        const workerMeta = { 'antigravity.google/conversation_id': 'sess-r2-worker' };
+
+        const rulesRes = await rpc('tools/call', {
+          name: 'sheepdog_rules_read',
+          arguments: {},
+          _meta: workerMeta,
+        });
+        expect(
+          (rulesRes.result as { structuredContent: Record<string, unknown> }).structuredContent,
+        ).toMatchObject({ ok: true, deliveryId: 'del-r2-1' });
+        expect((rulesRes.result as { isError?: boolean }).isError).not.toBe(true);
+
+        const obRes = await rpc('tools/call', {
+          name: 'sheepdog_obligation_update',
+          arguments: { obligationId: 'ob-r2-1', action: 'acknowledge' },
+          _meta: workerMeta,
+        });
+        expect((obRes.result as { isError?: boolean }).isError).not.toBe(true);
+        expect(
+          (obRes.result as { structuredContent: Record<string, unknown> }).structuredContent,
+        ).toMatchObject({ ok: true, outcome: 'accepted', obligationId: 'ob-r2-1' });
+
+        // Unknown _meta session MUST be denied (zero privilege escalation!)
+        const unknownOb = await rpc('tools/call', {
+          name: 'sheepdog_obligation_update',
+          arguments: { obligationId: 'ob-r2-1', action: 'claim', note: 'forged' },
+          _meta: { 'antigravity.google/conversation_id': 'unknown-window' },
+        });
+        expect((unknownOb.result as { isError?: boolean }).isError).toBe(true);
+      } finally {
+        mcpChild.stdin.end();
+        mcpChild.kill('SIGTERM');
+      }
     } finally {
       await daemon.stop();
     }

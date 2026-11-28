@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SheepdogClient } from '@sheepdog/client';
@@ -750,6 +750,170 @@ describe('Spec 007 Wave 1 Orchestrator Crash Recovery & T1 Falsification (W1a/W1
       await orch.stepOnce();
       const stClosed = StateSchema.parse((await adminClient.queryState()).state);
       expect(getItem(stClosed, 'triage:inbox')?.status).toBe('closed');
+
+      await orch.stop();
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('Round 2 Audit Fixes: Hub T-n mirroring on item lifecycle, media-attachments.jsonl into prompt, and orchestrator notice_retry/notice_ack on failed_permanent', async () => {
+    const dataDir = makeTempDir('sd2-r2-orch-');
+    const profile = makeTestProfile();
+    const now = Date.parse('2026-11-29T15:00:00+08:00');
+
+    const daemon = await startGatedDaemon({
+      dataDir,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      gate: {
+        profile,
+        profileStateDir: dataDir,
+        approvalChannelIds: ['web:control', 'slack:DOWNERBOT1', 'slack:C0HUBR2'],
+      },
+    });
+
+    try {
+      const adminTok = addToken(dataDir, 'system:admin').token;
+      const chTok = addToken(dataDir, 'system:channel').token;
+      const orchTok = addToken(dataDir, 'system:orchestrator').token;
+      const adminClient = new SheepdogClient({ dataDir, token: adminTok });
+      const chClient = new SheepdogClient({ dataDir, token: chTok });
+      const orchClient = new SheepdogClient({ dataDir, token: orchTok });
+
+      await bootstrapProfile(adminClient, profile);
+      await chClient.audienceUpsert({
+        channelId: 'slack:DOWNERBOT1',
+        channelKind: 'dm',
+        hasExternalOrg: false,
+        memberCount: 2,
+        ownerOnly: true,
+        isOwnerBotDm: true,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: 3_600_000,
+      });
+      await chClient.audienceUpsert({
+        channelId: 'slack:C0HUBR2',
+        channelKind: 'group',
+        hasExternalOrg: false,
+        memberCount: 2,
+        ownerOnly: true,
+        isOwnerBotDm: false,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: 3_600_000,
+      });
+
+      // Stage a failed_permanent outbox entry and verify notice_retry resets it to pending via system:orchestrator!
+      const noticeRes = await orchClient.noticeSubmit({
+        mode: 'notice',
+        partyId: 'worker-a',
+        channelId: 'slack:DOWNERBOT1',
+        title: 'Failed notice test',
+        body: 'Original failed notice',
+      });
+      const epoch = await chClient.outboxOpenEpoch({ workerId: 'r2-w' });
+      const claimed = await chClient.outboxClaim({
+        epoch: epoch.epoch,
+        limit: 10,
+      });
+      const targetOutbox = claimed.entries.find((e) => e.outboxId === noticeRes.outboxId);
+      expect(targetOutbox).toBeDefined();
+      await chClient.outboxFail({
+        epoch: epoch.epoch,
+        outboxId: targetOutbox!.outboxId,
+        errorKind: 'permanent',
+        errorMessage: 'permanent test error',
+      });
+
+      // Record downloaded media attachment sidecar matching channels-worker.ts schema
+      const mediaSigId = 'slack:DCOLMEDIA:200.1';
+      writeFileSync(
+        join(dataDir, 'media-attachments.jsonl'),
+        `${JSON.stringify({
+          signalId: mediaSigId,
+          attachment: {
+            name: 'trace.png',
+            localPath: '/tmp/media/trace.png',
+            mimeType: 'image/png',
+            bytes: 1024,
+          },
+          at: now,
+        })}\n`,
+        'utf8',
+      );
+      const mediaBody = 'See attached screenshot';
+      await chClient.signalIngest(
+        {
+          id: 'sig-r2-media',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: mediaSigId,
+              source: 'slack',
+              sourceId: 'DCOLMEDIA:200.1',
+              channel: { id: 'slack:DCOLMEDIA', kind: 'dm', dmPeer: 'other' },
+              sender: { ref: 'U_COL_1', kind: 'human' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(mediaBody),
+              bodyBytes: Buffer.byteLength(mediaBody),
+            },
+          },
+        },
+        mediaBody,
+      );
+
+      const dispatched: DispatchRequest[] = [];
+      const hosts = new Map<HostKind, HostPlugin>([
+        ['antigravity-desktop', createFakeHost(dispatched)],
+      ]);
+      const orch = new SheepdogOrchestrator({
+        dataDir,
+        client: orchClient,
+        profile,
+        hosts,
+        ownerBotDmChannelId: 'slack:DOWNERBOT1',
+        clock: () => now,
+      });
+      await orch.initialize();
+
+      // Queue notice_retry control command
+      await adminClient.controlSubmit({
+        requestId: 'r2-ctrl-retry',
+        kind: 'notice_retry',
+        payload: { outboxId: targetOutbox!.outboxId },
+      });
+
+      await orch.stepOnce();
+      await orch.stepOnce();
+
+      // 1. Dispatched delivery prompt MUST include the downloaded media local path from media-attachments.jsonl!
+      expect(dispatched.length).toBeGreaterThanOrEqual(1);
+      expect(dispatched.some((d) => d.prompt.includes('/tmp/media/trace.png'))).toBe(true);
+
+      // 2. Hub mirror & pinned index MUST have been staged on slack:C0HUBR2 for item.opened!
+      const outboxAfter = await chClient.outboxInspect({ limit: 50 });
+      expect(
+        outboxAfter.entries.some(
+          (e) => e.channelId === 'slack:C0HUBR2' && e.upsertKey?.startsWith('hub:item:') === true,
+        ),
+      ).toBe(true);
+      expect(
+        outboxAfter.entries.some(
+          (e) =>
+            e.channelId === 'slack:C0HUBR2' &&
+            e.upsertKey === 'hub:pinned_index' &&
+            e.pinInChannel === true,
+        ),
+      ).toBe(true);
+
+      // 3. notice_retry MUST have reset the failed_permanent outbox entry back to pending!
+      const retriedRow = outboxAfter.entries.find((e) => e.outboxId === targetOutbox!.outboxId);
+      expect(retriedRow?.status).toBe('pending');
 
       await orch.stop();
     } finally {
