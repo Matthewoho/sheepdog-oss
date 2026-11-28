@@ -356,7 +356,7 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
       hostDialect: 'antigravity',
       toolCall: {
         tool: 'file_write',
-        path: join(homedir(), 'Library', 'LaunchAgents', 'com.matthew.sheepdog2.plist'),
+        path: join(homedir(), 'Library', 'LaunchAgents', 'com.example.sheepdog2.plist'),
       },
     });
     expect(unboundPlistWrite.decision).toBe('deny');
