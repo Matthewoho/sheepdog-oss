@@ -752,39 +752,13 @@ export async function runHookHotPath(
     };
   }
 
-  // Truly OFFLINE (ENOENT / ECONNREFUSED / shutting_down) -> lazy-load offline evaluator!
-  // In host-global desktop mode (partyId === undefined), still enforce self_protection against
-  // dataDir/tokens/sidecars, while allowing normal personal desktop tools instead of bricking the IDE.
-  if (isHostGlobalMode || partyId === undefined) {
-    const normDataDir = resolve(dataDir);
-    const touchesProtected = realPaths.some(
-      (rp) =>
-        rp === normDataDir ||
-        rp.startsWith(`${normDataDir}/`) ||
-        rp.includes('/sidecars/sheepdog') ||
-        rp.includes('/LaunchAgents/'),
-    );
-    if (touchesProtected) {
-      return {
-        exitCode: 0,
-        stdoutJson: formatPreToolUseDeny(
-          dialect,
-          'Offline self_protection: access to Sheepdog state/tokens/sidecar denied while daemon is offline',
-        ),
-        connectedToDaemon: false,
-      };
-    }
-    return {
-      exitCode: 0,
-      stdoutJson: formatPreToolUseAllow(dialect),
-      connectedToDaemon: false,
-    };
-  }
-
+  // Truly OFFLINE (ENOENT / ECONNREFUSED / shutting_down) -> lazy-load full offline evaluator!
+  // Both per-party and host-global desktop hooks run full classifyToolCall self_protection (including shell!)
+  // plus policy-snapshot.json gating for any bound session found in snapshot.state.
   const offlineMod = await import('./offline.js');
   const offlineRes = offlineMod.evaluatePreToolUseOffline({
     dataDir,
-    partyId,
+    ...(partyId !== undefined ? { partyId } : {}),
     token,
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(deliveryId !== undefined ? { deliveryId } : {}),

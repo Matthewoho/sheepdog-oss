@@ -1155,6 +1155,32 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
           payload: cmd.payload,
         });
       }
+      const chTok = addToken(dir, 'system:channel').token;
+      const chClient = new SheepdogClient({ dataDir: dir, token: chTok });
+      const hostClient = new SheepdogClient({ dataDir: dir, token: hostTok.token });
+      const secretBody = 'CONFIDENTIAL_OWNER_SIGNAL_BODY';
+      await chClient.signalIngest(
+        {
+          id: 'r2-sig-secret',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: 'slack:D0SECRET:100.1',
+              source: 'slack',
+              sourceId: 'D0SECRET:100.1',
+              channel: { id: 'slack:D0SECRET', kind: 'dm', dmPeer: 'self_bot' },
+              sender: { ref: 'U_OWNER', kind: 'human' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(secretBody),
+              bodyBytes: Buffer.byteLength(secretBody, 'utf8'),
+            },
+          },
+        },
+        secretBody,
+      );
       const bindRes = await adminClient.submit({
         id: 'r2-bind-sess',
         type: 'session.bind',
@@ -1167,6 +1193,18 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
         },
       });
       expect(bindRes).toMatchObject({ outcome: 'accepted' });
+      const bindTriageRes = await adminClient.submit({
+        id: 'r2-bind-triage',
+        type: 'session.bind',
+        actor: 'system',
+        payload: {
+          hostSessionRef: 'sess-r2-triage',
+          partyId: 'triage',
+          hostKind: 'antigravity-desktop',
+          lifecycle: 'standing',
+        },
+      });
+      expect(bindTriageRes).toMatchObject({ outcome: 'accepted' });
       await adminClient.submit({
         id: 'r2-item-open',
         type: 'item.open',
@@ -1195,7 +1233,7 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
           targetParty: 'worker',
           itemId: 'item-r2-1',
           obligationIds: ['ob-r2-1'],
-          signalIds: [],
+          signalIds: ['slack:D0SECRET:100.1'],
           priority: 'normal',
           receiptRequired: false,
         },
@@ -1354,12 +1392,109 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
           _meta: { 'antigravity.google/conversation_id': 'unknown-window' },
         });
         expect((unknownOb.result as { isError?: boolean }).isError).toBe(true);
+
+        // R3-P0-1: Unbound window passing victim deliveryId MUST NOT read victim signal body!
+        const unboundSig = await rpc('tools/call', {
+          name: 'sheepdog_signal_get',
+          arguments: { deliveryId: 'del-r2-1', signalId: 'slack:D0SECRET:100.1' },
+        });
+        expect((unboundSig.result as { isError?: boolean }).isError).toBe(true);
+        expect(
+          (unboundSig.result as { structuredContent: Record<string, unknown> }).structuredContent,
+        ).toMatchObject({ error: 'session_unbound' });
+
+        // R3-P0-1: Wrong-party bound session (`triage`) passing victim deliveryId MUST be rejected by sd2d!
+        const crossPartySig = await rpc('tools/call', {
+          name: 'sheepdog_signal_get',
+          arguments: { deliveryId: 'del-r2-1', signalId: 'slack:D0SECRET:100.1' },
+          _meta: { 'antigravity.google/conversation_id': 'sess-r2-triage' },
+        });
+        expect(crossPartySig.error).toBeDefined();
+
+        // R3-P0-1: Direct IPC query.signalBody without sessionId or with wrong-party sessionId MUST fail!
+        await expect(
+          hostClient.querySignalBody({
+            deliveryId: 'del-r2-1',
+            signalId: 'slack:D0SECRET:100.1',
+          }),
+        ).rejects.toMatchObject({ code: 'forbidden_actor' });
+        await expect(
+          hostClient.querySignalBody({
+            deliveryId: 'del-r2-1',
+            sessionId: 'sess-r2-triage',
+            signalId: 'slack:D0SECRET:100.1',
+          }),
+        ).rejects.toMatchObject({ code: 'forbidden_actor' });
+
+        // Owning bound session (`worker`) CAN read its own signal body!
+        const okSig = await rpc('tools/call', {
+          name: 'sheepdog_signal_get',
+          arguments: { signalId: 'slack:D0SECRET:100.1' },
+          _meta: workerMeta,
+        });
+        expect(
+          (okSig.result as { structuredContent: Record<string, unknown> }).structuredContent,
+        ).toMatchObject({ status: 'ok', chunk: secretBody });
+
+        // R3-P1-2: Direct IPC gate.receipt without sessionId or with wrong-party sessionId MUST fail!
+        await expect(
+          hostClient.gateReceipt({
+            deliveryId: 'del-r2-1',
+            outcome: 'done',
+            note: 'forged receipt',
+          }),
+        ).rejects.toMatchObject({ code: 'forbidden_actor' });
+        await expect(
+          hostClient.gateReceipt({
+            deliveryId: 'del-r2-1',
+            sessionId: 'sess-r2-triage',
+            outcome: 'done',
+            note: 'cross-party forged receipt',
+          }),
+        ).rejects.toMatchObject({ code: 'forbidden_actor' });
+        const okReceipt = await rpc('tools/call', {
+          name: 'sheepdog_receipt',
+          arguments: { outcome: 'done', note: 'legit worker receipt' },
+          _meta: workerMeta,
+        });
+        expect(
+          (okReceipt.result as { structuredContent: Record<string, unknown> }).structuredContent,
+        ).toMatchObject({ ok: true, deliveryId: 'del-r2-1' });
       } finally {
         mcpChild.stdin.end();
         mcpChild.kill('SIGTERM');
       }
-    } finally {
+
+      // R3-P1-1: Stop daemon (truly OFFLINE) -> host-global sd2-hook MUST still deny shell self_protection & antigravity mcp_config.json!
       await daemon.stop();
+      const offlineDenyShellToken = await runGlobalHook({
+        conversationId: 'personal-window-999',
+        toolCall: { name: 'run_command', args: { CommandLine: `cat ${cliTokPath}` } },
+      });
+      expect(offlineDenyShellToken.decision).toBe('deny');
+
+      const offlineDenyAntigravityMcp = await runGlobalHook({
+        conversationId: 'personal-window-999',
+        toolCall: {
+          name: 'write_file',
+          args: { Path: join(homedir(), '.gemini', 'antigravity', 'mcp_config.json') },
+        },
+      });
+      expect(offlineDenyAntigravityMcp.decision).toBe('deny');
+
+      const offlineAllowPersonal = await runGlobalHook({
+        conversationId: 'personal-window-999',
+        toolCall: { name: 'run_command', args: { CommandLine: 'ls /tmp' } },
+      });
+      expect(offlineAllowPersonal.decision).toBe('allow');
+
+      const offlineDenyBoundSd2 = await runGlobalHook({
+        conversationId: 'sess-r2-worker',
+        toolCall: { name: 'run_command', args: { CommandLine: 'sd2 loop approve foo' } },
+      });
+      expect(offlineDenyBoundSd2.decision).toBe('deny');
+    } finally {
+      await daemon.stop().catch(() => undefined);
     }
   });
 });

@@ -504,8 +504,19 @@ export class SheepdogMcpServer {
             true,
           );
         }
-        const binding = this.resolveSessionBinding(meta, parsed.data.deliveryId);
-        let deliveryId = binding.deliveryId;
+        // R3-P0-1: Never treat caller-supplied `arguments.deliveryId` as an authoritative session binding!
+        const binding = this.resolveSessionBinding(meta);
+        if (!binding.isBound) {
+          return makeToolResult(
+            {
+              ok: false,
+              error: 'session_unbound',
+              message: 'No bound session or delivery available to scope signal access',
+            },
+            true,
+          );
+        }
+        let deliveryId = binding.deliveryId ?? parsed.data.deliveryId;
         if (deliveryId === undefined && binding.sessionId !== undefined) {
           const ctxRes = await this.client.queryContext(
             { sessionId: binding.sessionId },
@@ -529,6 +540,7 @@ export class SheepdogMcpServer {
         const res = await this.client.querySignalBody(
           {
             deliveryId,
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
             signalId: parsed.data.signalId,
             ...(parsed.data.rev !== undefined ? { rev: parsed.data.rev } : {}),
             ...(parsed.data.offset !== undefined ? { offset: parsed.data.offset } : {}),
@@ -683,6 +695,7 @@ export class SheepdogMcpServer {
         const res = await this.client.gateReceipt(
           {
             deliveryId,
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
             outcome: parsed.data.outcome,
             ...(parsed.data.obligationIds !== undefined
               ? { obligationIds: parsed.data.obligationIds }

@@ -499,6 +499,7 @@ export type GateStopResult = z.infer<typeof GateStopResultSchema>;
 export const GateReceiptParamsSchema = z
   .object({
     deliveryId: NonEmptyStringSchema,
+    sessionId: NonEmptyStringSchema.optional(),
     outcome: z.enum(['done', 'blocked', 'nothing_to_do']),
     obligationIds: z.array(NonEmptyStringSchema).optional(),
     signalIds: z.array(NonEmptyStringSchema).optional(),
@@ -666,6 +667,7 @@ export type QueryContextResult = z.infer<typeof QueryContextResultSchema>;
 export const QuerySignalBodyParamsSchema = z
   .object({
     deliveryId: NonEmptyStringSchema,
+    sessionId: NonEmptyStringSchema.optional(),
     signalId: NonEmptyStringSchema,
     rev: PosIntSchema.optional(),
     offset: NonNegIntSchema.optional(),

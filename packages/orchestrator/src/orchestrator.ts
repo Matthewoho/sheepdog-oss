@@ -353,11 +353,25 @@ export class SheepdogOrchestrator {
       excludedRaw !== null && excludedRaw.length > 0 ? excludedRaw.split(',') : [],
     );
     if (excluded.has(item.id)) return;
-    const openSorted = listItems(state)
-      .filter((it) => it.status === 'open' && !excluded.has(it.id))
-      .sort((a, b) => a.openedAt - b.openedAt);
-    const idx = openSorted.findIndex((it) => it.id === item.id);
-    const tNum = idx >= 0 ? `T-${String(idx + 1)}` : 'T-0';
+    const storedTNum = this.store.getMeta(`hub_tnum:${item.id}`);
+    let tNum: string;
+    if (storedTNum !== null && storedTNum.length > 0) {
+      tNum = storedTNum;
+    } else {
+      const openSorted = listItems(state)
+        .filter((it) => it.status === 'open' && !excluded.has(it.id))
+        .sort((a, b) => a.openedAt - b.openedAt);
+      const idx = openSorted.findIndex((it) => it.id === item.id);
+      if (idx >= 0) {
+        tNum = `T-${String(idx + 1)}`;
+        this.store.setMeta(`hub_tnum:${item.id}`, tNum);
+      } else {
+        const nextNum = Number(this.store.getMeta('hub_tnum_seq') ?? '0') + 1;
+        this.store.setMeta('hub_tnum_seq', String(nextNum));
+        tNum = `T-${String(nextNum)}`;
+        this.store.setMeta(`hub_tnum:${item.id}`, tNum);
+      }
+    }
     try {
       await this.client.noticeSubmit({
         mode: 'notice',

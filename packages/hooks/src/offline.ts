@@ -7,18 +7,19 @@ import { enqueueCommandToDisk } from '@sheepdog/client';
 import { rebuildSessionIndexFromState, resolveCallerSessionContext } from '@sheepdog/delivery';
 import { StateSchema } from '@sheepdog/kernel';
 import {
+  classifyToolCall,
   evaluateToolGateOffline,
   verifyPolicySnapshotV2Integrity,
   type HostDialect,
   type PolicySnapshotV2,
   type ToolCall,
 } from '@sheepdog/policy';
-import type { CompiledProfile } from '@sheepdog/profile';
+import { STARTER_PROFILE, type CompiledProfile } from '@sheepdog/profile';
 import { loadProfileSnapshotByDigest } from '@sheepdog/profile/loader';
 
 export interface OfflineHookInput {
   readonly dataDir: string;
-  readonly partyId: string;
+  readonly partyId?: string;
   readonly token: string;
   readonly sessionId?: string;
   readonly deliveryId?: string;
@@ -207,6 +208,7 @@ function buildOfflineProtectedRoots(
     }
   };
   add(dataDir);
+  add(join(dataDir, 'tokens'));
   add(join(dataDir, 'antigravity_env.json'));
   for (const pkgRoot of discoverOfflineSheepdogRoots(RUNTIME_HOOKS_DIR)) {
     add(pkgRoot);
@@ -214,8 +216,24 @@ function buildOfflineProtectedRoots(
   if (home.trim().length > 0) {
     add(join(home, '.gemini', 'config', 'hooks.json'));
     add(join(home, '.gemini', 'config', 'mcp_config.json'));
+    add(join(home, '.gemini', 'antigravity', 'mcp_config.json'));
+    add(join(home, '.gemini', 'config', 'sidecars', 'sheepdog'));
+    add(join(home, '.gemini', 'config', 'sidecars', 'sheepdog', 'sidecar.json'));
     add(join(home, '.codex', 'hooks.json'));
     add(join(home, '.codex', 'config.toml'));
+    roots.add(join(home, 'Library', 'LaunchAgents', 'com.*.sheepdog*.plist'));
+    const launchAgentsDir = join(home, 'Library', 'LaunchAgents');
+    if (existsSync(launchAgentsDir)) {
+      try {
+        for (const entry of readdirSync(launchAgentsDir, { withFileTypes: true })) {
+          if (entry.name.toLowerCase().includes('sheepdog') && entry.name.endsWith('.plist')) {
+            add(join(launchAgentsDir, entry.name));
+          }
+        }
+      } catch {
+        // ignore unreadable LaunchAgents dir
+      }
+    }
   }
   if (cwd !== undefined && cwd.trim().length > 0) {
     add(join(cwd, '.agents', 'hooks.json'));
@@ -236,15 +254,58 @@ export function evaluatePreToolUseOffline(input: OfflineHookInput): OfflineHookD
     profile = loadProfileSnapshotByDigest(input.dataDir, snapshot.profileDigest);
   }
 
+  const { protectedRoots, homeDir } = buildOfflineProtectedRoots(
+    input.dataDir,
+    input.cwd,
+    input.extraProtectedRoots,
+  );
+
+  // R3-P1-1: Unconditional offline self_protection (covers BOTH file paths AND shell commands like `cat .../tokens/*` or `sd2 ...`)
+  const preSp = classifyToolCall(
+    input.toolCall,
+    {
+      intentIdPrefix: 'offline_pre_sp',
+      actor: input.partyId ?? 'unbound',
+      enforcement: 'pre_hook',
+      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+      realPaths: input.realPaths,
+      selfProtection: { protectedRoots, homeDir, caseInsensitive: true },
+    },
+    profile ?? STARTER_PROFILE,
+  );
+  if (preSp.intents.some((i) => i.hardDeny === 'self_protection')) {
+    return {
+      allow: false,
+      reason: 'Offline self_protection: target path or command touches a protected Sheepdog root',
+    };
+  }
+
+  const sessionIndex =
+    snapshot !== null ? rebuildSessionIndexFromState(snapshot.state) : null;
+  let effectivePartyId: string | undefined = input.partyId;
+  if (effectivePartyId === undefined && sessionIndex !== null && input.sessionId !== undefined) {
+    const bound = sessionIndex.bySession.get(input.sessionId);
+    if (bound !== undefined && bound.closed !== true) {
+      effectivePartyId = bound.ownerParty;
+    }
+  }
+
+  // Host-global desktop hook for an unbound personal window that passed full self_protection above
+  if (effectivePartyId === undefined) {
+    return {
+      allow: true,
+      reason: 'Unbound desktop session passed offline self_protection',
+    };
+  }
+
   let sessionRole: 'main' | 'lamb' = 'lamb';
   let resolvedItemId: string | undefined;
   let resolvedDeliveryId: string | undefined = input.deliveryId;
 
-  if (snapshot !== null) {
-    const sessionIndex = rebuildSessionIndexFromState(snapshot.state);
+  if (sessionIndex !== null) {
     const resolved = resolveCallerSessionContext(
       sessionIndex,
-      input.partyId,
+      effectivePartyId,
       input.sessionId,
       input.deliveryId,
     );
@@ -255,16 +316,11 @@ export function evaluatePreToolUseOffline(input: OfflineHookInput): OfflineHookD
     sessionRole = 'main';
   }
 
-  const { protectedRoots, homeDir } = buildOfflineProtectedRoots(
-    input.dataDir,
-    input.cwd,
-    input.extraProtectedRoots,
-  );
   const evalResult = evaluateToolGateOffline({
     call: input.toolCall,
     ctx: {
       intentIdPrefix: `offline-${randomUUID().slice(0, 12)}`,
-      actor: input.partyId,
+      actor: effectivePartyId,
       enforcement: 'pre_hook',
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
       ...(resolvedItemId !== undefined
@@ -284,13 +340,13 @@ export function evaluatePreToolUseOffline(input: OfflineHookInput): OfflineHookD
 
   let queuedAttestCommandId: string | undefined;
   const firstIntent = evalResult.intents[0];
-  if (firstIntent !== undefined && input.token.length > 0) {
+  if (firstIntent !== undefined && input.partyId !== undefined && input.token.length > 0) {
     try {
       const cmdId = `attest:${randomUUID()}`;
       const rawCommandText = JSON.stringify({
         id: cmdId,
         type: 'intent.attest',
-        actor: input.partyId,
+        actor: effectivePartyId,
         payload: {
           intent: firstIntent,
           snapshotSeq: evalResult.snapshotSeq,

@@ -304,6 +304,7 @@ function buildProtectedRoots(
   if (home.trim().length > 0) {
     add(join(home, '.gemini', 'config', 'hooks.json'));
     add(join(home, '.gemini', 'config', 'mcp_config.json'));
+    add(join(home, '.gemini', 'antigravity', 'mcp_config.json'));
     add(join(home, '.gemini', 'config', 'sidecars', 'sheepdog'));
     add(join(home, '.gemini', 'config', 'sidecars', 'sheepdog', 'sidecar.json'));
     add(join(home, '.codex', 'hooks.json'));
@@ -2196,8 +2197,24 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             receiptActorPartyId = parsedPrincipal.partyId;
             receiptSubmitPrincipal = principal;
           } else if (isHostSystemPrincipal(principal)) {
-            receiptActorPartyId = delivery.targetParty;
-            receiptSubmitPrincipal = `party:${delivery.targetParty}`;
+            const bound =
+              p.sessionId !== undefined ? sessionIndex.bySession.get(p.sessionId) : undefined;
+            if (bound === undefined || bound.closed === true) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: 'Unbound host session cannot invoke gate.receipt',
+              };
+            }
+            if (isLambPartyId(bound.ownerParty) || bound.ownerParty !== delivery.targetParty) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: `Session '${p.sessionId ?? ''}' is not authorized to submit receipt for '${delivery.targetParty}'`,
+              };
+            }
+            receiptActorPartyId = bound.ownerParty;
+            receiptSubmitPrincipal = `party:${bound.ownerParty}`;
           } else {
             return {
               ok: false,
@@ -3060,6 +3077,24 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               code: 'not_found',
               message: `Delivery '${p.deliveryId}' not found`,
             };
+          }
+          if (isHostSystemPrincipal(principal)) {
+            const bound =
+              p.sessionId !== undefined ? sessionIndex.bySession.get(p.sessionId) : undefined;
+            if (bound === undefined || bound.closed === true) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: 'Unbound host session cannot invoke query.signalBody',
+              };
+            }
+            if (bound.ownerParty !== delivery.targetParty) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: `Session '${p.sessionId ?? ''}' is not authorized to read signals for '${delivery.targetParty}'`,
+              };
+            }
           }
           if (parsedPrincipal.kind === 'party' && !isLambPartyId(parsedPrincipal.partyId) && delivery.targetParty !== parsedPrincipal.partyId) {
             return {
