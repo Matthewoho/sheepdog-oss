@@ -812,11 +812,14 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
       }
       return options.userToken;
     }
-    // U-051 auto routing: personal DM -> xoxp-; group with bot absent -> xoxp-; group with bot present -> xoxb-
+    // U-051 auto routing: personal DM -> xoxp- (ONLY when ownerBotDmChannelId is known and differs!);
+    // group with bot absent -> xoxp-; group with bot present -> xoxb-
     if (options.userToken !== undefined && options.userToken.length > 0) {
       const isDm = message.externalChannelId.startsWith('D');
       const botAbsent = botInChannelCache.get(message.externalChannelId) === false;
-      if ((isDm && message.channelId !== ownerBotDmChannelId) || botAbsent) {
+      const isVerifiedNonOwnerDm =
+        isDm && ownerBotDmChannelId !== null && message.channelId !== ownerBotDmChannelId;
+      if (isVerifiedNonOwnerDm || botAbsent) {
         return options.userToken;
       }
     }
@@ -839,6 +842,35 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
 
     async probe(signal?: AbortSignal): Promise<ChannelProbeResult> {
       try {
+        if (!options.botToken.startsWith('xoxb-')) {
+          return {
+            ok: false,
+            platform: 'slack',
+            details: 'Slack botToken must start with xoxb-',
+          };
+        }
+        if (
+          options.userToken !== undefined &&
+          options.userToken.length > 0 &&
+          !options.userToken.startsWith('xoxp-')
+        ) {
+          return {
+            ok: false,
+            platform: 'slack',
+            details: 'Slack userToken must start with xoxp-',
+          };
+        }
+        if (
+          options.appToken !== undefined &&
+          options.appToken.length > 0 &&
+          !options.appToken.startsWith('xapp-')
+        ) {
+          return {
+            ok: false,
+            platform: 'slack',
+            details: 'Slack appToken must start with xapp-',
+          };
+        }
         const res = await callSlackApi('auth.test', {}, options.botToken, signal);
         if (getBool(res.data, 'ok') !== true) {
           const errCode = getStr(res.data, 'error') ?? 'unknown_error';
@@ -857,15 +889,21 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
           const userRes = await callSlackApi('auth.test', {}, options.userToken, signal).catch(
             () => null,
           );
-          if (userRes !== null && getBool(userRes.data, 'ok') === true) {
-            const uId = getStr(userRes.data, 'user_id');
-            if (uId !== undefined) {
-              if (effectiveOwnerUserId === undefined) {
-                effectiveOwnerUserId = uId;
-              }
-              internalUsers.add(uId);
-              userInfoSuffix = `, userToken=${uId}`;
+          if (userRes === null || getBool(userRes.data, 'ok') !== true) {
+            const uErr = userRes !== null ? (getStr(userRes.data, 'error') ?? 'auth_failed') : 'request_failed';
+            return {
+              ok: false,
+              platform: 'slack',
+              details: `Slack userToken auth.test failed: ${uErr}`,
+            };
+          }
+          const uId = getStr(userRes.data, 'user_id');
+          if (uId !== undefined) {
+            if (effectiveOwnerUserId === undefined) {
+              effectiveOwnerUserId = uId;
             }
+            internalUsers.add(uId);
+            userInfoSuffix = `, userToken=${uId}`;
           }
         }
         if (effectiveOwnerUserId !== undefined) {
@@ -1084,19 +1122,50 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
         return null;
       }
 
+      const isHubChannel =
+        canonicalHubChannelId !== null && parsed.canonical === canonicalHubChannelId;
+
+      // Claude P1-1 / I-007-4: Any API failure while verifying a Hub channel MUST fail closed
+      // (`ownerOnly: false` + `hubMirrorsHalted = true`) so sd2d immediately invalidates Hub approval buttons!
+      const failClosedHubFact = (reason: string): ChannelAudienceFact => {
+        hubMirrorsHalted = true;
+        options.onHubOwnerOnlyRevoked?.(parsed.canonical, reason);
+        return {
+          channelId: parsed.canonical,
+          channelKind: 'group',
+          hasExternalOrg: true,
+          memberCount: 999,
+          ownerOnly: false,
+          isOwnerBotDm: false,
+          checkedWithTokenKind: 'bot',
+          observedAt: Date.now(),
+          ttlMs: audienceTtlMs,
+        };
+      };
+
       // Slack read endpoints require form-urlencoded! Try botToken first, fallback to userToken for personal-only rooms.
       let checkedWithTokenKind: 'bot' | 'user' = 'bot';
       let activeToken = options.botToken;
-      let infoRes = await callSlackApi(
-        'conversations.info',
-        {
-          channel: parsed.externalId,
-          include_num_members: 'true',
-        },
-        options.botToken,
-        signal,
-        'form',
-      );
+      let infoRes: { readonly httpStatus: number; readonly retryAfterMs?: number; readonly data: object };
+      try {
+        infoRes = await callSlackApi(
+          'conversations.info',
+          {
+            channel: parsed.externalId,
+            include_num_members: 'true',
+          },
+          options.botToken,
+          signal,
+          'form',
+        );
+      } catch (err) {
+        if (isHubChannel) {
+          return failClosedHubFact(
+            `conversations.info request failed for Hub channel: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        throw err;
+      }
       if (getBool(infoRes.data, 'ok') !== true) {
         const errCode = getStr(infoRes.data, 'error') ?? '';
         if (
@@ -1107,20 +1176,39 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
           botInChannelCache.set(parsed.externalId, false);
           checkedWithTokenKind = 'user';
           activeToken = options.userToken;
-          infoRes = await callSlackApi(
-            'conversations.info',
-            {
-              channel: parsed.externalId,
-              include_num_members: 'true',
-            },
-            options.userToken,
-            signal,
-            'form',
-          );
+          try {
+            infoRes = await callSlackApi(
+              'conversations.info',
+              {
+                channel: parsed.externalId,
+                include_num_members: 'true',
+              },
+              options.userToken,
+              signal,
+              'form',
+            );
+          } catch (err) {
+            if (isHubChannel) {
+              return failClosedHubFact(
+                `conversations.info user fallback failed for Hub channel: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+            throw err;
+          }
           if (getBool(infoRes.data, 'ok') !== true) {
+            if (isHubChannel) {
+              return failClosedHubFact(
+                `conversations.info user fallback returned ok=false (${getStr(infoRes.data, 'error') ?? 'unknown'})`,
+              );
+            }
             return null;
           }
         } else {
+          if (isHubChannel) {
+            return failClosedHubFact(
+              `conversations.info failed for Hub channel (${errCode || 'unknown'})`,
+            );
+          }
           return null;
         }
       } else {
@@ -1129,6 +1217,9 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
 
       const chObj = getObj(Reflect.get(infoRes.data, 'channel'));
       if (chObj === null) {
+        if (isHubChannel) {
+          return failClosedHubFact('conversations.info returned missing channel object for Hub');
+        }
         return null;
       }
 
@@ -1178,22 +1269,15 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
         (isShared && !isOrgShared) ||
         hasRestrictedGuest;
 
-      const isHubChannel =
-        canonicalHubChannelId !== null && parsed.canonical === canonicalHubChannelId;
-
       if (isMpim || isHubChannel || isPrivate) {
         const members = await fetchAllMembers(parsed.externalId, activeToken, signal).catch(
           () => null,
         );
         if (members === null) {
-          if (isMpim || isHubChannel) {
-            if (isHubChannel) {
-              hubMirrorsHalted = true;
-              options.onHubOwnerOnlyRevoked?.(
-                parsed.canonical,
-                'conversations.members unavailable for Hub channel',
-              );
-            }
+          if (isHubChannel) {
+            return failClosedHubFact('conversations.members unavailable for Hub channel');
+          }
+          if (isMpim) {
             return null;
           }
         } else {

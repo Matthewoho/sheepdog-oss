@@ -453,6 +453,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
       ];
       const runtime = await startSupervisedRuntime({
         dataDir: paths.dataDir,
+        configDir: paths.configDir,
         ownerPartyId: cfg.ownerPartyId,
         shadowMode,
         webEnabled,
@@ -463,6 +464,9 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         ...(cfg.lambDir !== undefined ? { lambDir: cfg.lambDir } : {}),
         ...(extraOutboundGatesModule !== undefined
           ? { extraOutboundGatesModule }
+          : {}),
+        ...(cfg.extraOutboundGatesSha256 !== undefined
+          ? { extraOutboundGatesSha256: cfg.extraOutboundGatesSha256 }
           : {}),
         ...(cfg.alertChannelId !== undefined ? { alertChannelId: cfg.alertChannelId } : {}),
         enableExternalInbound,

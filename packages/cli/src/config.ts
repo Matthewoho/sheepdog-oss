@@ -31,6 +31,10 @@ export const CliConfigSchema = z
     hubChannelId: z.string().min(1).optional(),
     observeFallbackWebhookUrl: z.string().url().optional(),
     extraOutboundGatesModule: z.string().min(1).optional(),
+    extraOutboundGatesSha256: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/i, 'extraOutboundGatesSha256 must be a 64-character SHA-256 hex digest')
+      .optional(),
     enableExternalInbound: z.boolean().optional(),
     web: z
       .object({

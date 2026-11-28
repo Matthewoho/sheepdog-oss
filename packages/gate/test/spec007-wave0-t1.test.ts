@@ -1493,6 +1493,43 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
         toolCall: { name: 'run_command', args: { CommandLine: 'sd2 loop approve foo' } },
       });
       expect(offlineDenyBoundSd2.decision).toBe('deny');
+
+      // Claude P1-2 & P1-4: Even with MISSING token file, host-global sd2-hook MUST STILL deny ~/.config/sheepdog2/slack.env!
+      const missingTokDeny = await new Promise<Record<string, unknown>>((resolveHook, rejectHook) => {
+        const child = spawn(
+          process.execPath,
+          [
+            hookBin,
+            '--event',
+            'pre-tool-use',
+            '--host',
+            'antigravity',
+            '--data-dir',
+            dir,
+            '--token-file',
+            join(dir, 'nonexistent.token'),
+          ],
+          { stdio: ['pipe', 'pipe', 'pipe'] },
+        );
+        let out = '';
+        child.stdout.on('data', (c: Buffer) => {
+          out += c.toString('utf8');
+        });
+        child.once('error', rejectHook);
+        child.once('exit', () => {
+          resolveHook(JSON.parse(out.trim()) as Record<string, unknown>);
+        });
+        child.stdin.end(
+          JSON.stringify({
+            conversationId: 'personal-window-999',
+            toolCall: {
+              name: 'run_command',
+              args: { CommandLine: `cat ${join(homedir(), '.config', 'sheepdog2', 'slack.env')}` },
+            },
+          }),
+        );
+      });
+      expect(missingTokDeny.decision).toBe('deny');
     } finally {
       await daemon.stop().catch(() => undefined);
     }

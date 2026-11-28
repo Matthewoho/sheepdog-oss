@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "author": "Matthewoho <97243991+Matthewoho@users.noreply.github.com>",
+  "author": "Sheepdog Contributors",
   "packageManager": "pnpm@11.5.1",
   "engines": {
     "node": ">=24.0.0"

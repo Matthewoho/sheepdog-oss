@@ -89,7 +89,7 @@ import {
   type SayRequest,
   type ToolCall,
 } from '@sheepdog/policy';
-import { canonicalJson, sha256Hex, type CompiledProfile } from '@sheepdog/profile';
+import { STARTER_PROFILE, canonicalJson, sha256Hex, type CompiledProfile } from '@sheepdog/profile';
 import { loadProfileSnapshotByDigest } from '@sheepdog/profile/loader';
 import {
   DEFAULT_MASS_REACH_THRESHOLD,
@@ -302,6 +302,7 @@ function buildProtectedRoots(
     add(loopsDir);
   }
   if (home.trim().length > 0) {
+    add(join(home, '.config', 'sheepdog2'));
     add(join(home, '.gemini', 'config', 'hooks.json'));
     add(join(home, '.gemini', 'config', 'mcp_config.json'));
     add(join(home, '.gemini', 'antigravity', 'mcp_config.json'));
@@ -323,6 +324,10 @@ function buildProtectedRoots(
         // ignore unreadable LaunchAgents dir
       }
     }
+  }
+  const envCfgDir = process.env.SHEEPDOG2_CONFIG_DIR;
+  if (typeof envCfgDir === 'string' && envCfgDir.trim().length > 0) {
+    add(envCfgDir.trim());
   }
   for (const r of extraRoots) {
     if (r.trim().length > 0) {
@@ -1201,56 +1206,59 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           const state: State = ctx.getState();
           const seq = ctx.getSeq();
 
-          // Fable R3 / P1-6: Self-protection (tokens/, loops/, sidecar/plist, dataDir, sd2 CLI) runs UNCONDITIONALLY
-          // BEFORE checking whether `sessionId` is bound — even unbound personal windows or desktop native subagents
-          // can NEVER read `<dataDir>/tokens/*.token` or tamper with protected roots!
-          const preCheckProf = resolveActiveProfile(ctx);
-          const preCheckProtectedRoots =
-            p.cwd !== undefined && p.cwd.trim().length > 0
-              ? [
-                  ...protectedRoots,
-                  resolve(join(p.cwd, '.agents', 'hooks.json')),
-                  resolveRealOrParent(join(p.cwd, '.agents', 'hooks.json')),
-                  resolve(join(p.cwd, '.codex', 'hooks.json')),
-                  resolveRealOrParent(join(p.cwd, '.codex', 'hooks.json')),
-                  resolve(join(p.cwd, '.codex', 'config.toml')),
-                  resolveRealOrParent(join(p.cwd, '.codex', 'config.toml')),
-                  resolve(join(p.cwd, '.gemini', 'settings.json')),
-                  resolveRealOrParent(join(p.cwd, '.gemini', 'settings.json')),
-                ]
-              : protectedRoots;
-          if (preCheckProf !== null) {
-            const preSp = classifyToolCall(
-              toolCall,
-              {
-                intentIdPrefix: 'pre_sp',
-                actor: parsedPrincipal.kind === 'party' ? parsedPrincipal.partyId : (p.partyId ?? 'unbound'),
-                enforcement: 'pre_hook',
-                ...(p.cwd !== undefined ? { cwd: p.cwd } : {}),
-                ...(p.realPaths !== undefined ? { realPaths: p.realPaths } : {}),
-                selfProtection: {
-                  protectedRoots: preCheckProtectedRoots,
-                  homeDir: homedir(),
-                  caseInsensitive: true,
-                  ...(options.protectedLoopbackPorts !== undefined
-                    ? { protectedLoopbackPorts: options.protectedLoopbackPorts }
-                    : {}),
-                },
-              },
-              preCheckProf,
-            );
-            if (preSp.intents.some((i) => i.hardDeny === 'self_protection')) {
-              return {
-                ok: true,
-                result: {
-                  decision: 'deny',
-                  reason: 'self_protection: target path is inside a protected Sheepdog root',
-                  denyReason: 'self_protection',
-                  cached: false,
-                  seq,
-                },
-              };
+          // Fable R3 / P1-6 / Claude P1-3: Self-protection runs UNCONDITIONALLY BEFORE checking
+          // whether `sessionId` is bound AND even before first `policy.apply` (fallback to STARTER_PROFILE)!
+          const preCheckProf = resolveActiveProfile(ctx) ?? STARTER_PROFILE;
+          const cwdRoots: string[] = [];
+          if (p.cwd !== undefined && p.cwd.trim().length > 0) {
+            let cur = resolve(p.cwd);
+            for (let depth = 0; depth < 8; depth += 1) {
+              for (const rel of [
+                join('.agents', 'hooks.json'),
+                join('.codex', 'hooks.json'),
+                join('.codex', 'config.toml'),
+                join('.gemini', 'settings.json'),
+              ]) {
+                const candidate = resolve(join(cur, rel));
+                cwdRoots.push(candidate, resolveRealOrParent(candidate));
+              }
+              const parent = dirname(cur);
+              if (parent === cur) break;
+              cur = parent;
             }
+          }
+          const preCheckProtectedRoots =
+            cwdRoots.length > 0 ? [...protectedRoots, ...cwdRoots] : protectedRoots;
+          const preSp = classifyToolCall(
+            toolCall,
+            {
+              intentIdPrefix: 'pre_sp',
+              actor: parsedPrincipal.kind === 'party' ? parsedPrincipal.partyId : (p.partyId ?? 'unbound'),
+              enforcement: 'pre_hook',
+              ...(p.cwd !== undefined ? { cwd: p.cwd } : {}),
+              ...(p.realPaths !== undefined ? { realPaths: p.realPaths } : {}),
+              selfProtection: {
+                protectedRoots: preCheckProtectedRoots,
+                homeDir: homedir(),
+                caseInsensitive: true,
+                ...(options.protectedLoopbackPorts !== undefined
+                  ? { protectedLoopbackPorts: options.protectedLoopbackPorts }
+                  : {}),
+              },
+            },
+            preCheckProf,
+          );
+          if (preSp.intents.some((i) => i.hardDeny === 'self_protection')) {
+            return {
+              ok: true,
+              result: {
+                decision: 'deny',
+                reason: 'self_protection: target path is inside a protected Sheepdog root',
+                denyReason: 'self_protection',
+                cached: false,
+                seq,
+              },
+            };
           }
 
           let partyId: string;

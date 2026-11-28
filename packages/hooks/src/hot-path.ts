@@ -684,10 +684,27 @@ export async function runHookHotPath(
 
   if (token.length === 0) {
     if (isHostGlobalMode) {
-      // Host token not initialized yet (e.g., before first sd2 init) -> do not brick personal desktop windows
+      // Claude P1-2: Even when host token is missing/rotating, NEVER skip unconditional offline self_protection!
+      const offlineMod = await import('./offline.js');
+      const offlineRes = offlineMod.evaluatePreToolUseOffline({
+        dataDir,
+        token: '',
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        ...(deliveryId !== undefined ? { deliveryId } : {}),
+        hostDialect: dialect,
+        toolCall,
+        ...(cwd !== undefined ? { cwd } : {}),
+        realPaths,
+        mcpServerName,
+        extraProtectedRoots: config.extraProtectedRoots,
+        now: clock(),
+      });
       return {
         exitCode: 0,
-        stdoutJson: formatPreToolUseAllow(dialect),
+        stdoutJson:
+          offlineRes.allow
+            ? formatPreToolUseAllow(dialect)
+            : formatPreToolUseDeny(dialect, offlineRes.reason),
         connectedToDaemon: false,
       };
     }

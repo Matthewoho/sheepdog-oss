@@ -42,7 +42,12 @@ export function parseLoopMarkdown(rawContent: string): {
   return { frontmatter, body };
 }
 
-function collectLoopFiles(rootReal: string, currentDir: string, out: string[]): void {
+function collectLoopFiles(
+  rootReal: string,
+  currentDir: string,
+  out: string[],
+  visitedDirs: Set<string> = new Set([rootReal]),
+): void {
   const entries = readdirSync(currentDir, { withFileTypes: true }).sort((a, b) =>
     a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
   );
@@ -61,14 +66,23 @@ function collectLoopFiles(rootReal: string, currentDir: string, out: string[]): 
         throw new Error(`Loop directory contains escaping symlink: '${entry.name}'`);
       }
       if (lstatSync(targetReal).isDirectory()) {
-        collectLoopFiles(rootReal, targetReal, out);
+        if (visitedDirs.has(targetReal)) {
+          continue;
+        }
+        visitedDirs.add(targetReal);
+        collectLoopFiles(rootReal, targetReal, out, visitedDirs);
       } else {
         out.push(fullPath);
       }
       continue;
     }
     if (lst.isDirectory()) {
-      collectLoopFiles(rootReal, fullPath, out);
+      const dirReal = realpathSync(fullPath);
+      if (visitedDirs.has(dirReal)) {
+        continue;
+      }
+      visitedDirs.add(dirReal);
+      collectLoopFiles(rootReal, fullPath, out, visitedDirs);
     } else if (lst.isFile()) {
       out.push(fullPath);
     }

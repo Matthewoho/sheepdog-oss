@@ -28,7 +28,6 @@ const SAFE_PROBE_ENV_KEYS = new Set([
   'TMPDIR',
   'USER',
   'VIRTUAL_ENV',
-  'PYTHONPATH',
 ]);
 
 export interface LoopProbeExecutionResult {
@@ -82,7 +81,9 @@ export interface LoopEngineOptions {
 function buildScrubbedProbeEnv(
   sourceEnv: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = {
+    PYTHONDONTWRITEBYTECODE: '1',
+  };
   for (const key of SAFE_PROBE_ENV_KEYS) {
     const val = sourceEnv[key];
     if (val !== undefined) {

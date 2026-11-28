@@ -669,6 +669,33 @@ describe('Spec 007 Wave 2a/2b T1 Falsification & Slack Dual-Token Parity', () =>
       expect(wsOpens).toBe(opensBefore + 2);
       expect(competingHalts).toBe(1);
       await plugin.stopInbound!();
+
+      // 5. Claude P1-1 / I-007-4: When Slack conversations.info fails on the Hub channel, fetchAudience MUST fail closed
+      //    (return ownerOnly=false + halt Hub mirroring) rather than returning null and leaving stale cache alive!
+      const failSrv = createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'ratelimited' }));
+      });
+      await new Promise<void>((r) => failSrv.listen(0, '127.0.0.1', r));
+      try {
+        const failPort = (failSrv.address() as AddressInfo).port;
+        const failRevocations: string[] = [];
+        const failPlugin = createSlackChannelPlugin({
+          botToken: 'xoxb-bot-token',
+          appToken: 'xapp-app-token',
+          ownerUserId: 'U_OWNER',
+          hubChannelId: 'slack:GHUBFAIL',
+          apiBaseUrl: `http://127.0.0.1:${String(failPort)}/api`,
+          onHubOwnerOnlyRevoked: (ch) => failRevocations.push(ch),
+        });
+        const failFact = await failPlugin.fetchAudience!('slack:GHUBFAIL');
+        expect(failFact).not.toBeNull();
+        expect(failFact?.ownerOnly).toBe(false);
+        expect(failPlugin.isHubMirroringHalted()).toBe(true);
+        expect(failRevocations).toContain('slack:GHUBFAIL');
+      } finally {
+        await new Promise<void>((r) => failSrv.close(() => r()));
+      }
     } finally {
       for (const s of sockets) s.destroy();
       await new Promise<void>((r) => srv.close(() => r()));

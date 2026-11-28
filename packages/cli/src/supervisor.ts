@@ -28,6 +28,7 @@ function resolveWorkerScript(filename: string): string {
 
 export interface SupervisorOptions {
   readonly dataDir: string;
+  readonly configDir?: string;
   /** Optional override for tests; by default rotated fresh per `sd2 up` boot in memory only (Spec 007 P0-A). */
   readonly channelToken?: string;
   /** Optional override for tests; by default rotated fresh per `sd2 up` boot in memory only (Spec 007 P0-A). */
@@ -41,6 +42,7 @@ export interface SupervisorOptions {
   readonly loopsDir?: string;
   readonly lambDir?: string;
   readonly extraOutboundGatesModule?: string;
+  readonly extraOutboundGatesSha256?: string;
   readonly ownerBotDmChannelId?: string | null;
   readonly verifiedOwnerOnlyHubIds?: readonly string[];
   readonly alertChannelId?: string | null;
@@ -211,12 +213,16 @@ export async function startSupervisedRuntime(
   try {
     const daemonBootstrap = {
       dataDir: options.dataDir,
+      ...(options.configDir !== undefined ? { configDir: options.configDir } : {}),
       ...(options.profilePath !== undefined ? { profilePath: options.profilePath } : {}),
       approvalChannelIds: options.approvalChannelIds,
       ...(options.alertChannelIds !== undefined ? { alertChannelIds: options.alertChannelIds } : {}),
       ...(options.loopsDir !== undefined ? { loopsDir: options.loopsDir } : {}),
       ...(options.extraOutboundGatesModule !== undefined
         ? { extraOutboundGatesModule: options.extraOutboundGatesModule }
+        : {}),
+      ...(options.extraOutboundGatesSha256 !== undefined
+        ? { extraOutboundGatesSha256: options.extraOutboundGatesSha256 }
         : {}),
       ...(options.webEnabled && options.webPort > 0
         ? { protectedLoopbackPorts: [options.webPort] }

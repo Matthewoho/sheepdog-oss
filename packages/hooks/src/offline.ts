@@ -214,6 +214,7 @@ function buildOfflineProtectedRoots(
     add(pkgRoot);
   }
   if (home.trim().length > 0) {
+    add(join(home, '.config', 'sheepdog2'));
     add(join(home, '.gemini', 'config', 'hooks.json'));
     add(join(home, '.gemini', 'config', 'mcp_config.json'));
     add(join(home, '.gemini', 'antigravity', 'mcp_config.json'));
@@ -235,11 +236,21 @@ function buildOfflineProtectedRoots(
       }
     }
   }
+  const envCfgDir = process.env.SHEEPDOG2_CONFIG_DIR;
+  if (typeof envCfgDir === 'string' && envCfgDir.trim().length > 0) {
+    add(envCfgDir.trim());
+  }
   if (cwd !== undefined && cwd.trim().length > 0) {
-    add(join(cwd, '.agents', 'hooks.json'));
-    add(join(cwd, '.codex', 'hooks.json'));
-    add(join(cwd, '.codex', 'config.toml'));
-    add(join(cwd, '.gemini', 'settings.json'));
+    let cur = resolve(cwd);
+    for (let depth = 0; depth < 8; depth += 1) {
+      add(join(cur, '.agents', 'hooks.json'));
+      add(join(cur, '.codex', 'hooks.json'));
+      add(join(cur, '.codex', 'config.toml'));
+      add(join(cur, '.gemini', 'settings.json'));
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
   }
   for (const e of extras) {
     if (e.trim().length > 0) add(e);

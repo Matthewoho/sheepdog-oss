@@ -1,4 +1,6 @@
-import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import type { DaemonHandle, EphemeralTokenRegistration } from '@sheepdog/daemon';
@@ -8,11 +10,13 @@ import { loadConfiguredProfile } from './config.js';
 
 interface DaemonWorkerBootstrap {
   readonly dataDir: string;
+  readonly configDir?: string;
   readonly profilePath?: string;
   readonly approvalChannelIds?: readonly string[];
   readonly alertChannelIds?: readonly string[];
   readonly loopsDir?: string;
   readonly extraOutboundGatesModule?: string;
+  readonly extraOutboundGatesSha256?: string;
   readonly protectedLoopbackPorts?: readonly number[];
   readonly ephemeralTokens?: readonly EphemeralTokenRegistration[];
 }
@@ -36,8 +40,20 @@ function parseGateFinding(raw: unknown): OutboundGateFinding | null {
   return null;
 }
 
-async function loadExtraOutboundGates(modulePath: string): Promise<readonly OutboundGate[]> {
-  const url = pathToFileURL(resolve(modulePath)).href;
+async function loadExtraOutboundGates(
+  modulePath: string,
+  expectedSha256?: string,
+): Promise<readonly OutboundGate[]> {
+  const absPath = resolve(modulePath);
+  if (expectedSha256 !== undefined && expectedSha256.trim().length > 0) {
+    const actualSha256 = createHash('sha256').update(readFileSync(absPath)).digest('hex');
+    if (actualSha256.toLowerCase() !== expectedSha256.trim().toLowerCase()) {
+      throw new Error(
+        `extraOutboundGatesModule SHA-256 mismatch for '${absPath}': expected ${expectedSha256}, got ${actualSha256}`,
+      );
+    }
+  }
+  const url = pathToFileURL(absPath).href;
   const mod: unknown = await import(url);
   if (mod === null || typeof mod !== 'object') {
     throw new Error(`extraOutboundGatesModule '${modulePath}' did not export an object`);
@@ -95,15 +111,20 @@ function parseBootstrap(raw: string): DaemonWorkerBootstrap {
   if (typeof dataDir !== 'string' || dataDir.trim().length === 0) {
     throw new Error('dataDir is required in daemon worker bootstrap');
   }
+  const configDir: unknown = Reflect.get(parsed, 'configDir');
   const profilePath: unknown = Reflect.get(parsed, 'profilePath');
   const approvalChannelIds: unknown = Reflect.get(parsed, 'approvalChannelIds');
   const alertChannelIds: unknown = Reflect.get(parsed, 'alertChannelIds');
   const loopsDir: unknown = Reflect.get(parsed, 'loopsDir');
   const extraOutboundGatesModule: unknown = Reflect.get(parsed, 'extraOutboundGatesModule');
+  const extraOutboundGatesSha256: unknown = Reflect.get(parsed, 'extraOutboundGatesSha256');
   const protectedLoopbackPorts: unknown = Reflect.get(parsed, 'protectedLoopbackPorts');
   const ephemeralTokens = parseEphemeralTokens(Reflect.get(parsed, 'ephemeralTokens'));
   return {
     dataDir,
+    ...(typeof configDir === 'string' && configDir.trim().length > 0
+      ? { configDir: configDir.trim() }
+      : {}),
     ...(typeof profilePath === 'string' && profilePath.trim().length > 0
       ? { profilePath: profilePath.trim() }
       : {}),
@@ -118,6 +139,9 @@ function parseBootstrap(raw: string): DaemonWorkerBootstrap {
       : {}),
     ...(typeof extraOutboundGatesModule === 'string' && extraOutboundGatesModule.trim().length > 0
       ? { extraOutboundGatesModule: extraOutboundGatesModule.trim() }
+      : {}),
+    ...(typeof extraOutboundGatesSha256 === 'string' && extraOutboundGatesSha256.trim().length > 0
+      ? { extraOutboundGatesSha256: extraOutboundGatesSha256.trim() }
       : {}),
     ...(Array.isArray(protectedLoopbackPorts)
       ? {
@@ -181,8 +205,21 @@ async function main(): Promise<void> {
         });
         const extraOutboundGates =
           cfg.extraOutboundGatesModule !== undefined
-            ? await loadExtraOutboundGates(cfg.extraOutboundGatesModule)
+            ? await loadExtraOutboundGates(
+                cfg.extraOutboundGatesModule,
+                cfg.extraOutboundGatesSha256,
+              )
             : undefined;
+        // Claude P1-4: Protect ALL privileged trust-chain roots (configDir/slack.env, profilePath,
+        // extraOutboundGatesModule + dist dir, loopsDir) inside sd2d self_protection!
+        const extraProtectedRoots: string[] = [];
+        if (cfg.configDir !== undefined) extraProtectedRoots.push(resolve(cfg.configDir));
+        if (cfg.profilePath !== undefined) extraProtectedRoots.push(resolve(cfg.profilePath));
+        if (cfg.extraOutboundGatesModule !== undefined) {
+          const absMod = resolve(cfg.extraOutboundGatesModule);
+          extraProtectedRoots.push(absMod, dirname(absMod));
+        }
+        if (cfg.loopsDir !== undefined) extraProtectedRoots.push(resolve(cfg.loopsDir));
         daemon = await startGatedDaemon({
           dataDir: cfg.dataDir,
           tickIntervalMs: 1000,
@@ -199,6 +236,7 @@ async function main(): Promise<void> {
               ? { alertChannelIds: cfg.alertChannelIds }
               : {}),
             ...(cfg.loopsDir !== undefined ? { loopsDir: cfg.loopsDir } : {}),
+            ...(extraProtectedRoots.length > 0 ? { extraProtectedRoots } : {}),
             ...(extraOutboundGates !== undefined ? { extraOutboundGates } : {}),
             ...(cfg.protectedLoopbackPorts !== undefined
               ? { protectedLoopbackPorts: cfg.protectedLoopbackPorts }
