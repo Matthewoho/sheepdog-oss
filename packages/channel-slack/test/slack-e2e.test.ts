@@ -174,7 +174,7 @@ async function startMockSlackServer(): Promise<{
           reply(500, { ok: false, error: 'internal_error' });
           return;
         }
-        if (state.failBlocksOnce && body.blocks !== undefined) {
+        if (state.failBlocksOnce && (body.blocks !== undefined || body.attachments !== undefined)) {
           state.failBlocksOnce = false;
           reply(200, { ok: false, error: 'invalid_blocks' });
           return;
@@ -463,6 +463,7 @@ describe('Spec 006 Wave 2 C7: @sheepdog/channel-slack E2E', () => {
       apiBaseUrl: mock.baseUrl,
       internalUserIds: ['U_OWNER_1'],
       reconnectBaseDelayMs: 50,
+      competingConsumerDebounceMs: 0,
     });
 
     try {
@@ -580,7 +581,7 @@ describe('Spec 006 Wave 2 C7: @sheepdog/channel-slack E2E', () => {
       expect(mock.state.postMessageCalls[0]?.reply_broadcast).toBe(false);
       expect(mock.state.postMessageCalls[0]?.metadata).toEqual({
         event_type: 'sheepdog_outbox',
-        event_payload: { outbox_id: 'ob_slack_1' },
+        event_payload: { outbox_id: 'ob_slack_1', channel_id: 'C12345' },
       });
 
       await plugin.updateMessage!(

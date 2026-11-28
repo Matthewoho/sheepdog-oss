@@ -69,6 +69,11 @@ export class ChannelRegistry {
       channelKind: fact.channelKind,
       hasExternalOrg: fact.hasExternalOrg,
       memberCount: fact.memberCount,
+      ...(fact.ownerOnly !== undefined ? { ownerOnly: fact.ownerOnly } : {}),
+      ...(fact.isOwnerBotDm !== undefined ? { isOwnerBotDm: fact.isOwnerBotDm } : {}),
+      ...(fact.checkedWithTokenKind !== undefined
+        ? { checkedWithTokenKind: fact.checkedWithTokenKind }
+        : {}),
       observedAt: fact.observedAt,
       ttlMs: fact.ttlMs,
     });

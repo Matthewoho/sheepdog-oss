@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { ChannelInboundSink, ChannelPlatform, ChannelPlugin } from '@sheepdog/channel';
@@ -12,7 +13,11 @@ import {
   drainSpoolBatch,
 } from '@sheepdog/channel/runtime';
 import { LARK_CAPABILITIES, createLarkChannelPlugin } from '@sheepdog/channel-lark';
-import { SLACK_CAPABILITIES, createSlackChannelPlugin } from '@sheepdog/channel-slack';
+import {
+  SLACK_CAPABILITIES,
+  createSlackChannelPlugin,
+  type SlackChannelPlugin,
+} from '@sheepdog/channel-slack';
 import { TELEGRAM_CAPABILITIES, createTelegramChannelPlugin } from '@sheepdog/channel-telegram';
 import {
   createWebChannelPlugin,
@@ -216,6 +221,8 @@ async function main(): Promise<void> {
         registry.register(webPlugin);
 
         const externalInboundCandidates: ChannelPlugin[] = [];
+        let slackPluginRef: SlackChannelPlugin | null = null;
+        let resolvedOwnerBotDmChannelId: string | null = null;
 
         // Register enabled external channels (Shadow mode uses non-networked blocked plugins!)
         const slackCfg = cfg.channelsConfig.slack;
@@ -224,19 +231,46 @@ async function main(): Promise<void> {
             registry.register(createShadowBlockedPlugin('slack', SLACK_CAPABILITIES));
           } else {
             const botToken = resolveEnvRef(slackCfg.botTokenRef, redactor);
+            const userToken = resolveEnvRef(slackCfg.userTokenRef, redactor);
             const appToken = resolveEnvRef(slackCfg.appTokenRef, redactor);
             const signingSecret = resolveEnvRef(slackCfg.signingSecretRef, redactor);
             if (botToken !== undefined) {
+              const spoolCursorRef = spool;
               const plugin = createSlackChannelPlugin({
                 botToken,
+                ...(userToken !== undefined ? { userToken } : {}),
                 ...(appToken !== undefined ? { appToken } : {}),
                 ...(signingSecret !== undefined ? { signingSecret } : {}),
+                ...(slackCfg.ownerUserId !== undefined ? { ownerUserId: slackCfg.ownerUserId } : {}),
+                ...(slackCfg.hubChannelId !== undefined
+                  ? { hubChannelId: slackCfg.hubChannelId }
+                  : {}),
+                mediaDir: slackCfg.mediaDir ?? join(homedir(), '.cache', 'sheepdog-media'),
                 ...(slackCfg.apiBaseUrl !== undefined ? { apiBaseUrl: slackCfg.apiBaseUrl } : {}),
                 ...(cfg.slackInternalUserIds.length > 0
                   ? { internalUserIds: cfg.slackInternalUserIds }
                   : {}),
+                getWatermark: () => spoolCursorRef.getCursor('slack:watermark'),
+                setWatermark: (ts: string) => spoolCursorRef.setCursor('slack:watermark', ts),
+                onHubOwnerOnlyRevoked: (hubCh, reason) => {
+                  const target =
+                    resolvedOwnerBotDmChannelId ??
+                    slackCfg.alertChannelId ??
+                    'web:control';
+                  void client
+                    .noticeSubmit({
+                      mode: 'notice',
+                      partyId: 'system',
+                      outboxId: `hub_owner_only_revoked:${hubCh}:${String(Math.floor(Date.now() / 60_000))}`,
+                      channelId: target,
+                      title: 'Hub Security Alert',
+                      body: `Hub channel '${hubCh}' is no longer owner-only (${reason}). Approval buttons and mirroring have been halted immediately.`,
+                    })
+                    .catch(() => undefined);
+                },
                 redactor,
               });
+              slackPluginRef = plugin;
               registry.register(plugin);
               if (cfg.enableExternalInbound && appToken !== undefined) {
                 externalInboundCandidates.push(plugin);
@@ -348,6 +382,27 @@ async function main(): Promise<void> {
           },
         };
 
+        if (slackPluginRef !== null && !cfg.shadowMode) {
+          await slackPluginRef.probe(rootAc.signal).catch(() => undefined);
+          const ownerDmFact = await slackPluginRef.resolveOwnerBotDm?.(rootAc.signal).catch(() => null);
+          if (ownerDmFact !== null && ownerDmFact !== undefined) {
+            resolvedOwnerBotDmChannelId = ownerDmFact.channelId;
+            await client
+              .audienceUpsert({
+                channelId: ownerDmFact.channelId,
+                channelKind: ownerDmFact.channelKind,
+                hasExternalOrg: ownerDmFact.hasExternalOrg,
+                memberCount: ownerDmFact.memberCount,
+                ownerOnly: true,
+                isOwnerBotDm: true,
+                checkedWithTokenKind: 'bot',
+                observedAt: ownerDmFact.observedAt,
+                ttlMs: ownerDmFact.ttlMs,
+              })
+              .catch(() => undefined);
+          }
+        }
+
         if (cfg.enableExternalInbound && !cfg.shadowMode) {
           for (const plugin of externalInboundCandidates) {
             if (plugin.startInbound !== undefined) {
@@ -359,9 +414,10 @@ async function main(): Promise<void> {
 
         const backend: WebWorkbenchBackend = {
           async getState() {
-            const [stateRes, inspectRes, healthRes] = await Promise.all([
+            const [stateRes, inspectRes, dutyRes, healthRes] = await Promise.all([
               client.queryState(),
               client.outboxInspect({ limit: 100 }),
+              client.queryDuty().catch(() => null),
               client.health().catch(() => null),
             ]);
             const outboxEntries: WebOutboxItemView[] = inspectRes.entries.map((e) => ({
@@ -403,6 +459,32 @@ async function main(): Promise<void> {
               })),
               outboxEntries,
               outboxCounts: inspectRes.counts,
+              sessions:
+                dutyRes !== null
+                  ? dutyRes.sessions.map((s) => ({
+                      hostSessionRef: s.sessionId,
+                      partyId: s.partyId,
+                      hostKind: s.hostKind,
+                      sessionRole: s.sessionRole,
+                      lifecycle: s.lifecycle,
+                      status: s.status,
+                      activeDeliveryId: s.activeDeliveryId,
+                      activeDeliveryStatus: s.activeDeliveryStatus,
+                      activeItemId: s.activeItemId,
+                      queuedDeliveries: s.queuedDeliveries,
+                      updatedAt: s.updatedAt,
+                    }))
+                  : [],
+              deliveries: dutyRes !== null ? [...dutyRes.pendingDeliveries] : [],
+              loops: [],
+              ops: {
+                registeredPlatforms: registry.list().map((p) => p.platform),
+                openSessionsCount: dutyRes?.sessions.length ?? 0,
+                activeItemsCount: dutyRes?.activeItems.length ?? 0,
+                pendingDeliveriesCount: dutyRes?.pendingDeliveries.length ?? 0,
+                openObligationsCount: dutyRes?.openObligations.length ?? 0,
+                openAsksCount: dutyRes?.openAsksCount ?? 0,
+              },
             };
           },
           async executeAction(tokenId: string) {
@@ -500,6 +582,7 @@ async function main(): Promise<void> {
             webUrl: webServer?.baseUrl ?? null,
             bootstrapUrl: webServer?.bootstrapUrl ?? null,
             webPort: webServer?.port ?? null,
+            ownerBotDmChannelId: resolvedOwnerBotDmChannelId,
             registeredPlatforms: registry.list().map((p) => p.platform),
           })}\n`,
         );

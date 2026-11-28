@@ -24,7 +24,9 @@ export {
   type ChannelMessageRef,
   type ChannelPlugin,
   type ChannelProbeResult,
+  type ChannelReactionOp,
   type ChannelSendErrorKind,
   type ChannelSendResult,
+  type ChannelSignalAttachment,
   type OutboundMessage,
 } from './types.js';

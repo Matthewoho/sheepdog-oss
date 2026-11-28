@@ -993,6 +993,11 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
           'sheepdog_rules_read',
           'sheepdog_precedents',
           'sheepdog_say',
+          'sheepdog_forward',
+          'sheepdog_tell',
+          'sheepdog_duty',
+          'sheepdog_lamb',
+          'sheepdog_loop_item',
         ]);
 
         // Unbound (no _meta) -> write tools return session_unbound

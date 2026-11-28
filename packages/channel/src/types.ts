@@ -25,12 +25,35 @@ export interface ChannelActionButton {
   readonly targetRef?: string;
 }
 
+export interface ChannelSignalAttachment {
+  readonly id: string;
+  readonly mimeType: string;
+  readonly bytes: number;
+  readonly localPath?: string;
+  readonly name?: string;
+}
+
+export interface ChannelReactionOp {
+  readonly action: 'add' | 'remove';
+  readonly emoji: string;
+  readonly targetMessageTs: string;
+}
+
 export interface OutboundMessage {
   readonly outboxId: string;
   readonly kind: 'ask' | 'report' | 'reply' | 'approval_card' | 'notice';
   readonly channelId: string;
   readonly externalChannelId: string;
   readonly idempotencyKey: string;
+  readonly identityMode?: 'auto' | 'bot' | 'user';
+  readonly upsertKey?: string | null;
+  readonly existingExternalMessageId?: string | null;
+  readonly pinInChannel?: boolean;
+  readonly replyBroadcast?: boolean;
+  readonly reactionOp?: ChannelReactionOp;
+  readonly startCard?: boolean;
+  readonly cardTone?: 'amber' | 'blue' | 'neutral';
+  readonly clearActions?: boolean;
   readonly title?: string;
   readonly summary?: string;
   readonly body: string;
@@ -60,7 +83,12 @@ export interface ChannelCardUpdate {
   readonly statusLabel: string;
   readonly body: string;
   readonly title?: string;
+  readonly summary?: string;
+  readonly targetChannelId?: string;
+  readonly resolvedAt?: number;
+  readonly cardTone?: 'amber' | 'blue' | 'neutral';
   readonly resolved?: boolean;
+  readonly actionButtons?: readonly ChannelActionButton[];
 }
 
 export type ChannelSendErrorKind =
@@ -93,6 +121,9 @@ export interface ChannelAudienceFact {
   readonly channelKind: ChannelAudienceKind;
   readonly hasExternalOrg: boolean;
   readonly memberCount: number;
+  readonly ownerOnly?: boolean;
+  readonly isOwnerBotDm?: boolean;
+  readonly checkedWithTokenKind?: 'bot' | 'user';
   readonly observedAt: number;
   readonly ttlMs: number;
 }
@@ -104,11 +135,15 @@ export type ChannelInboundEvent =
       readonly sourceId: string;
       readonly channelId: string;
       readonly channelKind: ChannelAudienceKind;
+      readonly dmPeer?: 'self_bot' | 'other';
       readonly senderRef: string;
       readonly senderKind: 'human' | 'bot' | 'service' | 'unknown';
       readonly isSelfBot: boolean;
       readonly sentAt: number;
       readonly body: string;
+      readonly contentType?: 'text' | 'rich' | 'card' | 'file' | 'media' | 'reaction' | 'click' | 'other';
+      readonly mentions?: readonly string[];
+      readonly attachments?: readonly ChannelSignalAttachment[];
       readonly threadExternalId?: string;
       readonly replyToExternalId?: string;
     }
@@ -130,6 +165,18 @@ export type ChannelInboundEvent =
       readonly channelId: string;
       readonly redactedAt: number;
       readonly reason: 'source_deleted' | 'owner_request' | 'policy_scrub';
+    }
+  | {
+      readonly type: 'reaction_added';
+      readonly platform: ChannelPlatform;
+      readonly sourceId: string;
+      readonly channelId: string;
+      readonly channelKind: ChannelAudienceKind;
+      readonly dmPeer?: 'self_bot' | 'other';
+      readonly senderRef: string;
+      readonly reaction: string;
+      readonly targetMessageId: string;
+      readonly reactedAt: number;
     }
   | {
       readonly type: 'action_callback';
@@ -185,6 +232,16 @@ export interface ChannelPlugin {
     emoji: string,
     signal?: AbortSignal,
   ): Promise<void>;
+  removeReaction?(
+    ref: ChannelMessageRef,
+    emoji: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  pinMessage?(
+    ref: ChannelMessageRef,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  resolveOwnerBotDm?(signal?: AbortSignal): Promise<ChannelAudienceFact | null>;
   fetchAudience?(
     channelId: string,
     signal?: AbortSignal,

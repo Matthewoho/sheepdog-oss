@@ -52,10 +52,56 @@ export interface WebPendingAskView {
 export interface WebItemSummaryView {
   readonly id: string;
   readonly title: string;
+  readonly responsible?: string;
   readonly phase: 'active' | 'quiescent' | 'closed';
   readonly stopped: boolean;
   readonly openObligations: number;
+  readonly signalCount?: number;
   readonly updatedAt: number;
+}
+
+export interface WebSessionSummaryView {
+  readonly hostSessionRef: string;
+  readonly partyId: string;
+  readonly hostKind: string;
+  readonly sessionRole: 'main' | 'lamb';
+  readonly lifecycle: 'standing' | 'oneshot';
+  readonly status: 'open' | 'closed';
+  readonly activeDeliveryId: string | null;
+  readonly activeDeliveryStatus: string | null;
+  readonly activeItemId: string | null;
+  readonly queuedDeliveries: number;
+  readonly updatedAt: number;
+}
+
+export interface WebDeliveryTimelineView {
+  readonly deliveryId: string;
+  readonly targetParty: string;
+  readonly itemId: string | null;
+  readonly status: string;
+  readonly priority: 'normal' | 'owner_urgent';
+  readonly attempt: number;
+  readonly createdAt: number;
+}
+
+export interface WebLoopSummaryView {
+  readonly loopId: string;
+  readonly name: string;
+  readonly autonomy: 'shadow' | 'supervised' | 'autonomous';
+  readonly paused: boolean;
+  readonly pauseReason: string | null;
+  readonly hashApproved: boolean;
+  readonly activeItemsCount: number;
+  readonly lastRunAt: number | null;
+}
+
+export interface WebOpsSummaryView {
+  readonly registeredPlatforms: readonly string[];
+  readonly openSessionsCount: number;
+  readonly activeItemsCount: number;
+  readonly pendingDeliveriesCount: number;
+  readonly openObligationsCount: number;
+  readonly openAsksCount: number;
 }
 
 export interface WebWorkbenchState {
@@ -67,6 +113,10 @@ export interface WebWorkbenchState {
   readonly pendingAsks: readonly WebPendingAskView[];
   readonly outboxEntries: readonly WebOutboxItemView[];
   readonly outboxCounts: Readonly<Record<string, number>>;
+  readonly sessions?: readonly WebSessionSummaryView[];
+  readonly deliveries?: readonly WebDeliveryTimelineView[];
+  readonly loops?: readonly WebLoopSummaryView[];
+  readonly ops?: WebOpsSummaryView;
 }
 
 export interface WebActionResponse {

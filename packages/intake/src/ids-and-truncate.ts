@@ -58,6 +58,9 @@ export function prepareUpsertBody(
         sentAt: skeletonBase.sentAt,
         refs: skeletonBase.refs,
         contentType: skeletonBase.contentType,
+        ...(skeletonBase.attachments !== undefined && skeletonBase.attachments.length > 0
+          ? { attachments: skeletonBase.attachments }
+          : {}),
         signalId,
         bodyHash: '0'.repeat(64),
         bodyBytes: MAX_IPC_REQUEST_BYTES,
@@ -146,6 +149,9 @@ export function buildFullSkeleton(
     sentAt: base.sentAt,
     refs: base.refs,
     contentType: base.contentType,
+    ...(base.attachments !== undefined && base.attachments.length > 0
+      ? { attachments: [...base.attachments] }
+      : {}),
     bodyHash,
     bodyBytes,
   };

@@ -1,13 +1,15 @@
-# Slack App Manifest for Sheepdog 2.0 (Socket Mode, zero public webhook URL needed)
+# Slack App Manifest for Sheepdog 2.0 (Dual-Token Option 1A + Socket Mode, zero public webhook URL needed)
 #
 # Quick setup:
 #   1. Open https://api.slack.com/apps -> "Create New App" -> "From a manifest".
 #   2. Select your workspace and paste this YAML.
 #   3. In "Basic Information" -> "App-Level Tokens", generate a token with scope
 #      `connections:write` -> export as SHEEPDOG2_SLACK_APP_TOKEN (xapp-...).
-#   4. In "OAuth & Permissions", click "Install to Workspace" -> copy the
-#      Bot User OAuth Token -> export as SHEEPDOG2_SLACK_BOT_TOKEN (xoxb-...).
-#   5. Invite the bot into a dedicated test channel (`/invite @Sheepdog`).
+#   4. In "OAuth & Permissions", click "Install to Workspace" -> copy:
+#      - Bot User OAuth Token  -> export as SHEEPDOG2_SLACK_BOT_TOKEN (xoxb-...)
+#      - User OAuth Token      -> export as SHEEPDOG2_SLACK_USER_TOKEN (xoxp-...)
+#   5. Create private `#sheepdog-hub` (only you + @Sheepdog) and `#sheepdog-alerts` channels,
+#      then `/invite @Sheepdog` into them.
 
 display_information:
   name: Sheepdog
@@ -22,29 +24,58 @@ features:
 oauth_config:
   scopes:
     bot:
-      - chat:write
-      - reactions:write
+      - app_mentions:read
+      - channels:history
       - channels:read
+      - chat:write
+      - files:read
+      - groups:history
       - groups:read
+      - im:history
       - im:read
       - im:write
-      - mpim:read
-      - channels:history
-      - groups:history
-      - im:history
+      - metadata.message:read
       - mpim:history
+      - mpim:read
+      - pins:read
+      - pins:write
+      - reactions:read
+      - reactions:write
+      - users:read
+    user:
+      - channels:history
+      - channels:read
+      - chat:write
+      - files:read
+      - groups:history
+      - groups:read
+      - im:history
+      - im:read
+      - metadata.message:read
+      - mpim:history
+      - mpim:read
+      - reactions:read
+      - users:read
 
 settings:
   event_subscriptions:
     bot_events:
+      - app_mention
       - message.channels
       - message.groups
       - message.im
       - message.mpim
+      - reaction_added
       - member_joined_channel
       - member_left_channel
       - channel_shared
       - channel_unshared
+    user_events:
+      - message.channels
+      - message.groups
+      - message.im
+      - message.mpim
+      - reaction_added
   interactivity:
     is_enabled: true
   org_deploy_enabled: false

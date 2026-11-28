@@ -1,4 +1,10 @@
-import type { SignalChannel, SignalContentType, SignalRefs, SignalSender } from '@sheepdog/kernel';
+import type {
+  SignalAttachment,
+  SignalChannel,
+  SignalContentType,
+  SignalRefs,
+  SignalSender,
+} from '@sheepdog/kernel';
 
 export type Cursor = Readonly<Record<string, unknown>>;
 
@@ -13,6 +19,7 @@ export interface SignalSkeletonBase {
   readonly sentAt: number;
   readonly refs: SignalRefs;
   readonly contentType: SignalContentType;
+  readonly attachments?: readonly SignalAttachment[];
 }
 
 export type SourceRecord =

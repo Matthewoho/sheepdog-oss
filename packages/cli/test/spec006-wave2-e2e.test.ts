@@ -770,6 +770,7 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
         const body = (ct.startsWith('application/json') ? JSON.parse(raw || '{}') : {}) as {
           channel?: string;
           blocks?: unknown[];
+          attachments?: Array<{ color?: string; blocks?: unknown[] }>;
           text?: string;
         };
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -796,10 +797,15 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
         }
         if (path === '/api/chat.postMessage') {
           const ts = `1750000100.00000${String(postedBlocks.length + 1)}`;
+          const effectiveBlocks =
+            body.blocks ??
+            (Array.isArray(body.attachments)
+              ? body.attachments.flatMap((a) => (Array.isArray(a.blocks) ? a.blocks : []))
+              : undefined);
           const entry: { channel: string; ts: string; blocks?: unknown[]; text?: string } = {
             channel: body.channel ?? 'CLIVETEST1',
             ts,
-            ...(body.blocks !== undefined ? { blocks: body.blocks } : {}),
+            ...(effectiveBlocks !== undefined ? { blocks: effectiveBlocks } : {}),
             ...(body.text !== undefined ? { text: body.text } : {}),
           };
           postedBlocks.push(entry);

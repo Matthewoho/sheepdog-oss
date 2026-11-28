@@ -10,11 +10,17 @@ import {
   type ChannelPlugin,
   type ChannelProbeResult,
   type ChannelSendResult,
+  type ChannelSignalAttachment,
   type OutboundMessage,
 } from '@sheepdog/channel';
 import { SecretRedactor } from '@sheepdog/channel/runtime';
 import { buildSlackBlocks, buildSlackCardUpdateBlocks } from './blocks.js';
-import { normalizeSlackBlockActions, normalizeSlackEvent } from './verify.js';
+import { downloadSlackMediaSafe, type SlackDownloadableFile } from './media.js';
+import {
+  extractSlackFiles,
+  normalizeSlackBlockActions,
+  normalizeSlackEvent,
+} from './verify.js';
 
 export const SLACK_CAPABILITIES: ChannelCapabilities = {
   interactiveCards: true,
@@ -30,9 +36,21 @@ export const SLACK_CAPABILITIES: ChannelCapabilities = {
 };
 
 export interface SlackChannelOptions {
+  /** Bot User OAuth Token (`xoxb-...`) — required. */
   readonly botToken: string;
+  /** Optional User OAuth Token (`xoxp-...`) for Option 1A personal DM/group real-time parity & `U-051` reply identity. */
+  readonly userToken?: string;
+  /** App-Level Token (`xapp-...`) for Socket Mode. */
   readonly appToken?: string;
   readonly signingSecret?: string;
+  /** Owner's Slack User ID (`U...`) for pinning `ownerBotDmChannelId` and verifying `#sheepdog-hub` `ownerOnly`. */
+  readonly ownerUserId?: string;
+  /** Optional canonical or raw `#sheepdog-hub` channel ID (`slack:G...` or `G...`). */
+  readonly hubChannelId?: string;
+  /** Media download directory strictly OUTSIDE `<dataDir>` protected root (e.g. `~/.cache/sheepdog-media`). */
+  readonly mediaDir?: string;
+  /** Test-only host allowlist for media download fixtures (empty in production -> strictly `*.slack.com`). */
+  readonly allowedMediaHosts?: readonly string[];
   readonly apiBaseUrl?: string;
   readonly redactor?: SecretRedactor;
   /** Bound internal Slack user IDs so DMs with known internal parties are not flagged external. */
@@ -41,6 +59,27 @@ export interface SlackChannelOptions {
   readonly requestTimeoutMs?: number;
   readonly sleepDriftCheckMs?: number;
   readonly reconnectBaseDelayMs?: number;
+  /** Debounce delay before confirming `hello.num_connections > 1` (default 3000ms to avoid lid-sleep false kills). */
+  readonly competingConsumerDebounceMs?: number;
+  /** Overlap window in seconds subtracted from frozen disconnect watermark during catch-up (default 180s). */
+  readonly catchUpOverlapSec?: number;
+  /** TTL for `users.info` resolution cache (default 6 hours). */
+  readonly userInfoCacheTtlMs?: number;
+  readonly getWatermark?: () => string | null;
+  readonly setWatermark?: (ts: string) => void;
+  readonly onHubOwnerOnlyRevoked?: (channelId: string, reason: string) => void;
+  readonly onMediaDownloaded?: (signalId: string, attachment: ChannelSignalAttachment) => void;
+  readonly onMediaRejected?: (signalId: string, fileId: string, reason: string) => void;
+}
+
+export interface SlackChannelPlugin extends ChannelPlugin {
+  getOwnerBotDmChannelId(): string | null;
+  isHubMirroringHalted(): boolean;
+  catchUpSinceWatermark(
+    sink: ChannelInboundSink,
+    watermarkSec: number,
+    signal?: AbortSignal,
+  ): Promise<{ readonly channelsScanned: number; readonly eventsSpooled: number }>;
 }
 
 const SLACK_AUTH_ERRORS = new Set([
@@ -69,6 +108,8 @@ const SLACK_BLOCK_FALLBACK_ERRORS = new Set([
   'invalid_blocks_format',
   'msg_too_long',
 ]);
+
+const MAX_KNOWN_OUTBOUND_IDS = 5_000;
 
 function getObj(v: unknown): object | null {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null;
@@ -108,7 +149,7 @@ function parseRetryAfterMs(headerVal: string | null): number {
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
   return new Promise((resolveSleep) => {
     const timer = setTimeout(() => {
       signal.removeEventListener('abort', onAbort);
@@ -132,19 +173,37 @@ function wsMessageDataToString(data: unknown): string {
   return '';
 }
 
+function normalizeCanonicalHubId(raw: string | undefined): string | null {
+  if (raw === undefined || raw.trim().length === 0) return null;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('slack:')) return trimmed;
+  return `slack:${trimmed}`;
+}
+
+interface CachedUserInfo {
+  readonly userId: string;
+  readonly displayName: string;
+  readonly isExternal: boolean;
+  readonly expiresAt: number;
+}
+
 /**
- * Slack ChannelPlugin using zero third-party WebSocket/SDK dependencies:
- * - Native Node `globalThis.WebSocket` for Socket Mode (`apps.connections.open`)
- * - Spool-Before-ACK: awaits `sink.onEvent(ev)` before replying `{ envelope_id }` (<3s)
- * - Immediate competing-consumer halt on `hello.num_connections > 1` (never retries)
- * - Stop reconnecting on `disconnect.reason === 'link_disabled'`
- * - Timer-drift sleep watchdog + bounded exponential backoff
- * - Block Kit with `reply_broadcast: false`, `metadata.event_payload.outbox_id`, `chat.update`
+ * Slack Dual-Token (`xoxb-` + `xoxp-` + `xapp-`) ChannelPlugin (Spec 007 Wave 2a / 2b):
+ * - Native Node `globalThis.WebSocket` Socket Mode (`apps.connections.open`), zero external SDK.
+ * - Spool-Before-ACK: awaits `sink.onEvent(ev)` before replying `{ envelope_id }` (<3s).
+ * - 3s debounce re-confirmation on `hello.num_connections > 1` (prevents false kills after laptop sleep).
+ * - Frozen-watermark + 180s overlap + paginated `users.conversations` -> `conversations.history` +
+ *   active-thread `conversations.replies(include_all_metadata=true)` catch-up on reconnect.
+ * - Post-ACK async anti-SSRF media downloader to `<mediaDir>` outside `<dataDir>`.
+ * - Strict `#sheepdog-hub` `ownerOnly` verification on `member_joined_channel` & reconnect (revokes BOTH approval & mirroring).
+ * - `U-051` auto identity routing (`xoxp-` for personal DM / bot-absent group replies; `xoxb-` for bot-present groups, owner cards, notices, reactions, pins).
+ * - `U-093` orange (`#f59e0b`) / blue (`#3b82f6`) `attachments[].color` cards + deterministic button ordering + 50-block cap.
  */
-export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelPlugin {
+export function createSlackChannelPlugin(options: SlackChannelOptions): SlackChannelPlugin {
   const apiBase = (options.apiBaseUrl ?? 'https://slack.com/api').replace(/\/+$/, '');
   const redactor = options.redactor ?? new SecretRedactor();
   redactor.register(options.botToken);
+  redactor.register(options.userToken);
   redactor.register(options.appToken);
   redactor.register(options.signingSecret);
 
@@ -153,12 +212,43 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
   const requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
   const sleepDriftCheckMs = options.sleepDriftCheckMs ?? 15_000;
   const reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 1_000;
+  const competingConsumerDebounceMs = options.competingConsumerDebounceMs ?? 3_000;
+  const catchUpOverlapSec = options.catchUpOverlapSec ?? 180;
+  const userInfoCacheTtlMs = options.userInfoCacheTtlMs ?? 6 * 3_600_000;
+  const canonicalHubChannelId = normalizeCanonicalHubId(options.hubChannelId);
 
   let selfBotId: string | undefined;
   let selfUserId: string | undefined;
+  let selfAppId: string | undefined;
+  let effectiveOwnerUserId: string | undefined = options.ownerUserId;
+  let ownerBotDmChannelId: string | null = null;
+  let hubMirrorsHalted = false;
   let inboundAbort: AbortController | null = null;
   let inboundLoop: Promise<void> | null = null;
   let activeWs: WebSocket | null = null;
+  let lastSeenEventTsSec: number | null = null;
+  const knownOutboundIds = new Set<string>();
+  const botInChannelCache = new Map<string, boolean>();
+  const userInfoCache = new Map<string, CachedUserInfo>();
+  const activeMediaDownloads = new Set<Promise<void>>();
+
+  function trackOutboundId(outboxId: string): void {
+    knownOutboundIds.add(outboxId);
+    if (knownOutboundIds.size > MAX_KNOWN_OUTBOUND_IDS) {
+      const oldest = knownOutboundIds.values().next().value;
+      if (oldest !== undefined) knownOutboundIds.delete(oldest);
+    }
+  }
+
+  function advanceWatermark(tsStr: string | undefined): void {
+    if (tsStr === undefined) return;
+    const sec = Number(tsStr);
+    if (!Number.isFinite(sec) || sec <= 0) return;
+    if (lastSeenEventTsSec === null || sec > lastSeenEventTsSec) {
+      lastSeenEventTsSec = sec;
+      options.setWatermark?.(tsStr);
+    }
+  }
 
   async function callSlackApi(
     method: string,
@@ -264,11 +354,126 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
     return new ChannelDeliveryError('ambiguous', `Slack ${method} error: ${slackError}`);
   }
 
+  async function resolveUserInfo(userId: string, signal?: AbortSignal): Promise<CachedUserInfo | null> {
+    const now = Date.now();
+    const cached = userInfoCache.get(userId);
+    if (cached !== undefined && cached.expiresAt > now) {
+      return cached;
+    }
+    try {
+      const res = await callSlackApi('users.info', { user: userId }, options.botToken, signal, 'form');
+      if (getBool(res.data, 'ok') !== true) return null;
+      const u = getObj(Reflect.get(res.data, 'user'));
+      if (u === null) return null;
+      const profile = getObj(Reflect.get(u, 'profile'));
+      const displayName =
+        getStr(profile, 'display_name') ||
+        getStr(profile, 'real_name') ||
+        getStr(u, 'real_name') ||
+        getStr(u, 'name') ||
+        userId;
+      const isExternal =
+        getBool(u, 'is_stranger') === true ||
+        getBool(u, 'is_restricted') === true ||
+        getBool(u, 'is_ultra_restricted') === true;
+      const entry: CachedUserInfo = {
+        userId,
+        displayName,
+        isExternal,
+        expiresAt: now + userInfoCacheTtlMs,
+      };
+      userInfoCache.set(userId, entry);
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchAllMembers(
+    externalChannelId: string,
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<readonly string[] | null> {
+    const members: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page += 1) {
+      const res = await callSlackApi(
+        'conversations.members',
+        {
+          channel: externalChannelId,
+          limit: '1000',
+          ...(cursor !== undefined && cursor.length > 0 ? { cursor } : {}),
+        },
+        token,
+        signal,
+        'form',
+      );
+      if (getBool(res.data, 'ok') !== true) {
+        return null;
+      }
+      const rawMembers: unknown = Reflect.get(res.data, 'members');
+      if (!Array.isArray(rawMembers)) return null;
+      for (const m of rawMembers) {
+        if (typeof m === 'string') members.push(m);
+      }
+      const meta = getObj(Reflect.get(res.data, 'response_metadata'));
+      const next = getStr(meta, 'next_cursor');
+      if (next === undefined || next.length === 0) break;
+      cursor = next;
+    }
+    return members;
+  }
+
+  function schedulePostAckMediaDownloads(
+    signalId: string,
+    files: readonly SlackDownloadableFile[],
+    signal?: AbortSignal,
+  ): void {
+    const mediaDir = options.mediaDir;
+    if (mediaDir === undefined || files.length === 0) return;
+    const downloadToken = options.userToken ?? options.botToken;
+    for (const file of files) {
+      const task = downloadSlackMediaSafe({
+        file,
+        token: downloadToken,
+        mediaDir,
+        signalId,
+        ...(options.allowedMediaHosts !== undefined
+          ? { allowedHosts: options.allowedMediaHosts }
+          : {}),
+        requestTimeoutMs,
+        ...(signal !== undefined ? { signal } : {}),
+      })
+        .then((res) => {
+          if (res.ok) {
+            options.onMediaDownloaded?.(signalId, res.attachment);
+          } else {
+            options.onMediaRejected?.(signalId, file.id, res.reason);
+          }
+        })
+        .catch(() => undefined);
+      activeMediaDownloads.add(task);
+      void task.finally(() => activeMediaDownloads.delete(task));
+    }
+  }
+
+  function buildNormalizeContext() {
+    return {
+      ...(selfBotId !== undefined ? { selfBotId } : {}),
+      ...(selfUserId !== undefined ? { selfUserId } : {}),
+      ...(selfAppId !== undefined ? { selfAppId } : {}),
+      ...(effectiveOwnerUserId !== undefined ? { ownerUserId: effectiveOwnerUserId } : {}),
+      ownerBotDmChannelId,
+      knownOutboundIds,
+    };
+  }
+
   async function processSocketEnvelope(
     ws: WebSocket,
     rawText: string,
     sink: ChannelInboundSink,
-  ): Promise<'ok' | 'hello_ok' | 'halt' | 'reconnect'> {
+    signal: AbortSignal,
+  ): Promise<'ok' | 'hello_ok' | 'competing_candidate' | 'halt' | 'reconnect'> {
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawText);
@@ -282,11 +487,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
     if (envType === 'hello') {
       const numConnections = getNum(env, 'num_connections');
       if (numConnections !== undefined && numConnections > 1) {
-        sink.onCompetingConsumer(
-          'slack',
-          `Slack Socket Mode detected hello.num_connections=${String(numConnections)} (> 1); halting immediately`,
-        );
-        return 'halt';
+        return 'competing_candidate';
       }
       return 'hello_ok';
     }
@@ -303,14 +504,24 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
     const envelopeId = getStr(env, 'envelope_id');
     const payloadObj = getObj(Reflect.get(env, 'payload'));
     const eventsToSpool: ChannelInboundEvent[] = [];
+    const pendingMedia: Array<{ readonly signalId: string; readonly files: readonly SlackDownloadableFile[] }> = [];
 
     if (envType === 'events_api' && payloadObj !== null) {
-      const normalized = normalizeSlackEvent(Reflect.get(payloadObj, 'event'), {
-        ...(selfBotId !== undefined ? { selfBotId } : {}),
-        ...(selfUserId !== undefined ? { selfUserId } : {}),
-      });
+      const rawEvent: unknown = Reflect.get(payloadObj, 'event');
+      const rawEventObj = getObj(rawEvent);
+      advanceWatermark(getStr(rawEventObj, 'ts') ?? getStr(rawEventObj, 'event_ts'));
+      const normalized = normalizeSlackEvent(rawEvent, buildNormalizeContext());
       if (normalized !== null) {
         eventsToSpool.push(normalized);
+        if (normalized.type === 'message_upsert' && !normalized.isSelfBot) {
+          const files = extractSlackFiles(rawEvent);
+          if (files.length > 0) {
+            pendingMedia.push({
+              signalId: `slack:${normalized.channelId}:${normalized.sourceId}`,
+              files,
+            });
+          }
+        }
       }
     } else if (envType === 'interactive' && payloadObj !== null) {
       const actions = normalizeSlackBlockActions(payloadObj);
@@ -326,12 +537,278 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
     if (envelopeId !== undefined && ws.readyState === globalThis.WebSocket.OPEN) {
       ws.send(JSON.stringify({ envelope_id: envelopeId }));
     }
+
+    // Spec 007 §2 Wave 2a: Download media ASYNCHRONOUSLY AFTER spool commit & <3s ACK!
+    for (const item of pendingMedia) {
+      schedulePostAckMediaDownloads(item.signalId, item.files, signal);
+    }
+
     return 'ok';
   }
 
-  return {
+  async function listConversationsForToken(
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<readonly { readonly id: string; readonly channelType: string }[]> {
+    const out: Array<{ readonly id: string; readonly channelType: string }> = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page += 1) {
+      const res = await callSlackApi(
+        'users.conversations',
+        {
+          types: 'public_channel,private_channel,mpim,im',
+          exclude_archived: 'true',
+          limit: '200',
+          ...(cursor !== undefined && cursor.length > 0 ? { cursor } : {}),
+        },
+        token,
+        signal,
+        'form',
+      );
+      if (getBool(res.data, 'ok') !== true) break;
+      const chans: unknown = Reflect.get(res.data, 'channels');
+      if (Array.isArray(chans)) {
+        for (const ch of chans) {
+          const chObj = getObj(ch);
+          const id = getStr(chObj, 'id');
+          if (id === undefined) continue;
+          const channelType =
+            getBool(chObj, 'is_im') === true
+              ? 'im'
+              : getBool(chObj, 'is_mpim') === true
+                ? 'mpim'
+                : getBool(chObj, 'is_private') === true
+                  ? 'group'
+                  : 'channel';
+          out.push({ id, channelType });
+        }
+      }
+      const meta = getObj(Reflect.get(res.data, 'response_metadata'));
+      const next = getStr(meta, 'next_cursor');
+      if (next === undefined || next.length === 0) break;
+      cursor = next;
+    }
+    return out;
+  }
+
+  async function catchUpSinceWatermark(
+    sink: ChannelInboundSink,
+    watermarkSec: number,
+    signal?: AbortSignal,
+  ): Promise<{ readonly channelsScanned: number; readonly eventsSpooled: number }> {
+    const oldestSec = Math.max(0, watermarkSec - catchUpOverlapSec);
+    const oldestStr = oldestSec.toFixed(6);
+
+    // Union channels accessible to botToken and (if configured) userToken
+    const channelMap = new Map<string, { readonly channelType: string; readonly token: string }>();
+    const botChannels = await listConversationsForToken(options.botToken, signal).catch(() => []);
+    for (const ch of botChannels) {
+      botInChannelCache.set(ch.id, true);
+      channelMap.set(ch.id, { channelType: ch.channelType, token: options.botToken });
+    }
+    if (options.userToken !== undefined) {
+      const userChannels = await listConversationsForToken(options.userToken, signal).catch(() => []);
+      for (const ch of userChannels) {
+        if (!channelMap.has(ch.id)) {
+          botInChannelCache.set(ch.id, false);
+          channelMap.set(ch.id, { channelType: ch.channelType, token: options.userToken });
+        }
+      }
+    }
+
+    let eventsSpooled = 0;
+
+    const spoolHistoryMessage = async (
+      chId: string,
+      channelType: string,
+      rawMsg: object,
+    ): Promise<void> => {
+      // Inject `channel`, `channel_type`, and `type: 'message'` (conversations.history/replies omit them!)
+      const hydrated: Record<string, unknown> = {
+        type: 'message',
+        channel: chId,
+        channel_type: channelType,
+      };
+      for (const key of Object.keys(rawMsg)) {
+        hydrated[key] = Reflect.get(rawMsg, key);
+      }
+
+      const normalized = normalizeSlackEvent(hydrated, buildNormalizeContext());
+      if (normalized !== null) {
+        await sink.onEvent(normalized);
+        eventsSpooled += 1;
+        advanceWatermark(getStr(rawMsg, 'ts'));
+
+        // If message has `edited.ts`, also emit `message_revise` so edits during downtime aren't lost!
+        const edited = getObj(Reflect.get(rawMsg, 'edited'));
+        const editedTs = getStr(edited, 'ts');
+        if (editedTs !== undefined && normalized.type === 'message_upsert' && !normalized.isSelfBot) {
+          const revisedAt = Math.floor(Number(editedTs) * 1000);
+          if (Number.isFinite(revisedAt) && revisedAt > 0) {
+            await sink.onEvent({
+              type: 'message_revise',
+              platform: 'slack',
+              sourceId: normalized.sourceId,
+              channelId: normalized.channelId,
+              channelKind: normalized.channelKind,
+              senderRef: normalized.senderRef,
+              isSelfBot: false,
+              revisedAt,
+              body: normalized.body,
+            });
+            eventsSpooled += 1;
+          }
+        }
+      }
+    };
+
+    const isAborted = (): boolean => signal?.aborted === true;
+
+    for (const [chId, meta] of channelMap.entries()) {
+      if (isAborted()) break;
+      const activeThreadRoots = new Set<string>();
+      let cursor: string | undefined;
+
+      // 1. Paginated conversations.history with include_all_metadata=true
+      for (let page = 0; page < 50; page += 1) {
+        const histRes = await callSlackApi(
+          'conversations.history',
+          {
+            channel: chId,
+            oldest: oldestStr,
+            inclusive: 'true',
+            limit: '200',
+            include_all_metadata: 'true',
+            ...(cursor !== undefined && cursor.length > 0 ? { cursor } : {}),
+          },
+          meta.token,
+          signal,
+          'form',
+        ).catch(() => null);
+        if (histRes === null || getBool(histRes.data, 'ok') !== true) break;
+
+        const msgsRaw: unknown = Reflect.get(histRes.data, 'messages');
+        if (Array.isArray(msgsRaw)) {
+          for (const rawItem of msgsRaw) {
+            const msgObj = getObj(rawItem);
+            if (msgObj === null) continue;
+            await spoolHistoryMessage(chId, meta.channelType, msgObj);
+
+            const replyCount = getNum(msgObj, 'reply_count') ?? 0;
+            const latestReply = Number(getStr(msgObj, 'latest_reply') ?? '0');
+            const rootTs = getStr(msgObj, 'thread_ts') ?? getStr(msgObj, 'ts');
+            if (
+              rootTs !== undefined &&
+              replyCount > 0 &&
+              (!Number.isFinite(latestReply) || latestReply === 0 || latestReply >= oldestSec)
+            ) {
+              activeThreadRoots.add(rootTs);
+            }
+          }
+        }
+
+        const respMeta = getObj(Reflect.get(histRes.data, 'response_metadata'));
+        const nextCursor = getStr(respMeta, 'next_cursor');
+        if (nextCursor === undefined || nextCursor.length === 0) break;
+        cursor = nextCursor;
+      }
+
+      // 2. Also scan older thread parents that may have received new replies after oldestSec
+      //    (Slack conversations.history returns old threads only if requested; inspect recent threads if present)
+      for (const rootTs of activeThreadRoots) {
+        if (isAborted()) break;
+        let rCursor: string | undefined;
+        for (let rPage = 0; rPage < 30; rPage += 1) {
+          const repRes = await callSlackApi(
+            'conversations.replies',
+            {
+              channel: chId,
+              ts: rootTs,
+              oldest: oldestStr,
+              inclusive: 'true',
+              limit: '200',
+              include_all_metadata: 'true',
+              ...(rCursor !== undefined && rCursor.length > 0 ? { cursor: rCursor } : {}),
+            },
+            meta.token,
+            signal,
+            'form',
+          ).catch(() => null);
+          if (repRes === null || getBool(repRes.data, 'ok') !== true) break;
+          const repMsgs: unknown = Reflect.get(repRes.data, 'messages');
+          if (Array.isArray(repMsgs)) {
+            for (const rawReply of repMsgs) {
+              const repObj = getObj(rawReply);
+              if (repObj === null) continue;
+              const repTs = getStr(repObj, 'ts');
+              if (repTs === rootTs) continue; // already spooled via history (or deduped by spool)
+              await spoolHistoryMessage(chId, meta.channelType, repObj);
+            }
+          }
+          const respMeta = getObj(Reflect.get(repRes.data, 'response_metadata'));
+          const nextCursor = getStr(respMeta, 'next_cursor');
+          if (nextCursor === undefined || nextCursor.length === 0) break;
+          rCursor = nextCursor;
+        }
+      }
+    }
+
+    // 3. On reconnect, ALWAYS re-check `#sheepdog-hub` audience (catches offline `member_joined_channel`, T1 #4!)
+    if (canonicalHubChannelId !== null) {
+      await plugin.fetchAudience?.(canonicalHubChannelId, signal).catch(() => null);
+      await sink.onEvent({
+        type: 'audience_changed',
+        platform: 'slack',
+        channelId: canonicalHubChannelId,
+        observedAt: Date.now(),
+      });
+    }
+
+    return { channelsScanned: channelMap.size, eventsSpooled };
+  }
+
+  function selectOutboundToken(message: OutboundMessage): string {
+    // Hard safety rule: owner cards, notices, asks, reports ALWAYS use botToken (`xoxb-`)!
+    if (message.kind !== 'reply') {
+      return options.botToken;
+    }
+    const mode = message.identityMode ?? 'auto';
+    if (mode === 'bot') {
+      return options.botToken;
+    }
+    if (mode === 'user') {
+      if (options.userToken === undefined || options.userToken.length === 0) {
+        throw new ChannelDeliveryError(
+          'permanent',
+          'identityMode=user requested but Slack userToken (xoxp-) is not configured',
+        );
+      }
+      return options.userToken;
+    }
+    // U-051 auto routing: personal DM -> xoxp-; group with bot absent -> xoxp-; group with bot present -> xoxb-
+    if (options.userToken !== undefined && options.userToken.length > 0) {
+      const isDm = message.externalChannelId.startsWith('D');
+      const botAbsent = botInChannelCache.get(message.externalChannelId) === false;
+      if ((isDm && message.channelId !== ownerBotDmChannelId) || botAbsent) {
+        return options.userToken;
+      }
+    }
+    return options.botToken;
+  }
+
+  const plugin: SlackChannelPlugin = {
     platform: 'slack',
     capabilities: SLACK_CAPABILITIES,
+
+    getOwnerBotDmChannelId(): string | null {
+      return ownerBotDmChannelId;
+    },
+
+    isHubMirroringHalted(): boolean {
+      return hubMirrorsHalted;
+    },
+
+    catchUpSinceWatermark,
 
     async probe(signal?: AbortSignal): Promise<ChannelProbeResult> {
       try {
@@ -346,11 +823,33 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         }
         selfBotId = getStr(res.data, 'bot_id');
         selfUserId = getStr(res.data, 'user_id');
+        selfAppId = getStr(res.data, 'app_id') ?? selfAppId;
+
+        let userInfoSuffix = '';
+        if (options.userToken !== undefined && options.userToken.length > 0) {
+          const userRes = await callSlackApi('auth.test', {}, options.userToken, signal).catch(
+            () => null,
+          );
+          if (userRes !== null && getBool(userRes.data, 'ok') === true) {
+            const uId = getStr(userRes.data, 'user_id');
+            if (uId !== undefined) {
+              if (effectiveOwnerUserId === undefined) {
+                effectiveOwnerUserId = uId;
+              }
+              internalUsers.add(uId);
+              userInfoSuffix = `, userToken=${uId}`;
+            }
+          }
+        }
+        if (effectiveOwnerUserId !== undefined) {
+          internalUsers.add(effectiveOwnerUserId);
+        }
+
         return {
           ok: true,
           platform: 'slack',
           ...(selfBotId !== undefined ? { selfBotId } : {}),
-          details: `Slack connected (user=${selfUserId ?? 'unknown'}, bot=${selfBotId ?? 'unknown'})`,
+          details: `Slack connected (user=${selfUserId ?? 'unknown'}, bot=${selfBotId ?? 'unknown'}${userInfoSuffix})`,
         };
       } catch (err) {
         return {
@@ -361,23 +860,66 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
       }
     },
 
+    async resolveOwnerBotDm(signal?: AbortSignal): Promise<ChannelAudienceFact | null> {
+      if (effectiveOwnerUserId === undefined || effectiveOwnerUserId.length === 0) {
+        return null;
+      }
+      const res = await callSlackApi(
+        'conversations.open',
+        { users: effectiveOwnerUserId },
+        options.botToken,
+        signal,
+      );
+      if (getBool(res.data, 'ok') !== true) {
+        return null;
+      }
+      const chObj = getObj(Reflect.get(res.data, 'channel'));
+      const dmId = getStr(chObj, 'id');
+      if (dmId === undefined || !/^D[A-Z0-9]{4,32}$/.test(dmId)) {
+        return null;
+      }
+      ownerBotDmChannelId = `slack:${dmId}`;
+      botInChannelCache.set(dmId, true);
+      return {
+        channelId: ownerBotDmChannelId,
+        channelKind: 'dm',
+        hasExternalOrg: false,
+        memberCount: 2,
+        ownerOnly: true,
+        isOwnerBotDm: true,
+        checkedWithTokenKind: 'bot',
+        observedAt: Date.now(),
+        ttlMs: audienceTtlMs,
+      };
+    },
+
     async send(message: OutboundMessage, signal?: AbortSignal): Promise<ChannelSendResult> {
+      // Spec 007 §2 Wave 2b / I-007-11: Halt ALL Hub sends & mirroring immediately once ownerOnly is revoked!
+      if (hubMirrorsHalted && canonicalHubChannelId !== null && message.channelId === canonicalHubChannelId) {
+        throw new ChannelDeliveryError(
+          'permanent',
+          `hub_owner_only_revoked: Hub channel '${canonicalHubChannelId}' is no longer owner-only`,
+        );
+      }
+
+      const sendToken = selectOutboundToken(message);
       const blockPayload = buildSlackBlocks(message);
+      trackOutboundId(message.outboxId);
       const threadTs = message.threadExternalId ?? message.replyToExternalId;
       const baseBody: Record<string, unknown> = {
         channel: message.externalChannelId,
         text: blockPayload.text,
-        reply_broadcast: false,
+        reply_broadcast: message.replyBroadcast === true,
         metadata: blockPayload.metadata,
         ...(threadTs !== undefined ? { thread_ts: threadTs } : {}),
       };
 
-      const res = await callSlackApi(
-        'chat.postMessage',
-        { ...baseBody, blocks: blockPayload.blocks },
-        options.botToken,
-        signal,
-      );
+      const richBody: Record<string, unknown> =
+        blockPayload.attachments !== undefined && blockPayload.attachments.length > 0
+          ? { ...baseBody, attachments: blockPayload.attachments }
+          : { ...baseBody, blocks: blockPayload.blocks };
+
+      const res = await callSlackApi('chat.postMessage', richBody, sendToken, signal);
 
       if (getBool(res.data, 'ok') === true) {
         const externalMessageId = getStr(res.data, 'ts');
@@ -395,7 +937,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
       const errCode = getStr(res.data, 'error') ?? 'unknown_error';
       // Only fall back to plain text on explicit Block Kit format/size rejection — NEVER on timeout/5xx!
       if (SLACK_BLOCK_FALLBACK_ERRORS.has(errCode)) {
-        const fallbackRes = await callSlackApi('chat.postMessage', baseBody, options.botToken, signal);
+        const fallbackRes = await callSlackApi('chat.postMessage', baseBody, sendToken, signal);
         if (getBool(fallbackRes.data, 'ok') === true) {
           const externalMessageId = getStr(fallbackRes.data, 'ts');
           const externalChannelId = getStr(fallbackRes.data, 'channel') ?? message.externalChannelId;
@@ -431,7 +973,8 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
           channel: ref.externalChannelId,
           ts: ref.externalMessageId,
           text: rendered.text,
-          blocks: rendered.blocks,
+          blocks: [],
+          attachments: rendered.attachments,
         },
         options.botToken,
         signal,
@@ -447,6 +990,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
       emoji: string,
       signal?: AbortSignal,
     ): Promise<void> {
+      // U-046: Strictly uses botToken (`xoxb-`) so xoxp- never creates self-reaction feedback loops!
       const res = await callSlackApi(
         'reactions.add',
         {
@@ -464,6 +1008,46 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
       }
     },
 
+    async removeReaction(
+      ref: ChannelMessageRef,
+      emoji: string,
+      signal?: AbortSignal,
+    ): Promise<void> {
+      const res = await callSlackApi(
+        'reactions.remove',
+        {
+          channel: ref.externalChannelId,
+          timestamp: ref.externalMessageId,
+          name: emoji.replace(/^:+|:+$/g, ''),
+        },
+        options.botToken,
+        signal,
+      );
+      if (getBool(res.data, 'ok') !== true) {
+        const errCode = getStr(res.data, 'error') ?? 'unknown_error';
+        if (errCode === 'no_reaction') return;
+        throw classifySlackApiError('reactions.remove', errCode);
+      }
+    },
+
+    async pinMessage(ref: ChannelMessageRef, signal?: AbortSignal): Promise<void> {
+      // U-087: Tolerate `already_pinned` cleanly
+      const res = await callSlackApi(
+        'pins.add',
+        {
+          channel: ref.externalChannelId,
+          timestamp: ref.externalMessageId,
+        },
+        options.botToken,
+        signal,
+      );
+      if (getBool(res.data, 'ok') !== true) {
+        const errCode = getStr(res.data, 'error') ?? 'unknown_error';
+        if (errCode === 'already_pinned') return;
+        throw classifySlackApiError('pins.add', errCode);
+      }
+    },
+
     async fetchAudience(
       channelId: string,
       signal?: AbortSignal,
@@ -473,9 +1057,10 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         return null;
       }
 
-      // Slack's read endpoints (`conversations.info`, `conversations.members`) require
-      // `application/x-www-form-urlencoded` (or GET query params); JSON bodies are ignored by real slack.com!
-      const infoRes = await callSlackApi(
+      // Slack read endpoints require form-urlencoded! Try botToken first, fallback to userToken for personal-only rooms.
+      let checkedWithTokenKind: 'bot' | 'user' = 'bot';
+      let activeToken = options.botToken;
+      let infoRes = await callSlackApi(
         'conversations.info',
         {
           channel: parsed.externalId,
@@ -486,8 +1071,35 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         'form',
       );
       if (getBool(infoRes.data, 'ok') !== true) {
-        return null;
+        const errCode = getStr(infoRes.data, 'error') ?? '';
+        if (
+          options.userToken !== undefined &&
+          options.userToken.length > 0 &&
+          (errCode === 'channel_not_found' || errCode === 'not_in_channel')
+        ) {
+          botInChannelCache.set(parsed.externalId, false);
+          checkedWithTokenKind = 'user';
+          activeToken = options.userToken;
+          infoRes = await callSlackApi(
+            'conversations.info',
+            {
+              channel: parsed.externalId,
+              include_num_members: 'true',
+            },
+            options.userToken,
+            signal,
+            'form',
+          );
+          if (getBool(infoRes.data, 'ok') !== true) {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      } else {
+        botInChannelCache.set(parsed.externalId, true);
       }
+
       const chObj = getObj(Reflect.get(infoRes.data, 'channel'));
       if (chObj === null) {
         return null;
@@ -495,6 +1107,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
 
       const isIm = getBool(chObj, 'is_im') === true;
       const isMpim = getBool(chObj, 'is_mpim') === true;
+      const isPrivate = getBool(chObj, 'is_private') === true;
       const isExtShared = getBool(chObj, 'is_ext_shared') === true;
       const isPendingExtShared = getBool(chObj, 'is_pending_ext_shared') === true;
       const isShared = getBool(chObj, 'is_shared') === true;
@@ -507,12 +1120,26 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
 
       if (isIm) {
         const peerUser = getStr(chObj, 'user');
-        const peerIsInternal = peerUser !== undefined && internalUsers.has(peerUser);
+        let peerIsInternal = peerUser !== undefined && internalUsers.has(peerUser);
+        if (!peerIsInternal && peerUser !== undefined) {
+          const uInfo = await resolveUserInfo(peerUser, signal);
+          if (uInfo !== null && uInfo.isExternal) {
+            peerIsInternal = false;
+          }
+        }
+        const isOwnerBotDm =
+          parsed.canonical === ownerBotDmChannelId ||
+          (checkedWithTokenKind === 'bot' &&
+            effectiveOwnerUserId !== undefined &&
+            peerUser === effectiveOwnerUserId);
         return {
           channelId: parsed.canonical,
           channelKind: 'dm',
           hasExternalOrg: isExtShared || isPendingExtShared || !peerIsInternal,
           memberCount: 2,
+          ownerOnly: isOwnerBotDm,
+          isOwnerBotDm,
+          checkedWithTokenKind,
           observedAt: now,
           ttlMs: audienceTtlMs,
         };
@@ -524,33 +1151,59 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         (isShared && !isOrgShared) ||
         hasRestrictedGuest;
 
-      if (isMpim) {
-        // Slack conversations.info often omits num_members on MPIMs; fetch conversations.members!
-        try {
-          const membersRes = await callSlackApi(
-            'conversations.members',
-            { channel: parsed.externalId, limit: '1000' },
-            options.botToken,
-            signal,
-            'form',
-          );
-          if (getBool(membersRes.data, 'ok') !== true) {
+      const isHubChannel =
+        canonicalHubChannelId !== null && parsed.canonical === canonicalHubChannelId;
+
+      if (isMpim || isHubChannel || isPrivate) {
+        const members = await fetchAllMembers(parsed.externalId, activeToken, signal).catch(
+          () => null,
+        );
+        if (members === null) {
+          if (isMpim || isHubChannel) {
+            if (isHubChannel) {
+              hubMirrorsHalted = true;
+              options.onHubOwnerOnlyRevoked?.(
+                parsed.canonical,
+                'conversations.members unavailable for Hub channel',
+              );
+            }
             return null;
           }
-          const membersRaw: unknown = Reflect.get(membersRes.data, 'members');
-          if (!Array.isArray(membersRaw)) {
-            return null;
+        } else {
+          const allowedSet = new Set<string>();
+          if (effectiveOwnerUserId !== undefined) allowedSet.add(effectiveOwnerUserId);
+          if (selfUserId !== undefined) allowedSet.add(selfUserId);
+          const ownerOnly =
+            isPrivate &&
+            !isMpim &&
+            !hasExternalOrg &&
+            effectiveOwnerUserId !== undefined &&
+            members.includes(effectiveOwnerUserId) &&
+            members.every((m) => allowedSet.has(m));
+
+          if (isHubChannel) {
+            if (!ownerOnly) {
+              hubMirrorsHalted = true;
+              options.onHubOwnerOnlyRevoked?.(
+                parsed.canonical,
+                `Hub channel '${parsed.canonical}' failed ownerOnly check (isPrivate=${String(isPrivate)}, members=${members.join(',')})`,
+              );
+            } else {
+              hubMirrorsHalted = false;
+            }
           }
+
           return {
             channelId: parsed.canonical,
             channelKind: 'group',
             hasExternalOrg,
-            memberCount: membersRaw.length,
+            memberCount: members.length,
+            ownerOnly,
+            isOwnerBotDm: false,
+            checkedWithTokenKind,
             observedAt: now,
             ttlMs: audienceTtlMs,
           };
-        } catch {
-          return null;
         }
       }
 
@@ -564,6 +1217,9 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         channelKind: 'group',
         hasExternalOrg,
         memberCount: numMembers,
+        ownerOnly: false,
+        isOwnerBotDm: false,
+        checkedWithTokenKind,
         observedAt: now,
         ttlMs: audienceTtlMs,
       };
@@ -580,6 +1236,17 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
 
       if (selfBotId === undefined) {
         await this.probe(signal);
+      }
+      if (ownerBotDmChannelId === null && effectiveOwnerUserId !== undefined) {
+        await this.resolveOwnerBotDm?.(signal).catch(() => null);
+      }
+
+      const savedWatermark = options.getWatermark?.();
+      if (savedWatermark !== null && savedWatermark !== undefined) {
+        const parsedWm = Number(savedWatermark);
+        if (Number.isFinite(parsedWm) && parsedWm > 0) {
+          lastSeenEventTsSec = parsedWm;
+        }
       }
 
       const ac = new AbortController();
@@ -604,6 +1271,8 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         let backoffMs = reconnectBaseDelayMs;
         let halted = false;
         let connectedOnce = false;
+        let pendingCompetingConfirm = false;
+        let frozenDisconnectWatermarkSec: number | null = null;
 
         try {
           while (!ac.signal.aborted && !halted) {
@@ -631,6 +1300,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
 
             const ws = new globalThis.WebSocket(wssUrl);
             activeWs = ws;
+            let needDebounceReopen = false;
 
             await new Promise<void>((resolveSession) => {
               let settled = false;
@@ -642,6 +1312,10 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
                   clearInterval(driftTimer);
                   ac.signal.removeEventListener('abort', onAbortWs);
                   if (activeWs === ws) activeWs = null;
+                  // Freeze disconnect watermark so reconnect catch-up uses the exact pre-disconnect point!
+                  if (frozenDisconnectWatermarkSec === null && lastSeenEventTsSec !== null) {
+                    frozenDisconnectWatermarkSec = lastSeenEventTsSec;
+                  }
                   resolveSession();
                 }
               };
@@ -684,9 +1358,41 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
                 envelopeChain = envelopeChain.then(async () => {
                   if (settled) return;
                   try {
-                    const action = await processSocketEnvelope(ws, rawText, sink);
+                    const action = await processSocketEnvelope(ws, rawText, sink, ac.signal);
                     if (action === 'hello_ok') {
                       backoffMs = reconnectBaseDelayMs;
+                      pendingCompetingConfirm = false;
+                      // Run catch-up on reconnect using frozen disconnect watermark + 180s overlap!
+                      if (frozenDisconnectWatermarkSec !== null) {
+                        const wm = frozenDisconnectWatermarkSec;
+                        frozenDisconnectWatermarkSec = null;
+                        await catchUpSinceWatermark(sink, wm, ac.signal).catch(() => undefined);
+                      }
+                    } else if (action === 'competing_candidate') {
+                      if (competingConsumerDebounceMs <= 0 || pendingCompetingConfirm) {
+                        // Confirmed persistent competing consumer -> halt permanently!
+                        sink.onCompetingConsumer(
+                          'slack',
+                          'Slack Socket Mode confirmed hello.num_connections > 1; halting immediately',
+                        );
+                        halted = true;
+                        try {
+                          ws.close(1000, 'competing_consumer');
+                        } catch {
+                          // ignore
+                        }
+                        finish();
+                      } else {
+                        // First sighting (e.g. laptop lid wake): wait debounce window and re-check once!
+                        pendingCompetingConfirm = true;
+                        needDebounceReopen = true;
+                        try {
+                          ws.close(1000, 'competing_debounce_recheck');
+                        } catch {
+                          // ignore
+                        }
+                        finish();
+                      }
                     } else if (action === 'halt') {
                       halted = true;
                       try {
@@ -728,8 +1434,12 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
             });
 
             if (!ac.signal.aborted && !halted) {
-              await sleepAbortable(backoffMs, ac.signal);
-              backoffMs = Math.min(backoffMs * 2, 30_000);
+              if (needDebounceReopen) {
+                await sleepAbortable(competingConsumerDebounceMs, ac.signal);
+              } else {
+                await sleepAbortable(backoffMs, ac.signal);
+                backoffMs = Math.min(backoffMs * 2, 30_000);
+              }
             }
           }
         } finally {
@@ -767,6 +1477,11 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): ChannelP
         await inboundLoop.catch(() => undefined);
         inboundLoop = null;
       }
+      if (activeMediaDownloads.size > 0) {
+        await Promise.allSettled(Array.from(activeMediaDownloads));
+      }
     },
   };
+
+  return plugin;
 }

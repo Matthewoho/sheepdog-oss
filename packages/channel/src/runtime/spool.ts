@@ -22,7 +22,11 @@ import {
   type SignalSkeletonBase,
   type SourceRecord,
 } from '@sheepdog/intake';
-import type { ChannelInboundEvent, ChannelPlatform } from '../index.js';
+import type {
+  ChannelInboundEvent,
+  ChannelPlatform,
+  ChannelSignalAttachment,
+} from '../index.js';
 
 export const DEFAULT_MAX_SPOOL_ENTRIES = 10_000;
 
@@ -142,6 +146,8 @@ function deriveDedupKey(ev: ChannelInboundEvent): string {
       return `revise:${ev.channelId}:${ev.sourceId}:${String(ev.revisedAt)}`;
     case 'message_redact':
       return `redact:${ev.channelId}:${ev.sourceId}`;
+    case 'reaction_added':
+      return `reaction:${ev.channelId}:${ev.targetMessageId}:${ev.senderRef}:${ev.reaction}:${String(ev.reactedAt)}`;
     case 'action_callback':
       return `action:${ev.platform}:${ev.callbackId}`;
     case 'audience_changed':
@@ -184,6 +190,7 @@ function parseEventType(raw: string): ChannelInboundEvent['type'] {
     raw === 'message_upsert' ||
     raw === 'message_revise' ||
     raw === 'message_redact' ||
+    raw === 'reaction_added' ||
     raw === 'action_callback' ||
     raw === 'audience_changed'
   ) {
@@ -428,6 +435,38 @@ export class ChannelInboundSpool {
   }
 }
 
+function parseAttachmentsArray(raw: unknown): readonly ChannelSignalAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ChannelSignalAttachment[] = [];
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object') continue;
+    const id: unknown = Reflect.get(item, 'id');
+    const mimeType: unknown = Reflect.get(item, 'mimeType');
+    const bytes: unknown = Reflect.get(item, 'bytes');
+    if (
+      typeof id !== 'string' ||
+      id.length === 0 ||
+      typeof mimeType !== 'string' ||
+      mimeType.length === 0 ||
+      typeof bytes !== 'number' ||
+      !Number.isFinite(bytes) ||
+      bytes < 0
+    ) {
+      continue;
+    }
+    const localPath: unknown = Reflect.get(item, 'localPath');
+    const name: unknown = Reflect.get(item, 'name');
+    out.push({
+      id,
+      mimeType,
+      bytes,
+      ...(typeof localPath === 'string' ? { localPath } : {}),
+      ...(typeof name === 'string' ? { name } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function parseInboundFromJson(json: string): ChannelInboundEvent | null {
   try {
     const raw: unknown = JSON.parse(json);
@@ -446,11 +485,15 @@ function parseInboundFromJson(json: string): ChannelInboundEvent | null {
       const sourceId: unknown = Reflect.get(raw, 'sourceId');
       const channelId: unknown = Reflect.get(raw, 'channelId');
       const channelKind: unknown = Reflect.get(raw, 'channelKind');
+      const dmPeerRaw: unknown = Reflect.get(raw, 'dmPeer');
       const senderRef: unknown = Reflect.get(raw, 'senderRef');
       const senderKind: unknown = Reflect.get(raw, 'senderKind');
       const isSelfBot: unknown = Reflect.get(raw, 'isSelfBot');
       const sentAt: unknown = Reflect.get(raw, 'sentAt');
       const body: unknown = Reflect.get(raw, 'body');
+      const contentTypeRaw: unknown = Reflect.get(raw, 'contentType');
+      const mentionsRaw: unknown = Reflect.get(raw, 'mentions');
+      const attachments = parseAttachmentsArray(Reflect.get(raw, 'attachments'));
       const threadExternalId: unknown = Reflect.get(raw, 'threadExternalId');
       const replyToExternalId: unknown = Reflect.get(raw, 'replyToExternalId');
       if (
@@ -472,19 +515,78 @@ function parseInboundFromJson(json: string): ChannelInboundEvent | null {
       ) {
         return null;
       }
+      const dmPeer =
+        dmPeerRaw === 'self_bot' || dmPeerRaw === 'other' ? dmPeerRaw : undefined;
+      const contentType =
+        contentTypeRaw === 'text' ||
+        contentTypeRaw === 'rich' ||
+        contentTypeRaw === 'card' ||
+        contentTypeRaw === 'file' ||
+        contentTypeRaw === 'media' ||
+        contentTypeRaw === 'reaction' ||
+        contentTypeRaw === 'click' ||
+        contentTypeRaw === 'other'
+          ? contentTypeRaw
+          : undefined;
+      const mentions = Array.isArray(mentionsRaw)
+        ? mentionsRaw.filter((m): m is string => typeof m === 'string' && m.length > 0)
+        : undefined;
       return {
         type: 'message_upsert',
         platform: platformRaw,
         sourceId,
         channelId,
         channelKind,
+        ...(dmPeer !== undefined ? { dmPeer } : {}),
         senderRef,
         senderKind,
         isSelfBot,
         sentAt,
         body,
+        ...(contentType !== undefined ? { contentType } : {}),
+        ...(mentions !== undefined && mentions.length > 0 ? { mentions } : {}),
+        ...(attachments !== undefined ? { attachments } : {}),
         ...(typeof threadExternalId === 'string' ? { threadExternalId } : {}),
         ...(typeof replyToExternalId === 'string' ? { replyToExternalId } : {}),
+      };
+    }
+    if (t === 'reaction_added') {
+      const sourceId: unknown = Reflect.get(raw, 'sourceId');
+      const channelId: unknown = Reflect.get(raw, 'channelId');
+      const channelKind: unknown = Reflect.get(raw, 'channelKind');
+      const dmPeerRaw: unknown = Reflect.get(raw, 'dmPeer');
+      const senderRef: unknown = Reflect.get(raw, 'senderRef');
+      const reaction: unknown = Reflect.get(raw, 'reaction');
+      const targetMessageId: unknown = Reflect.get(raw, 'targetMessageId');
+      const reactedAt: unknown = Reflect.get(raw, 'reactedAt');
+      if (
+        typeof sourceId !== 'string' ||
+        typeof channelId !== 'string' ||
+        (channelKind !== 'dm' &&
+          channelKind !== 'group' &&
+          channelKind !== 'topic_group' &&
+          channelKind !== 'internal' &&
+          channelKind !== 'other') ||
+        typeof senderRef !== 'string' ||
+        typeof reaction !== 'string' ||
+        typeof targetMessageId !== 'string' ||
+        typeof reactedAt !== 'number'
+      ) {
+        return null;
+      }
+      const dmPeer =
+        dmPeerRaw === 'self_bot' || dmPeerRaw === 'other' ? dmPeerRaw : undefined;
+      return {
+        type: 'reaction_added',
+        platform: platformRaw,
+        sourceId,
+        channelId,
+        channelKind,
+        ...(dmPeer !== undefined ? { dmPeer } : {}),
+        senderRef,
+        reaction,
+        targetMessageId,
+        reactedAt,
       };
     }
     if (t === 'message_revise') {
@@ -612,6 +714,7 @@ function buildSkeletonBaseFromUpsert(
     channel: {
       id: ev.channelId,
       kind: ev.channelKind,
+      ...(ev.dmPeer !== undefined ? { dmPeer: ev.dmPeer } : {}),
       ...(ev.threadExternalId !== undefined ? { thread: ev.threadExternalId } : {}),
     },
     sender: {
@@ -620,10 +723,13 @@ function buildSkeletonBaseFromUpsert(
     },
     sentAt: ev.sentAt,
     refs: {
-      mentions: [],
+      mentions: ev.mentions !== undefined ? [...ev.mentions] : [],
       ...(ev.replyToExternalId !== undefined ? { replyTo: ev.replyToExternalId } : {}),
     },
-    contentType: 'text',
+    contentType: ev.contentType ?? 'text',
+    ...(ev.attachments !== undefined && ev.attachments.length > 0
+      ? { attachments: ev.attachments }
+      : {}),
   };
 }
 
@@ -885,6 +991,65 @@ export async function drainSpoolBatch(options: {
         continue;
       }
       // queued or unknown: keep pending until confirmed accepted
+      continue;
+    }
+
+    if (ev.type === 'reaction_added') {
+      // I-007-10: Reactions ALWAYS record as `contentType: 'reaction'` signal only — NEVER invoke action.execute!
+      const signalId = makeSignalId(
+        ev.platform,
+        scopedSourceIdForChannel(ev.channelId, `react:${ev.sourceId}`),
+      );
+      const base: SignalSkeletonBase = {
+        source: ev.platform,
+        sourceId: scopedSourceIdForChannel(ev.channelId, `react:${ev.sourceId}`),
+        channel: {
+          id: ev.channelId,
+          kind: ev.channelKind,
+          ...(ev.dmPeer !== undefined ? { dmPeer: ev.dmPeer } : {}),
+        },
+        sender: {
+          ref: ev.senderRef,
+          kind: 'human',
+        },
+        sentAt: ev.reactedAt,
+        refs: {
+          mentions: [],
+          replyTo: ev.targetMessageId,
+        },
+        contentType: 'reaction',
+      };
+      const reactBody = `[reaction :${ev.reaction}:]`;
+      const prepared = prepareUpsertBody(signalId, base, reactBody);
+      const fullSkeleton = buildFullSkeleton(
+        signalId,
+        base,
+        prepared.bodyHash,
+        prepared.bodyBytes,
+      );
+      const res = await options.client.signalIngest(
+        {
+          id: makeRecordCommandId(signalId),
+          type: 'signal.record',
+          actor: 'system',
+          payload: { skeleton: fullSkeleton },
+        },
+        prepared.body,
+      );
+      if ('unknown' in res && res.unknown) {
+        continue;
+      }
+      if ('outcome' in res && res.outcome === 'accepted') {
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
+      }
+      if ('outcome' in res && res.outcome === 'rejected') {
+        const reason = `${res.rejection.code}: ${res.rejection.message}`;
+        options.spool.markDeadLetter(row.spoolId, reason, clock());
+        options.onDeadLetter?.(row.spoolId, reason);
+        continue;
+      }
       continue;
     }
 

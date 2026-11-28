@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { ChannelAudienceKind, ChannelInboundEvent, ChannelInboundSink } from '@sheepdog/channel';
+import type { SlackDownloadableFile } from './media.js';
 
 export const SLACK_SIGNATURE_TOLERANCE_SEC = 300;
 
@@ -77,6 +78,18 @@ function getString(obj: object | null, key: string): string | undefined {
   return typeof v === 'string' ? v : undefined;
 }
 
+function getBool(obj: object | null, key: string): boolean | undefined {
+  if (obj === null || !Object.hasOwn(obj, key)) return undefined;
+  const v: unknown = Reflect.get(obj, key);
+  return typeof v === 'boolean' ? v : undefined;
+}
+
+function getNum(obj: object | null, key: string): number | undefined {
+  if (obj === null || !Object.hasOwn(obj, key)) return undefined;
+  const v: unknown = Reflect.get(obj, key);
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
 function parseSlackTsToMs(ts: string | undefined, fallbackMs: number): number {
   if (ts === undefined) return fallbackMs;
   const sec = Number(ts);
@@ -85,13 +98,16 @@ function parseSlackTsToMs(ts: string | undefined, fallbackMs: number): number {
 }
 
 function inferSlackChannelKind(channelType: string | undefined, channelId: string): ChannelAudienceKind {
+  if (channelType === 'mpim') {
+    return 'group';
+  }
   if (channelType === 'im' || channelId.startsWith('D')) {
     return 'dm';
   }
   return 'group';
 }
 
-function isSelfMessage(
+function isSelfBotSender(
   msgObj: object,
   selfBotId: string | undefined,
   selfUserId: string | undefined,
@@ -107,16 +123,222 @@ function isSelfMessage(
   return false;
 }
 
+/**
+ * Verifies strict self-echo marker (Spec 007 §2 Wave 2a / U-028):
+ * Matches `metadata.event_type === 'sheepdog_outbox'` with `event_payload.outbox_id`,
+ * channel match (when `channel_id` present), `app_id === selfAppId` (when known), and `knownOutboundIds`.
+ */
+function isSelfOutboxEcho(
+  msgObj: object,
+  externalChannelId: string,
+  ctx: NormalizeSlackEventContext,
+): boolean {
+  const meta = getRecord(Reflect.get(msgObj, 'metadata'));
+  if (meta === null) return false;
+  if (getString(meta, 'event_type') !== 'sheepdog_outbox') return false;
+  const payload = getRecord(Reflect.get(meta, 'event_payload'));
+  if (payload === null) return false;
+  const outboxId = getString(payload, 'outbox_id');
+  if (outboxId === undefined || outboxId.length === 0) return false;
+
+  const metaChannel = getString(payload, 'channel_id');
+  if (metaChannel !== undefined && metaChannel !== externalChannelId) {
+    return false;
+  }
+
+  const msgAppId = getString(msgObj, 'app_id');
+  if (ctx.selfAppId !== undefined && msgAppId !== undefined && msgAppId !== ctx.selfAppId) {
+    return false;
+  }
+
+  if (ctx.knownOutboundIds !== undefined && ctx.knownOutboundIds.size > 0) {
+    return ctx.knownOutboundIds.has(outboxId);
+  }
+  return ctx.selfAppId !== undefined && msgAppId === ctx.selfAppId;
+}
+
+function collectRichTextLeaves(node: unknown, out: string[]): void {
+  if (node === null || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectRichTextLeaves(item, out);
+    }
+    return;
+  }
+  const type = getString(node, 'type');
+  if (type === 'text') {
+    const t = getString(node, 'text');
+    if (t !== undefined && t.trim().length > 0) out.push(t);
+    return;
+  }
+  if (type === 'user') {
+    const uid = getString(node, 'user_id');
+    if (uid !== undefined) out.push(`<@${uid}>`);
+    return;
+  }
+  if (type === 'broadcast') {
+    const range = getString(node, 'range');
+    if (range !== undefined) out.push(`<!${range}>`);
+    return;
+  }
+  if (type === 'link') {
+    const label = getString(node, 'text');
+    const url = getString(node, 'url');
+    if (label !== undefined && label.trim().length > 0) out.push(label);
+    else if (url !== undefined) out.push(url);
+    return;
+  }
+  const textField: unknown = Reflect.get(node, 'text');
+  if (typeof textField === 'string' && textField.trim().length > 0) {
+    out.push(textField);
+  } else if (textField !== null && typeof textField === 'object') {
+    const inner = getString(textField, 'text');
+    if (inner !== undefined && inner.trim().length > 0) out.push(inner);
+  }
+  const elements: unknown = Reflect.get(node, 'elements');
+  if (Array.isArray(elements)) {
+    collectRichTextLeaves(elements, out);
+  }
+  const fields: unknown = Reflect.get(node, 'fields');
+  if (Array.isArray(fields)) {
+    collectRichTextLeaves(fields, out);
+  }
+}
+
+/**
+ * Extracts full human-readable message text across Slack `text`, `blocks`, and `attachments`
+ * (including bot alerts & forwarded messages, Spec 007 §2 Wave 2a / U-023).
+ */
+export function extractSlackRichBody(msgObj: object): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const addPart = (raw: string | undefined): void => {
+    if (raw === undefined) return;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    parts.push(trimmed);
+  };
+
+  addPart(getString(msgObj, 'text'));
+
+  const blocksRaw: unknown = Reflect.get(msgObj, 'blocks');
+  if (Array.isArray(blocksRaw)) {
+    const blockPieces: string[] = [];
+    collectRichTextLeaves(blocksRaw, blockPieces);
+    const joinedBlocks = blockPieces.join(' ').trim();
+    if (joinedBlocks.length > 0 && !seen.has(joinedBlocks)) {
+      addPart(joinedBlocks);
+    }
+  }
+
+  const attachmentsRaw: unknown = Reflect.get(msgObj, 'attachments');
+  if (Array.isArray(attachmentsRaw)) {
+    for (const att of attachmentsRaw) {
+      const attObj = getRecord(att);
+      if (attObj === null) continue;
+      addPart(getString(attObj, 'pretext'));
+      addPart(getString(attObj, 'title'));
+      const attText = getString(attObj, 'text');
+      const attFallback = getString(attObj, 'fallback');
+      if (attText !== undefined && attText.trim().length > 0) {
+        addPart(attText);
+      } else {
+        addPart(attFallback);
+      }
+      const attBlocksRaw: unknown = Reflect.get(attObj, 'blocks');
+      if (Array.isArray(attBlocksRaw)) {
+        const subPieces: string[] = [];
+        collectRichTextLeaves(attBlocksRaw, subPieces);
+        addPart(subPieces.join(' '));
+      }
+    }
+  }
+
+  return parts.join('\n');
+}
+
+/**
+ * Extracts user mentions (`<@U...>`) and broadcast mentions (`<!channel>`, `<!here>`, `<!everyone>`)
+ * into canonical `refs.mentions` (Spec 007 §2 Wave 2a / U-016).
+ */
+export function extractSlackMentions(body: string): readonly string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (m: string): void => {
+    if (!seen.has(m)) {
+      seen.add(m);
+      out.push(m);
+    }
+  };
+
+  const userMentionRe = /<@([UW][A-Z0-9]{2,32})(?:\|[^>]+)?>/g;
+  for (const match of body.matchAll(userMentionRe)) {
+    const uid = match[1];
+    if (uid !== undefined) add(uid);
+  }
+
+  const broadcastRe = /<!(channel|here|everyone)(?:\|[^>]+)?>/gi;
+  for (const match of body.matchAll(broadcastRe)) {
+    const tag = match[1]?.toLowerCase();
+    if (tag !== undefined) {
+      add(`<!${tag}>`);
+      add(`@${tag}`);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Extracts downloadable file attachments from a Slack message event for post-ACK async media download.
+ */
+export function extractSlackFiles(eventObj: unknown): readonly SlackDownloadableFile[] {
+  const ev = getRecord(eventObj);
+  if (ev === null) return [];
+  const filesRaw: unknown = Reflect.get(ev, 'files');
+  if (!Array.isArray(filesRaw)) return [];
+  const out: SlackDownloadableFile[] = [];
+  for (const item of filesRaw) {
+    const f = getRecord(item);
+    if (f === null) continue;
+    const id = getString(f, 'id');
+    const url = getString(f, 'url_private_download') ?? getString(f, 'url_private');
+    if (id === undefined || url === undefined) continue;
+    const name = getString(f, 'name') ?? getString(f, 'title') ?? `${id}.bin`;
+    const mimetype = getString(f, 'mimetype');
+    const size = getNum(f, 'size');
+    const isExternal = getBool(f, 'is_external') === true;
+    out.push({
+      id,
+      name,
+      ...(mimetype !== undefined ? { mimetype } : {}),
+      urlPrivateDownload: url,
+      ...(size !== undefined ? { size } : {}),
+      isExternal,
+    });
+  }
+  return out;
+}
+
 export interface NormalizeSlackEventContext {
   readonly selfBotId?: string;
   readonly selfUserId?: string;
+  readonly selfAppId?: string;
+  readonly ownerUserId?: string;
+  readonly ownerBotDmChannelId?: string | null;
+  readonly knownOutboundIds?: ReadonlySet<string>;
   readonly now?: number;
 }
 
 /**
  * Normalizes a Slack Events API `event` object into zero or one canonical `ChannelInboundEvent`.
- * Handles `message`, `message_changed` (with nested self-loop guard & unfurl/no-change filtering),
- * `message_deleted`, and membership/sharing audience changes.
+ * Handles:
+ * - `message` (regular, `bot_message`, `thread_broadcast`, `file_share`) + `app_mention`
+ * - `message_changed` (nested self-loop guard & unfurl/no-change filtering)
+ * - `message_deleted`
+ * - `reaction_added` (strictly `contentType: 'reaction'` signal — NEVER executes actions!)
+ * - `member_joined_channel` / `member_left_channel` / `channel_shared` / `channel_unshared`
  */
 export function normalizeSlackEvent(
   eventObj: unknown,
@@ -144,7 +366,43 @@ export function normalizeSlackEvent(
     };
   }
 
-  if (evType !== 'message') {
+  if (evType === 'reaction_added') {
+    const userId = getString(ev, 'user');
+    const reaction = getString(ev, 'reaction');
+    const item = getRecord(Reflect.get(ev, 'item'));
+    if (userId === undefined || reaction === undefined || item === null) return null;
+    if (getString(item, 'type') !== 'message') return null;
+    if (ctx.selfUserId !== undefined && userId === ctx.selfUserId) return null;
+
+    const ch = getString(item, 'channel');
+    const targetTs = getString(item, 'ts');
+    if (ch === undefined || !/^[CDG][A-Z0-9]{4,32}$/.test(ch) || targetTs === undefined) {
+      return null;
+    }
+    const canonicalChannelId = `slack:${ch}`;
+    const channelKind = inferSlackChannelKind(undefined, ch);
+    const dmPeer =
+      channelKind === 'dm'
+        ? canonicalChannelId === ctx.ownerBotDmChannelId
+          ? 'self_bot'
+          : 'other'
+        : undefined;
+    const eventTs = getString(ev, 'event_ts') ?? `${targetTs}:${reaction}`;
+    return {
+      type: 'reaction_added',
+      platform: 'slack',
+      sourceId: eventTs,
+      channelId: canonicalChannelId,
+      channelKind,
+      ...(dmPeer !== undefined ? { dmPeer } : {}),
+      senderRef: userId,
+      reaction,
+      targetMessageId: targetTs,
+      reactedAt: parseSlackTsToMs(getString(ev, 'event_ts'), now),
+    };
+  }
+
+  if (evType !== 'message' && evType !== 'app_mention') {
     return null;
   }
 
@@ -154,6 +412,12 @@ export function normalizeSlackEvent(
   }
   const canonicalChannelId = `slack:${ch}`;
   const channelKind = inferSlackChannelKind(getString(ev, 'channel_type'), ch);
+  const dmPeer =
+    channelKind === 'dm'
+      ? canonicalChannelId === ctx.ownerBotDmChannelId
+        ? 'self_bot'
+        : 'other'
+      : undefined;
   const subtype = getString(ev, 'subtype');
 
   if (subtype === 'message_changed') {
@@ -161,13 +425,16 @@ export function normalizeSlackEvent(
     const prevMsg = getRecord(Reflect.get(ev, 'previous_message'));
     if (nestedMsg === null) return null;
 
-    // Self-loop guard: own `chat.update` triggers `message_changed` with nested bot_id/user!
-    if (isSelfMessage(nestedMsg, ctx.selfBotId, ctx.selfUserId)) {
+    // Self-loop guard: own `chat.update` triggers `message_changed` with nested bot_id/user or outbox metadata!
+    if (
+      isSelfBotSender(nestedMsg, ctx.selfBotId, ctx.selfUserId) ||
+      isSelfOutboxEcho(nestedMsg, ch, ctx)
+    ) {
       return null;
     }
 
-    const nextText = getString(nestedMsg, 'text') ?? '';
-    const prevText = getString(prevMsg, 'text');
+    const nextText = extractSlackRichBody(nestedMsg);
+    const prevText = prevMsg !== null ? extractSlackRichBody(prevMsg) : undefined;
     // Ignore Slack link-unfurl / metadata-only message_changed events where text did not change.
     if (prevText !== undefined && prevText === nextText) {
       return null;
@@ -204,21 +471,33 @@ export function normalizeSlackEvent(
     };
   }
 
-  if (subtype !== undefined && subtype !== 'thread_broadcast' && subtype !== 'file_share') {
-    // Ignore join/leave/channel_topic/bot_message noise unless regular message
+  if (
+    subtype !== undefined &&
+    subtype !== 'thread_broadcast' &&
+    subtype !== 'file_share' &&
+    subtype !== 'bot_message'
+  ) {
+    // Ignore join/leave/channel_topic/pinned_item system noise
     return null;
   }
 
   const ts = getString(ev, 'ts');
-  const text = getString(ev, 'text');
-  if (ts === undefined || text === undefined) return null;
+  if (ts === undefined) return null;
+  const body = extractSlackRichBody(ev);
+  const files = extractSlackFiles(ev);
+  if (body.length === 0 && files.length === 0) return null;
 
-  const selfBot = isSelfMessage(ev, ctx.selfBotId, ctx.selfUserId);
+  const isEcho =
+    isSelfBotSender(ev, ctx.selfBotId, ctx.selfUserId) ||
+    isSelfOutboxEcho(ev, ch, ctx);
+
   const botId = getString(ev, 'bot_id');
   const userId = getString(ev, 'user');
-  const senderRef = userId ?? botId ?? 'unknown';
-  const senderKind = botId !== undefined ? 'bot' : userId !== undefined ? 'human' : 'unknown';
+  const isBotMsg = subtype === 'bot_message' || botId !== undefined;
+  const senderRef = userId ?? botId ?? getString(ev, 'username') ?? 'unknown';
+  const senderKind = isBotMsg ? 'bot' : userId !== undefined ? 'human' : 'unknown';
   const threadTs = getString(ev, 'thread_ts');
+  const mentions = extractSlackMentions(body);
 
   return {
     type: 'message_upsert',
@@ -226,11 +505,13 @@ export function normalizeSlackEvent(
     sourceId: ts,
     channelId: canonicalChannelId,
     channelKind,
+    ...(dmPeer !== undefined ? { dmPeer } : {}),
     senderRef,
     senderKind,
-    isSelfBot: selfBot,
+    isSelfBot: isEcho,
     sentAt: parseSlackTsToMs(ts, now),
-    body: text,
+    body: body.length > 0 ? body : `[attachment: ${files.map((f) => f.name).join(', ')}]`,
+    ...(mentions.length > 0 ? { mentions } : {}),
     ...(threadTs !== undefined && threadTs !== ts ? { threadExternalId: threadTs } : {}),
   };
 }
@@ -296,6 +577,8 @@ export interface HandleSlackEventsApiInput {
   readonly nowSec?: number;
   readonly selfBotId?: string;
   readonly selfUserId?: string;
+  readonly selfAppId?: string;
+  readonly ownerBotDmChannelId?: string | null;
   readonly sink: ChannelInboundSink;
 }
 
@@ -351,6 +634,10 @@ export async function handleSlackEventsApiRequest(
     const normalized = normalizeSlackEvent(Reflect.get(bodyObj, 'event'), {
       ...(input.selfBotId !== undefined ? { selfBotId: input.selfBotId } : {}),
       ...(input.selfUserId !== undefined ? { selfUserId: input.selfUserId } : {}),
+      ...(input.selfAppId !== undefined ? { selfAppId: input.selfAppId } : {}),
+      ...(input.ownerBotDmChannelId !== undefined
+        ? { ownerBotDmChannelId: input.ownerBotDmChannelId }
+        : {}),
     });
     if (normalized !== null) {
       await input.sink.onEvent(normalized);

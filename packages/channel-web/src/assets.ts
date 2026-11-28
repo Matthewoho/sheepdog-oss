@@ -22,17 +22,21 @@ export const INDEX_HTML = `<!doctype html>
       </header>
 
       <nav class="rail-tabs" aria-label="Views">
-        <button type="button" class="icon-btn active" data-tab="approvals" title="Approvals" aria-label="Approvals">
+        <button type="button" class="icon-btn active" data-tab="decisions" title="Decisions and Outbox" aria-label="Decisions and Outbox">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 7v6c0 5 3.5 7.5 8 8 4.5-.5 8-3 8-8V7l-8-4Z"/><path d="m9 12 2 2 4-4"/></svg>
-          <span class="tab-count" id="count-approvals"></span>
+          <span class="tab-count" id="count-decisions"></span>
         </button>
-        <button type="button" class="icon-btn" data-tab="outbox" title="Outbox" aria-label="Outbox">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z"/></svg>
-          <span class="tab-count" id="count-outbox"></span>
+        <button type="button" class="icon-btn" data-tab="sessions" title="Sessions Tree" aria-label="Sessions Tree">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="14" width="7" height="6" rx="1.5"/><path d="M6.5 10v7H14M10 7h4"/></svg>
+          <span class="tab-count" id="count-sessions"></span>
         </button>
-        <button type="button" class="icon-btn" data-tab="items" title="Items" aria-label="Items">
+        <button type="button" class="icon-btn" data-tab="items" title="Items and Timeline" aria-label="Items and Timeline">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
           <span class="tab-count" id="count-items"></span>
+        </button>
+        <button type="button" class="icon-btn" data-tab="ops" title="Loops and Ops" aria-label="Loops and Ops">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          <span class="tab-count" id="count-ops"></span>
         </button>
       </nav>
 
@@ -57,7 +61,7 @@ export const INDEX_HTML = `<!doctype html>
     <main class="stage" aria-label="Inspection stage">
       <header class="stage-head">
         <div class="stage-title-wrap">
-          <h1 class="stage-title" id="stage-title">Control</h1>
+          <h1 class="stage-title" id="stage-title">Decisions</h1>
         </div>
         <button type="button" class="island" id="status-island" data-ui="status-island" data-quiet="true" title="Pending attention" aria-label="Pending attention">
           <span class="island-line" aria-hidden="true"></span>
@@ -86,8 +90,8 @@ export const INDEX_HTML = `<!doctype html>
 export const APP_CSS = `:root,
 html[data-theme="light"] {
   --bg: #EAEEF4;
-  --surface: rgba(255, 255, 255, 0.72);
-  --surface-strong: rgba(255, 255, 255, 0.90);
+  --surface: rgba(255, 255, 255, 0.78);
+  --surface-strong: rgba(255, 255, 255, 0.92);
   --hairline: rgba(15, 23, 42, 0.10);
   --text: #0F172A;
   --muted: #526071;
@@ -96,7 +100,9 @@ html[data-theme="light"] {
   --dot-ok: #334155;
   --dot-warn: #B45309;
   --dot-danger: #B91C1C;
-  --accent: #0F172A;
+  --bar-sys: #3B5BDB;
+  --bar-wait: #D97706;
+  --accent: #14171F;
   --accent-fg: #F8FAFC;
   --code-bg: rgba(15, 23, 42, 0.045);
   --shadow-pop: 0 10px 30px rgba(15, 23, 42, 0.12);
@@ -104,8 +110,8 @@ html[data-theme="light"] {
 
 html[data-theme="dark"] {
   --bg: #090B0E;
-  --surface: rgba(22, 26, 33, 0.76);
-  --surface-strong: rgba(26, 31, 40, 0.92);
+  --surface: rgba(22, 26, 35, 0.82);
+  --surface-strong: rgba(28, 33, 44, 0.94);
   --hairline: rgba(248, 250, 252, 0.10);
   --text: #F1F5F9;
   --muted: #94A3B8;
@@ -114,6 +120,8 @@ html[data-theme="dark"] {
   --dot-ok: #CBD5E1;
   --dot-warn: #F59E0B;
   --dot-danger: #F87171;
+  --bar-sys: #6382FF;
+  --bar-wait: #F59E0B;
   --accent: #F1F5F9;
   --accent-fg: #090B0E;
   --code-bg: rgba(255, 255, 255, 0.05);
@@ -199,6 +207,7 @@ html, body {
 .rail-tabs {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 4px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--hairline);
@@ -222,6 +231,7 @@ html, body {
 
 .icon-btn:hover { background: var(--hover); color: var(--text); }
 .icon-btn.active { background: var(--active); color: var(--text); }
+.icon-btn:focus-visible { outline: 1.5px solid var(--text); outline-offset: 1px; }
 
 .tab-count {
   font-size: 11px;
@@ -367,7 +377,7 @@ html, body {
   background: var(--surface-strong);
   color: var(--text);
   cursor: pointer;
-  transition: width 160ms ease, border-color 160ms ease;
+  transition: width 160ms ease, border-color 160ms ease, padding 160ms ease;
 }
 
 .island-line {
@@ -377,12 +387,8 @@ html, body {
   border-radius: 1px;
 }
 
-.island[data-quiet="false"] {
-  border-color: var(--dot-warn);
-}
-.island[data-quiet="false"] .island-line {
-  background: var(--dot-warn);
-}
+.island[data-quiet="false"] { border-color: var(--dot-warn); }
+.island[data-quiet="false"] .island-line { background: var(--dot-warn); }
 
 .island-text {
   font-size: 11.5px;
@@ -394,7 +400,7 @@ html, body {
   flex: 1;
   overflow-y: auto;
   padding: 20px 24px;
-  max-width: 820px;
+  max-width: 900px;
 }
 
 .detail-meta {
@@ -460,6 +466,68 @@ html, body {
   color: var(--muted);
   font-size: 12px;
   margin: 8px 0 0 0;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 10px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.data-table th,
+.data-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.data-table th {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 11.5px;
+}
+
+.bar-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--code-bg);
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--bar-sys);
+}
+.bar-fill.wait { background: var(--bar-wait); }
+
+.stat-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.stat-cell {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+}
+
+.stat-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.stat-val {
+  font-size: 18px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
 }
 
 .empty-state {
@@ -538,7 +606,7 @@ export const APP_JS = `(function () {
   const THEME_KEY = 'sheepdog_web_theme';
 
   let bearerToken = window.sessionStorage.getItem(STORAGE_KEY) || '';
-  let activeTab = 'approvals';
+  let activeTab = 'decisions';
   let selectedId = null;
   let latestState = null;
 
@@ -587,7 +655,9 @@ export const APP_JS = `(function () {
     const paths = {
       shield: ['M12 3 4 7v6c0 5 3.5 7.5 8 8 4.5-.5 8-3 8-8V7l-8-4Z'],
       mail: ['M4 6h16v12H4z', 'm4 7 8 6 8-6'],
+      session: ['M4 5h16v14H4z', 'M9 9h6', 'M9 13h4'],
       item: ['M5 7h14', 'M5 12h14', 'M5 17h9'],
+      loop: ['M21 12a9 9 0 1 1-2.64-6.36', 'M21 3v6h-6'],
       dots: ['M5 12h.01', 'M12 12h.01', 'M19 12h.01'],
     };
     for (const d of (paths[kind] || paths.item)) {
@@ -708,15 +778,19 @@ export const APP_JS = `(function () {
 
   function getTabRecords() {
     if (!latestState) return [];
-    if (activeTab === 'approvals') return latestState.pendingAsks || [];
-    if (activeTab === 'outbox') return latestState.outboxEntries || [];
-    return latestState.items || [];
-  }
-
-  function getRecordId(rec) {
-    if (activeTab === 'approvals') return rec.askRef;
-    if (activeTab === 'outbox') return rec.outboxId;
-    return rec.id;
+    if (activeTab === 'decisions') {
+      const asks = (latestState.pendingAsks || []).map((a) => ({ _kind: 'ask', _id: 'ask:' + a.askRef, data: a }));
+      const outbox = (latestState.outboxEntries || []).map((o) => ({ _kind: 'outbox', _id: 'outbox:' + o.outboxId, data: o }));
+      return asks.concat(outbox);
+    }
+    if (activeTab === 'sessions') {
+      return (latestState.sessions || []).map((s) => ({ _kind: 'session', _id: 'sess:' + s.hostSessionRef, data: s }));
+    }
+    if (activeTab === 'items') {
+      return (latestState.items || []).map((it) => ({ _kind: 'item', _id: 'item:' + it.id, data: it }));
+    }
+    const loops = (latestState.loops || []).map((l) => ({ _kind: 'loop', _id: 'loop:' + l.loopId, data: l }));
+    return [{ _kind: 'ops_overview', _id: 'ops:overview', data: latestState.ops || {} }].concat(loops);
   }
 
   function renderRail() {
@@ -729,9 +803,13 @@ export const APP_JS = `(function () {
     ).length;
     const attentionCount = openAskCount + ambCount;
 
-    document.getElementById('count-approvals').textContent = openAskCount > 0 ? String(openAskCount) : '';
-    document.getElementById('count-outbox').textContent = ambCount > 0 ? String(ambCount) : '';
-    document.getElementById('count-items').textContent = (latestState.items || []).length > 0 ? String(latestState.items.length) : '';
+    document.getElementById('count-decisions').textContent = attentionCount > 0 ? String(attentionCount) : '';
+    document.getElementById('count-sessions').textContent =
+      (latestState.sessions || []).length > 0 ? String(latestState.sessions.length) : '';
+    document.getElementById('count-items').textContent =
+      (latestState.items || []).length > 0 ? String(latestState.items.length) : '';
+    document.getElementById('count-ops').textContent =
+      (latestState.loops || []).length > 0 ? String(latestState.loops.length) : '';
 
     island.setAttribute('data-quiet', attentionCount === 0 ? 'true' : 'false');
     islandText.textContent = attentionCount === 0 ? '' : String(attentionCount);
@@ -746,12 +824,12 @@ export const APP_JS = `(function () {
       return;
     }
 
-    if (!selectedId || !records.some((r) => getRecordId(r) === selectedId)) {
-      selectedId = getRecordId(records[0]);
+    if (!selectedId || !records.some((r) => r._id === selectedId)) {
+      selectedId = records[0]._id;
     }
 
     for (const rec of records) {
-      const id = getRecordId(rec);
+      const id = rec._id;
       const row = document.createElement('div');
       row.className = 'rail-row' + (id === selectedId ? ' selected' : '');
       row.setAttribute('role', 'option');
@@ -760,29 +838,49 @@ export const APP_JS = `(function () {
 
       const iconWrap = document.createElement('span');
       iconWrap.className = 'row-icon';
-      iconWrap.appendChild(
-        createSvgIcon(activeTab === 'approvals' ? 'shield' : activeTab === 'outbox' ? 'mail' : 'item'),
-      );
+      const iconName =
+        rec._kind === 'ask'
+          ? 'shield'
+          : rec._kind === 'outbox'
+            ? 'mail'
+            : rec._kind === 'session'
+              ? 'session'
+              : rec._kind === 'item'
+                ? 'item'
+                : 'loop';
+      iconWrap.appendChild(createSvgIcon(iconName));
 
       const label = document.createElement('span');
       label.className = 'row-label';
-      if (activeTab === 'approvals') {
-        label.textContent = rec.askKind + ' · ' + (rec.targetChannelId || rec.partyId);
-      } else if (activeTab === 'outbox') {
-        label.textContent = rec.kind + ' · ' + (rec.channelId || 'web:control');
+      if (rec._kind === 'ask') {
+        label.textContent = rec.data.targetChannelId || rec.data.partyId;
+      } else if (rec._kind === 'outbox') {
+        label.textContent = rec.data.kind + ' · ' + (rec.data.channelId || 'web:control');
+      } else if (rec._kind === 'session') {
+        label.textContent = rec.data.partyId;
+      } else if (rec._kind === 'item') {
+        label.textContent = rec.data.title || rec.data.id;
+      } else if (rec._kind === 'ops_overview') {
+        label.textContent = 'Runtime overview';
       } else {
-        label.textContent = rec.title || rec.id;
+        label.textContent = rec.data.name || rec.data.loopId;
       }
 
       const dot = document.createElement('span');
       dot.className = 'row-dot';
-      if (activeTab === 'approvals') {
-        if (rec.status === 'open') dot.classList.add('warn');
-        else if (rec.status === 'denied' || rec.status === 'approved_but_blocked') dot.classList.add('danger');
-      } else if (activeTab === 'outbox') {
-        if (rec.status === 'ambiguous' || rec.status === 'quarantined_legacy' || rec.status === 'shadow_suppressed') dot.classList.add('warn');
-        else if (rec.status === 'failed_permanent' || rec.status === 'audience_drifted') dot.classList.add('danger');
-      } else if (rec.stopped) {
+      if (rec._kind === 'ask') {
+        if (rec.data.status === 'open') dot.classList.add('warn');
+        else if (rec.data.status === 'denied' || rec.data.status === 'approved_but_blocked') dot.classList.add('danger');
+      } else if (rec._kind === 'outbox') {
+        if (rec.data.status === 'ambiguous' || rec.data.status === 'quarantined_legacy' || rec.data.status === 'shadow_suppressed') dot.classList.add('warn');
+        else if (rec.data.status === 'failed_permanent' || rec.data.status === 'audience_drifted') dot.classList.add('danger');
+      } else if (rec._kind === 'session') {
+        if (rec.data.activeDeliveryId) dot.classList.add('warn');
+      } else if (rec._kind === 'item' && rec.data.stopped) {
+        dot.classList.add('danger');
+      } else if (rec._kind === 'loop') {
+        if (rec.data.paused || !rec.data.hashApproved) dot.classList.add('warn');
+      } else if (rec._kind === 'ops_overview' && !latestState.daemonHealthy) {
         dot.classList.add('danger');
       }
 
@@ -794,27 +892,27 @@ export const APP_JS = `(function () {
       dotsBtn.appendChild(createSvgIcon('dots'));
 
       const buildMenuItems = () => {
-        if (activeTab === 'approvals' && rec.status === 'open') {
-          return (rec.actionButtons || []).map((b) => ({
+        if (rec._kind === 'ask' && rec.data.status === 'open') {
+          return (rec.data.actionButtons || []).map((b) => ({
             label: b.label,
             onClick: () => runAction(b.tokenId),
           }));
         }
-        if (activeTab === 'outbox' && rec.status === 'ambiguous') {
+        if (rec._kind === 'outbox' && rec.data.status === 'ambiguous') {
           return [
-            { label: 'Confirm sent', onClick: () => runResolveOutbox(rec.outboxId, 'confirm_sent') },
-            { label: 'Force resend', onClick: () => runResolveOutbox(rec.outboxId, 'force_resend') },
-            { label: 'Abandon', onClick: () => runResolveOutbox(rec.outboxId, 'abandon') },
+            { label: 'Confirm sent', onClick: () => runResolveOutbox(rec.data.outboxId, 'confirm_sent') },
+            { label: 'Force resend', onClick: () => runResolveOutbox(rec.data.outboxId, 'force_resend') },
+            { label: 'Abandon', onClick: () => runResolveOutbox(rec.data.outboxId, 'abandon') },
           ];
         }
-        if (activeTab === 'outbox' && rec.status === 'quarantined_legacy') {
+        if (rec._kind === 'outbox' && rec.data.status === 'quarantined_legacy') {
           return [
-            { label: 'Release legacy row', onClick: () => runResolveOutbox(rec.outboxId, 'release_quarantine') },
-            { label: 'Discard', onClick: () => runResolveOutbox(rec.outboxId, 'abandon') },
+            { label: 'Release legacy row', onClick: () => runResolveOutbox(rec.data.outboxId, 'release_quarantine') },
+            { label: 'Discard', onClick: () => runResolveOutbox(rec.data.outboxId, 'abandon') },
           ];
         }
-        if (activeTab === 'items' && !rec.stopped) {
-          return [{ label: 'Stop item', onClick: () => runStopItem(rec.id) }];
+        if (rec._kind === 'item' && !rec.data.stopped) {
+          return [{ label: 'Stop item', onClick: () => runStopItem(rec.data.id) }];
         }
         return [{ label: 'Inspect', onClick: () => { selectedId = id; renderAll(); } }];
       };
@@ -850,12 +948,27 @@ export const APP_JS = `(function () {
     container.appendChild(span);
   }
 
+  function formatAge(tsMs) {
+    if (!tsMs) return '-';
+    const sec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+    if (sec < 60) return sec + 's';
+    if (sec < 3600) return Math.floor(sec / 60) + 'm';
+    return Math.floor(sec / 3600) + 'h';
+  }
+
   function renderStage() {
     stageBody.textContent = '';
     const records = getTabRecords();
-    const rec = records.find((r) => getRecordId(r) === selectedId);
+    const rec = records.find((r) => r._id === selectedId);
     if (!rec) {
-      stageTitle.textContent = activeTab === 'approvals' ? 'Approvals' : activeTab === 'outbox' ? 'Outbox' : 'Items';
+      stageTitle.textContent =
+        activeTab === 'decisions'
+          ? 'Decisions'
+          : activeTab === 'sessions'
+            ? 'Sessions'
+            : activeTab === 'items'
+              ? 'Items'
+              : 'Loops & Ops';
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.textContent = 'Select a record from the left rail.';
@@ -866,33 +979,32 @@ export const APP_JS = `(function () {
     const meta = document.createElement('div');
     meta.className = 'detail-meta';
 
-    if (activeTab === 'approvals') {
-      stageTitle.textContent = rec.askKind === 'say_submit' ? 'Outbound Approval' : 'Tool Approval';
-      appendMetaPair(meta, 'Status', rec.status);
-      appendMetaPair(meta, 'Actor', rec.partyId);
-      if (rec.targetChannelId) appendMetaPair(meta, 'Channel', rec.targetChannelId);
-      if (rec.itemId) appendMetaPair(meta, 'Item', rec.itemId);
-      if (rec.allowedTags && rec.allowedTags.length > 0) {
-        appendMetaPair(meta, 'Risk', rec.allowedTags.join(', '));
-      }
+    if (rec._kind === 'ask') {
+      const a = rec.data;
+      stageTitle.textContent = a.askKind === 'say_submit' ? 'Outbound Approval' : 'Tool Approval';
+      appendMetaPair(meta, 'Status', a.status);
+      appendMetaPair(meta, 'Actor', a.partyId);
+      if (a.targetChannelId) appendMetaPair(meta, 'Channel', a.targetChannelId);
+      if (a.itemId) appendMetaPair(meta, 'Item', a.itemId);
+      if (a.allowedTags && a.allowedTags.length > 0) appendMetaPair(meta, 'Risk', a.allowedTags.join(', '));
       stageBody.appendChild(meta);
 
       const pre = document.createElement('pre');
       pre.className = 'detail-code';
-      pre.textContent = rec.fullText;
+      pre.textContent = a.fullText;
       stageBody.appendChild(pre);
 
-      if (rec.resolutionSummary) {
+      if (a.resolutionSummary) {
         const note = document.createElement('p');
         note.className = 'detail-note';
-        note.textContent = rec.resolutionSummary;
+        note.textContent = a.resolutionSummary;
         stageBody.appendChild(note);
       }
 
-      if (rec.status === 'open' && rec.actionButtons && rec.actionButtons.length > 0) {
+      if (a.status === 'open' && a.actionButtons && a.actionButtons.length > 0) {
         const actions = document.createElement('div');
         actions.className = 'detail-actions';
-        for (const btnSpec of rec.actionButtons) {
+        for (const btnSpec of a.actionButtons) {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className =
@@ -909,45 +1021,47 @@ export const APP_JS = `(function () {
       return;
     }
 
-    if (activeTab === 'outbox') {
-      stageTitle.textContent = 'Outbox · ' + rec.kind;
-      appendMetaPair(meta, 'Status', rec.status);
-      appendMetaPair(meta, 'Origin', rec.origin);
-      appendMetaPair(meta, 'Channel', rec.channelId || 'web:control');
-      if (rec.externalMessageId) appendMetaPair(meta, 'External ID', rec.externalMessageId);
+    if (rec._kind === 'outbox') {
+      const o = rec.data;
+      stageTitle.textContent = 'Outbox · ' + o.kind;
+      appendMetaPair(meta, 'Status', o.status);
+      appendMetaPair(meta, 'Origin', o.origin);
+      appendMetaPair(meta, 'Channel', o.channelId || 'web:control');
+      if (o.externalMessageId) appendMetaPair(meta, 'External ID', o.externalMessageId);
       stageBody.appendChild(meta);
 
       const pre = document.createElement('pre');
       pre.className = 'detail-code';
-      pre.textContent = rec.body;
+      pre.textContent = o.body;
       stageBody.appendChild(pre);
 
-      if (rec.lastError) {
+      if (o.lastError) {
         const note = document.createElement('p');
         note.className = 'detail-note';
-        note.textContent = rec.lastError;
+        note.textContent = o.lastError;
         stageBody.appendChild(note);
       }
 
-      if (rec.status === 'ambiguous' || rec.status === 'quarantined_legacy') {
+      if (o.status === 'ambiguous' || o.status === 'quarantined_legacy') {
         const actions = document.createElement('div');
         actions.className = 'detail-actions';
-        const specs = rec.status === 'ambiguous'
-          ? [
-              { label: 'Confirm sent', res: 'confirm_sent', cls: 'primary' },
-              { label: 'Force resend', res: 'force_resend', cls: '' },
-              { label: 'Abandon', res: 'abandon', cls: 'danger' },
-            ]
-          : [
-              { label: 'Release legacy row', res: 'release_quarantine', cls: 'primary' },
-              { label: 'Discard', res: 'abandon', cls: 'danger' },
-            ];
+        const specs =
+          o.status === 'ambiguous'
+            ? [
+                { label: 'Confirm sent', res: 'confirm_sent', cls: 'primary' },
+                { label: 'Force resend', res: 'force_resend', cls: '' },
+                { label: 'Abandon', res: 'abandon', cls: 'danger' },
+              ]
+            : [
+                { label: 'Release legacy row', res: 'release_quarantine', cls: 'primary' },
+                { label: 'Discard', res: 'abandon', cls: 'danger' },
+              ];
         for (const s of specs) {
           const b = document.createElement('button');
           b.type = 'button';
           b.className = 'action-btn ' + s.cls;
           b.textContent = s.label;
-          b.addEventListener('click', () => runResolveOutbox(rec.outboxId, s.res));
+          b.addEventListener('click', () => runResolveOutbox(o.outboxId, s.res));
           actions.appendChild(b);
         }
         stageBody.appendChild(actions);
@@ -955,23 +1069,160 @@ export const APP_JS = `(function () {
       return;
     }
 
-    stageTitle.textContent = rec.title || rec.id;
-    appendMetaPair(meta, 'Phase', rec.phase);
-    appendMetaPair(meta, 'Stopped', rec.stopped ? 'yes' : 'no');
-    appendMetaPair(meta, 'Obligations', String(rec.openObligations));
-    stageBody.appendChild(meta);
+    if (rec._kind === 'session') {
+      const s = rec.data;
+      stageTitle.textContent = s.partyId;
+      appendMetaPair(meta, 'Session', s.hostSessionRef);
+      appendMetaPair(meta, 'Host', s.hostKind);
+      appendMetaPair(meta, 'Role', s.sessionRole);
+      appendMetaPair(meta, 'Lifecycle', s.lifecycle);
+      appendMetaPair(meta, 'Status', s.status);
+      appendMetaPair(meta, 'Queued', String(s.queuedDeliveries));
+      stageBody.appendChild(meta);
 
-    if (!rec.stopped) {
-      const actions = document.createElement('div');
-      actions.className = 'detail-actions';
-      const stopBtn = document.createElement('button');
-      stopBtn.type = 'button';
-      stopBtn.className = 'action-btn danger';
-      stopBtn.textContent = 'Stop item';
-      stopBtn.addEventListener('click', () => runStopItem(rec.id));
-      actions.appendChild(stopBtn);
-      stageBody.appendChild(actions);
+      const relatedDels = (latestState.deliveries || []).filter((d) => d.targetParty === s.partyId);
+      if (relatedDels.length > 0) {
+        const tbl = document.createElement('table');
+        tbl.className = 'data-table';
+        const thead = document.createElement('thead');
+        thead.innerHTML = '<tr><th>Delivery</th><th>Status</th><th>Priority</th><th>Age</th></tr>';
+        tbl.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        for (const d of relatedDels) {
+          const tr = document.createElement('tr');
+          for (const val of [d.deliveryId, d.status, d.priority, formatAge(d.createdAt)]) {
+            const td = document.createElement('td');
+            td.textContent = val;
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        tbl.appendChild(tbody);
+        stageBody.appendChild(tbl);
+      } else {
+        const note = document.createElement('p');
+        note.className = 'detail-note';
+        note.textContent = 'Idle — no pending deliveries for this seat.';
+        stageBody.appendChild(note);
+      }
+      return;
     }
+
+    if (rec._kind === 'item') {
+      const it = rec.data;
+      stageTitle.textContent = it.title || it.id;
+      appendMetaPair(meta, 'Phase', it.phase);
+      if (it.responsible) appendMetaPair(meta, 'Responsible', it.responsible);
+      appendMetaPair(meta, 'Stopped', it.stopped ? 'yes' : 'no');
+      appendMetaPair(meta, 'Obligations', String(it.openObligations));
+      appendMetaPair(meta, 'Updated', formatAge(it.updatedAt));
+      stageBody.appendChild(meta);
+
+      const itemDels = (latestState.deliveries || []).filter((d) => d.itemId === it.id);
+      if (itemDels.length > 0) {
+        const tbl = document.createElement('table');
+        tbl.className = 'data-table';
+        const thead = document.createElement('thead');
+        thead.innerHTML = '<tr><th>Seat</th><th>Status</th><th>Timeline</th><th>Age</th></tr>';
+        tbl.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        for (const d of itemDels) {
+          const tr = document.createElement('tr');
+          const td1 = document.createElement('td');
+          td1.textContent = d.targetParty;
+          const td2 = document.createElement('td');
+          td2.textContent = d.status;
+          const td3 = document.createElement('td');
+          const track = document.createElement('div');
+          track.className = 'bar-track';
+          const fill = document.createElement('div');
+          fill.className = 'bar-fill' + (d.status === 'queued' ? ' wait' : '');
+          fill.style.width = d.status === 'started' ? '68%' : d.status === 'dispatched' ? '45%' : '22%';
+          track.appendChild(fill);
+          td3.appendChild(track);
+          const td4 = document.createElement('td');
+          td4.textContent = formatAge(d.createdAt);
+          tr.appendChild(td1);
+          tr.appendChild(td2);
+          tr.appendChild(td3);
+          tr.appendChild(td4);
+          tbody.appendChild(tr);
+        }
+        tbl.appendChild(tbody);
+        stageBody.appendChild(tbl);
+      }
+
+      if (!it.stopped) {
+        const actions = document.createElement('div');
+        actions.className = 'detail-actions';
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'action-btn danger';
+        stopBtn.textContent = 'Stop item';
+        stopBtn.addEventListener('click', () => runStopItem(it.id));
+        actions.appendChild(stopBtn);
+        stageBody.appendChild(actions);
+      }
+      return;
+    }
+
+    if (rec._kind === 'ops_overview') {
+      const ops = latestState.ops || {};
+      stageTitle.textContent = 'Loops & Ops';
+      const grid = document.createElement('div');
+      grid.className = 'stat-row';
+      const metrics = [
+        ['Ledger Seq', String(latestState.seq || 0)],
+        ['Open Sessions', String(ops.openSessionsCount ?? (latestState.sessions || []).length)],
+        ['Active Items', String(ops.activeItemsCount ?? (latestState.items || []).length)],
+        ['Pending Deliveries', String(ops.pendingDeliveriesCount ?? (latestState.deliveries || []).length)],
+        ['Open Obligations', String(ops.openObligationsCount ?? 0)],
+      ];
+      for (const pair of metrics) {
+        const cell = document.createElement('div');
+        cell.className = 'stat-cell';
+        const lbl = document.createElement('div');
+        lbl.className = 'stat-label';
+        lbl.textContent = pair[0];
+        const val = document.createElement('div');
+        val.className = 'stat-val';
+        val.textContent = pair[1];
+        cell.appendChild(lbl);
+        cell.appendChild(val);
+        grid.appendChild(cell);
+      }
+      stageBody.appendChild(grid);
+
+      const tbl = document.createElement('table');
+      tbl.className = 'data-table';
+      const thead = document.createElement('thead');
+      thead.innerHTML = '<tr><th>Outbox Status</th><th>Count</th></tr>';
+      tbl.appendChild(thead);
+      const tbody = document.createElement('tbody');
+      const counts = latestState.outboxCounts || {};
+      for (const k of Object.keys(counts)) {
+        const tr = document.createElement('tr');
+        const td1 = document.createElement('td');
+        td1.textContent = k;
+        const td2 = document.createElement('td');
+        td2.textContent = String(counts[k]);
+        tr.appendChild(td1);
+        tr.appendChild(td2);
+        tbody.appendChild(tr);
+      }
+      tbl.appendChild(tbody);
+      stageBody.appendChild(tbl);
+      return;
+    }
+
+    const loop = rec.data;
+    stageTitle.textContent = loop.name || loop.loopId;
+    appendMetaPair(meta, 'Loop ID', loop.loopId);
+    appendMetaPair(meta, 'Autonomy', loop.autonomy);
+    appendMetaPair(meta, 'Hash Approved', loop.hashApproved ? 'yes' : 'no');
+    appendMetaPair(meta, 'Paused', loop.paused ? (loop.pauseReason || 'yes') : 'no');
+    appendMetaPair(meta, 'Active Items', String(loop.activeItemsCount || 0));
+    stageBody.appendChild(meta);
   }
 
   function renderAll() {
@@ -1029,7 +1280,7 @@ export const APP_JS = `(function () {
 
   for (const btn of document.querySelectorAll('.rail-tabs .icon-btn')) {
     btn.addEventListener('click', () => {
-      activeTab = btn.getAttribute('data-tab') || 'approvals';
+      activeTab = btn.getAttribute('data-tab') || 'decisions';
       for (const b of document.querySelectorAll('.rail-tabs .icon-btn')) {
         b.classList.toggle('active', b === btn);
       }
@@ -1040,18 +1291,15 @@ export const APP_JS = `(function () {
 
   island.addEventListener('click', () => {
     if (!latestState) return;
+    activeTab = 'decisions';
     const openAsk = (latestState.pendingAsks || []).find((a) => a.status === 'open');
     if (openAsk) {
-      activeTab = 'approvals';
-      selectedId = openAsk.askRef;
+      selectedId = 'ask:' + openAsk.askRef;
     } else {
       const amb = (latestState.outboxEntries || []).find(
-        (o) => o.status === 'ambiguous' || o.status === 'quarantined_legacy',
+        (o) => o.status === 'ambiguous' || o.status === 'quarantined_legacy' || o.status === 'audience_drifted',
       );
-      if (amb) {
-        activeTab = 'outbox';
-        selectedId = amb.outboxId;
-      }
+      if (amb) selectedId = 'outbox:' + amb.outboxId;
     }
     for (const b of document.querySelectorAll('.rail-tabs .icon-btn')) {
       b.classList.toggle('active', b.getAttribute('data-tab') === activeTab);

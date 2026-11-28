@@ -46,6 +46,33 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
   const tagsVal: unknown = Reflect.get(parsed, 'tags');
   const replyToVal: unknown = Reflect.get(parsed, 'replyToExternalId');
   const threadVal: unknown = Reflect.get(parsed, 'threadExternalId');
+  const replyBroadcastVal: unknown = Reflect.get(parsed, 'replyBroadcast');
+  const startCardVal: unknown = Reflect.get(parsed, 'startCard');
+  const cardToneVal: unknown = Reflect.get(parsed, 'cardTone');
+  const clearActionsVal: unknown = Reflect.get(parsed, 'clearActions');
+
+  let reactionOp: OutboundMessage['reactionOp'];
+  if (entry.reactionOpJson !== null && entry.reactionOpJson !== undefined) {
+    try {
+      const rParsed: unknown = JSON.parse(entry.reactionOpJson);
+      if (rParsed !== null && typeof rParsed === 'object') {
+        const action: unknown = Reflect.get(rParsed, 'action');
+        const emoji: unknown = Reflect.get(rParsed, 'emoji');
+        const targetMessageTs: unknown = Reflect.get(rParsed, 'targetMessageTs');
+        if (
+          (action === 'add' || action === 'remove') &&
+          typeof emoji === 'string' &&
+          emoji.length > 0 &&
+          typeof targetMessageTs === 'string' &&
+          targetMessageTs.length > 0
+        ) {
+          reactionOp = { action, emoji, targetMessageTs };
+        }
+      }
+    } catch {
+      // ignore malformed reactionOpJson
+    }
+  }
 
   const body = typeof bodyVal === 'string' ? bodyVal : entry.payloadJson;
   const tags = Array.isArray(tagsVal)
@@ -70,12 +97,28 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
         )
       : undefined;
 
+  const cardTone =
+    cardToneVal === 'amber' || cardToneVal === 'blue' || cardToneVal === 'neutral'
+      ? cardToneVal
+      : undefined;
+
   return {
     outboxId: entry.outboxId,
     kind: entry.kind,
     channelId: parsedCh.canonical,
     externalChannelId: parsedCh.externalId,
     idempotencyKey: entry.idempotencyKey,
+    ...(entry.identityMode !== undefined ? { identityMode: entry.identityMode } : {}),
+    ...(entry.upsertKey !== undefined ? { upsertKey: entry.upsertKey } : {}),
+    ...(entry.externalMessageId !== undefined
+      ? { existingExternalMessageId: entry.externalMessageId }
+      : {}),
+    ...(entry.pinInChannel === true ? { pinInChannel: true } : {}),
+    ...(replyBroadcastVal === true ? { replyBroadcast: true } : {}),
+    ...(reactionOp !== undefined ? { reactionOp } : {}),
+    ...(startCardVal === true ? { startCard: true } : {}),
+    ...(cardTone !== undefined ? { cardTone } : {}),
+    ...(clearActionsVal === true ? { clearActions: true } : {}),
     ...(typeof titleVal === 'string' ? { title: titleVal } : {}),
     ...(typeof summaryVal === 'string' ? { summary: summaryVal } : {}),
     body,
@@ -304,15 +347,97 @@ export class OutboxDispatcher {
     }
 
     try {
-      const sent = await plugin.send(msg, signal);
+      // 1. Reaction operation (`U-046`: add/remove emoji strictly via bot token!)
+      if (msg.reactionOp !== undefined) {
+        const ref = {
+          externalChannelId: msg.externalChannelId,
+          externalMessageId: msg.reactionOp.targetMessageTs,
+        };
+        if (msg.reactionOp.action === 'add') {
+          if (plugin.addReaction !== undefined) {
+            await plugin.addReaction(ref, msg.reactionOp.emoji, signal);
+          }
+        } else if (plugin.removeReaction !== undefined) {
+          await plugin.removeReaction(ref, msg.reactionOp.emoji, signal);
+        }
+        await this.client.outboxAck({
+          outboxId: entry.outboxId,
+          epoch: this.epoch,
+          externalChannelId: msg.externalChannelId,
+          externalMessageId: msg.reactionOp.targetMessageTs,
+        });
+        this.onDelivered?.(entry);
+        return;
+      }
+
+      // 2. In-place card upsert (`U-079`, `U-080`, `U-087` pinned index) when externalMessageId exists
+      let sentChannelId = msg.externalChannelId;
+      let sentMessageId: string | null = null;
+      let sentThreadId: string | undefined;
+
+      if (
+        msg.upsertKey !== undefined &&
+        msg.upsertKey !== null &&
+        msg.existingExternalMessageId !== undefined &&
+        msg.existingExternalMessageId !== null &&
+        plugin.updateMessage !== undefined
+      ) {
+        try {
+          await plugin.updateMessage(
+            {
+              externalChannelId: msg.externalChannelId,
+              externalMessageId: msg.existingExternalMessageId,
+            },
+            {
+              statusLabel: msg.title ?? 'Updated',
+              body: msg.body,
+              ...(msg.title !== undefined ? { title: msg.title } : {}),
+              ...(msg.summary !== undefined ? { summary: msg.summary } : {}),
+              ...(msg.cardTone !== undefined ? { cardTone: msg.cardTone } : {}),
+              resolved: msg.clearActions === true || (msg.actionButtons?.length ?? 0) === 0,
+              ...(msg.clearActions !== true &&
+              msg.actionButtons !== undefined &&
+              msg.actionButtons.length > 0
+                ? { actionButtons: msg.actionButtons }
+                : {}),
+            },
+            signal,
+          );
+          sentMessageId = msg.existingExternalMessageId;
+        } catch (updateErr) {
+          // U-087: If pinned/upserted message was deleted externally, recreate it via send()!
+          const msgStr = updateErr instanceof Error ? updateErr.message : String(updateErr);
+          if (msgStr.includes('message_not_found') || msgStr.includes('cant_update_message')) {
+            const recreated = await plugin.send(msg, signal);
+            sentChannelId = recreated.externalChannelId;
+            sentMessageId = recreated.externalMessageId;
+            sentThreadId = recreated.externalThreadId;
+          } else {
+            throw updateErr;
+          }
+        }
+      } else {
+        const sent = await plugin.send(msg, signal);
+        sentChannelId = sent.externalChannelId;
+        sentMessageId = sent.externalMessageId;
+        sentThreadId = sent.externalThreadId;
+      }
+
+      if (msg.pinInChannel === true && plugin.pinMessage !== undefined && sentMessageId !== null) {
+        await plugin
+          .pinMessage(
+            { externalChannelId: sentChannelId, externalMessageId: sentMessageId },
+            signal,
+          )
+          .catch(() => undefined);
+      }
+
       await this.client.outboxAck({
         outboxId: entry.outboxId,
         epoch: this.epoch,
-        externalChannelId: sent.externalChannelId,
-        externalMessageId: sent.externalMessageId,
-        ...(sent.externalThreadId !== undefined
-          ? { externalThreadId: sent.externalThreadId }
-          : {}),
+        externalChannelId: sentChannelId,
+        externalMessageId: sentMessageId,
+        ...(sentThreadId !== undefined ? { externalThreadId: sentThreadId } : {}),
       });
       this.onDelivered?.(entry);
     } catch (err) {
@@ -472,22 +597,102 @@ export class ActionCallbackRouter {
       result.cardStatusLabel !== undefined &&
       ev.platform !== 'web'
     ) {
-      const plugin = this.registry.get(ev.platform);
-      if (plugin?.updateMessage !== undefined) {
-        await plugin
-          .updateMessage(
-            {
-              externalChannelId: ev.externalChannelId,
-              externalMessageId: ev.externalMessageId,
-            },
-            {
-              statusLabel: result.cardStatusLabel,
-              body: result.summary,
-              resolved: true,
-            },
-            signal,
-          )
-          .catch(() => undefined);
+      // U-079 / U-080: Preserve 1-line summary + target channel + Beijing time, and sync ALL mirror cards!
+      let originalSummary: string | undefined;
+      let targetChannelId: string | undefined;
+      const mirrorTargets: Array<{
+        readonly platform: ChannelPlatform;
+        readonly externalChannelId: string;
+        readonly externalMessageId: string;
+      }> = [
+        {
+          platform: ev.platform,
+          externalChannelId: ev.externalChannelId,
+          externalMessageId: ev.externalMessageId,
+        },
+      ];
+
+      try {
+        const inspected = await this.client.outboxInspect({ limit: 100 });
+        const clickedRow = inspected.entries.find(
+          (e) =>
+            e.externalMessageId === ev.externalMessageId &&
+            (e.channelId === `${ev.platform}:${ev.externalChannelId}` ||
+              e.channelId?.endsWith(`:${ev.externalChannelId}`) === true),
+        );
+        if (clickedRow !== undefined) {
+          const parsedRow = parseOutboundPayload(clickedRow);
+          if (parsedRow !== null) {
+            const firstLine = (parsedRow.summary ?? parsedRow.title ?? parsedRow.body)
+              .split(/\r?\n/)[0]
+              ?.trim();
+            if (firstLine !== undefined && firstLine.length > 0) {
+              originalSummary = firstLine.slice(0, 140);
+            }
+          }
+          const matchingAsk =
+            result.askRef !== undefined
+              ? inspected.pendingAsks.find((a) => a.askRef === result.askRef)
+              : undefined;
+          if (matchingAsk?.targetChannelId !== undefined && matchingAsk.targetChannelId !== null) {
+            targetChannelId = matchingAsk.targetChannelId;
+          }
+          // Find any mirror cards sharing the same upsertKey or askRef across channels (e.g. DM + Hub)
+          const matchUpsertKey = clickedRow.upsertKey;
+          for (const sibling of inspected.entries) {
+            if (sibling.externalMessageId === null || sibling.channelId === null) continue;
+            const parsedCh = parseCanonicalChannelId(sibling.channelId);
+            if (parsedCh === null || parsedCh.platform === 'web') continue;
+            const sameKey =
+              (matchUpsertKey !== null &&
+                matchUpsertKey !== undefined &&
+                sibling.upsertKey === matchUpsertKey) ||
+              (result.askRef !== undefined &&
+                sibling.kind === 'approval_card' &&
+                sibling.payloadJson.includes(result.askRef));
+            if (!sameKey) continue;
+            if (
+              !mirrorTargets.some(
+                (t) =>
+                  t.externalChannelId === parsedCh.externalId &&
+                  t.externalMessageId === sibling.externalMessageId,
+              )
+            ) {
+              mirrorTargets.push({
+                platform: parsedCh.platform,
+                externalChannelId: parsedCh.externalId,
+                externalMessageId: sibling.externalMessageId,
+              });
+            }
+          }
+        }
+      } catch {
+        // best-effort summary/mirror lookup
+      }
+
+      const resolvedAt = Date.now();
+      for (const target of mirrorTargets) {
+        const plugin = this.registry.get(target.platform);
+        if (plugin?.updateMessage !== undefined) {
+          await plugin
+            .updateMessage(
+              {
+                externalChannelId: target.externalChannelId,
+                externalMessageId: target.externalMessageId,
+              },
+              {
+                statusLabel: result.cardStatusLabel,
+                body: result.summary,
+                ...(originalSummary !== undefined ? { summary: originalSummary } : {}),
+                ...(targetChannelId !== undefined ? { targetChannelId } : {}),
+                resolvedAt,
+                cardTone: 'blue',
+                resolved: true,
+              },
+              signal,
+            )
+            .catch(() => undefined);
+        }
       }
     }
 
