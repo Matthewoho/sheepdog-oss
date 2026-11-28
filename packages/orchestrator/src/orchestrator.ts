@@ -1,0 +1,2368 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import type { NoticeActionButtonSpec, SheepdogClient } from '@sheepdog/client';
+import {
+  type DeliveryPromptInput,
+  type DeliveryPromptSignalEntry,
+  type HostKind,
+  type HostPlugin,
+  type SessionIndex,
+  createEmptySessionIndex,
+  rebuildSessionIndexFromState,
+} from '@sheepdog/delivery';
+import { DeliveryRunner } from '@sheepdog/delivery/runner';
+import {
+  EventSchema,
+  StateSchema,
+  getDelivery,
+  getItem,
+  getParty,
+  getSignal,
+  listDeliveries,
+  listItems,
+  listObligations,
+  listSessions,
+  type Delivery,
+  type Event,
+  type Item,
+  type ItemId,
+  type Obligation,
+  type PartyId,
+  type SignalId,
+  type SignalSkeleton,
+  type State,
+} from '@sheepdog/kernel';
+import { LoopEngine } from '@sheepdog/loops';
+import { killProcessGroup, reconcileOrphanRunPids } from '@sheepdog/process-utils';
+import type { CompiledProfile } from '@sheepdog/profile';
+import { loadProfileSnapshotByDigest } from '@sheepdog/profile/loader';
+import {
+  createEmptyTriageIndex,
+  evolveTriageIndex,
+  planSignalTriage,
+  type TriageIndex,
+} from '@sheepdog/triage';
+import { computeObserveReport, type ObserveReport } from './observe.js';
+import {
+  authorizeOwnerCommandSurface,
+  isHumanTextContentType,
+  isOwnerCorrectionText,
+  parseOwnerCommandText,
+} from './owner-commands.js';
+import {
+  computePendingDeliveriesFromLedger,
+  selectSessionSlotForParty,
+} from './pending-planner.js';
+import {
+  DEFAULT_QUIET_HOURS,
+  getLocalDayKey,
+  isInQuietHours,
+  nextQuietHoursReleaseAt,
+  type QuietHoursConfig,
+} from './quiet-hours.js';
+import { OrchestratorStore } from './store.js';
+
+export interface PartyPoolConfig {
+  readonly maxSessions?: number;
+  readonly hostKind?: HostKind;
+  readonly model?: string;
+  readonly cwd?: string;
+  readonly reminder?: string;
+}
+
+export interface SheepdogOrchestratorOptions {
+  readonly dataDir: string;
+  readonly client: SheepdogClient;
+  readonly profile: CompiledProfile;
+  readonly hosts: ReadonlyMap<HostKind, HostPlugin>;
+  readonly defaultHostKind?: HostKind;
+  readonly loopsDir?: string;
+  readonly lambDir?: string;
+  readonly ownerBotDmChannelId?: string | null;
+  readonly verifiedOwnerOnlyHubIds?: readonly string[];
+  readonly alertChannelId?: string | null;
+  readonly auditCopyPartyId?: PartyId | null;
+  readonly partyConfigs?: ReadonlyMap<PartyId, PartyPoolConfig>;
+  readonly maxNewSessionsPerDay?: number;
+  /** `humanAttachMinutes = 0` by default (Spec 007 U-035). */
+  readonly humanAttachMinutes?: number;
+  readonly quietHours?: QuietHoursConfig;
+  readonly stallResumeAfterMs?: number;
+  readonly holNudgeAfterMs?: number;
+  readonly verifyAlertAfterMs?: number;
+  readonly ownerEchoTimeoutMs?: number;
+  readonly tellRateLimitMax?: number;
+  readonly tellRateLimitWindowMs?: number;
+  readonly retentionMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly watchdogIntervalMs?: number;
+  readonly secretEnv?: Readonly<Record<string, string | undefined>>;
+  readonly clock?: () => number;
+  readonly onLog?: (level: 'info' | 'warn' | 'error', event: string, detail: Record<string, unknown>) => void;
+  /** Optional crash injection hook for deterministic T1 crash-recovery falsification tests. */
+  readonly onCrashTestHook?: (stage: 'after_triage_before_plan' | 'after_command_before_apply') => void;
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
+}
+
+function ensureDir0700(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const st = statSync(dirPath);
+  if ((st.mode & 0o777) !== 0o700) {
+    chmodSync(dirPath, 0o700);
+  }
+}
+
+function getStrField(obj: Record<string, unknown>, key: string): string | undefined {
+  const v = obj[key];
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+}
+
+function getNumField(obj: Record<string, unknown>, key: string): number | undefined {
+  const v = obj[key];
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+/**
+ * Runtime scheduling & coordination engine (`sd2-orchestrator`, Spec 007 Wave 1a/1b/1c + Wave 2c):
+ * - Single-writer owner of `<dataDir>/orchestrator.db` (shared with `@sheepdog/loops`)
+ * - Talks strictly to `sd2d` via `@sheepdog/client` using least-privilege `system:orchestrator` token
+ * - Zero direct SQLite access to `ledger.db` or `outbox.db`, zero direct platform chat API calls
+ */
+export class SheepdogOrchestrator {
+  readonly store: OrchestratorStore;
+  readonly deliveryRunner: DeliveryRunner;
+  readonly loopEngine: LoopEngine | null;
+
+  private readonly dataDir: string;
+  private readonly lambDir: string;
+  private readonly client: SheepdogClient;
+  private readonly hosts: ReadonlyMap<HostKind, HostPlugin>;
+  private readonly defaultHostKind: HostKind;
+  private readonly partyConfigs: ReadonlyMap<PartyId, PartyPoolConfig>;
+  private readonly maxNewSessionsPerDay: number;
+  private readonly quietHours: QuietHoursConfig;
+  private readonly stallResumeAfterMs: number;
+  private readonly holNudgeAfterMs: number;
+  private readonly verifyAlertAfterMs: number;
+  private readonly ownerEchoTimeoutMs: number;
+  private readonly tellRateLimitMax: number;
+  private readonly tellRateLimitWindowMs: number;
+  private readonly retentionMs: number;
+  private readonly pollIntervalMs: number;
+  private readonly watchdogIntervalMs: number;
+  private readonly clock: () => number;
+  private readonly onLog?: (
+    level: 'info' | 'warn' | 'error',
+    event: string,
+    detail: Record<string, unknown>,
+  ) => void;
+  private readonly onCrashTestHook?: (
+    stage: 'after_triage_before_plan' | 'after_command_before_apply',
+  ) => void;
+
+  private profile: CompiledProfile;
+  private ownerBotDmChannelId: string | null;
+  private readonly verifiedOwnerOnlyHubIds: Set<string>;
+  private alertChannelId: string | null;
+  private auditCopyPartyId: PartyId | null;
+
+  private triageIndex: TriageIndex = createEmptyTriageIndex();
+  private sessionIndex: SessionIndex = createEmptySessionIndex();
+
+  private readonly activeDispatchSessions = new Set<string>();
+  private readonly startCardRootIds = new Set<string>();
+  private readonly activeLambPgids = new Map<string, number>();
+
+  private abortController: AbortController | null = null;
+  private eventLoopPromise: Promise<void> | null = null;
+  private watchdogTimer: NodeJS.Timeout | null = null;
+  private started = false;
+  private lastGcAt = 0;
+
+  constructor(options: SheepdogOrchestratorOptions) {
+    this.dataDir = resolve(options.dataDir);
+    this.lambDir = resolve(
+      options.lambDir ?? join(homedir(), '.cache', 'sheepdog-lambs'),
+    );
+    this.client = options.client;
+    this.profile = options.profile;
+    this.hosts = options.hosts;
+    this.defaultHostKind =
+      options.defaultHostKind ??
+      (options.hosts.keys().next().value ?? 'antigravity-desktop');
+    this.partyConfigs = options.partyConfigs ?? new Map();
+    this.maxNewSessionsPerDay = options.maxNewSessionsPerDay ?? 10;
+    this.quietHours = options.quietHours ?? DEFAULT_QUIET_HOURS;
+    this.stallResumeAfterMs = options.stallResumeAfterMs ?? 5 * 60_000;
+    this.holNudgeAfterMs = options.holNudgeAfterMs ?? 10 * 60_000;
+    this.verifyAlertAfterMs = options.verifyAlertAfterMs ?? 2 * 60_000;
+    this.ownerEchoTimeoutMs = options.ownerEchoTimeoutMs ?? 5 * 60_000;
+    this.tellRateLimitMax = options.tellRateLimitMax ?? 5;
+    this.tellRateLimitWindowMs = options.tellRateLimitWindowMs ?? 10 * 60_000;
+    this.retentionMs = options.retentionMs ?? 7 * 86_400_000;
+    this.pollIntervalMs = options.pollIntervalMs ?? 250;
+    this.watchdogIntervalMs = options.watchdogIntervalMs ?? 15_000;
+    this.clock = options.clock ?? (() => Date.now());
+    if (options.onLog !== undefined) this.onLog = options.onLog;
+    if (options.onCrashTestHook !== undefined) this.onCrashTestHook = options.onCrashTestHook;
+
+    this.ownerBotDmChannelId = options.ownerBotDmChannelId ?? null;
+    this.verifiedOwnerOnlyHubIds = new Set(options.verifiedOwnerOnlyHubIds ?? []);
+    this.alertChannelId = options.alertChannelId ?? null;
+    this.auditCopyPartyId = options.auditCopyPartyId ?? null;
+
+    this.store = new OrchestratorStore(this.dataDir);
+    this.deliveryRunner = new DeliveryRunner({
+      client: this.client,
+      dataDir: this.dataDir,
+      hosts: this.hosts,
+      clock: this.clock,
+      autoStartEventWatcher: false,
+      onHostQuarantined: (hostKind, reason) => {
+        void this.emitOwnerAlert(
+          `host-quarantine:${hostKind}:${String(this.clock())}`,
+          `Host Quarantined (${hostKind})`,
+          `Host '${hostKind}' was quarantined due to untrusted hooks or repeated protocol errors: ${reason}`,
+        );
+      },
+    });
+
+    if (options.loopsDir !== undefined && options.loopsDir.trim().length > 0) {
+      this.loopEngine = new LoopEngine({
+        loopsDir: resolve(options.loopsDir),
+        db: this.store.db,
+        ...(options.secretEnv !== undefined ? { secretEnv: options.secretEnv } : {}),
+        clock: this.clock,
+        hooks: {
+          buildSnapshot: async (_loopId, inputs) => this.buildLoopProbeSnapshot(inputs),
+          onHashDrift: async (manifest, reason) => {
+            await this.emitOwnerAlert(
+              `loop-hash:${manifest.id}:${manifest.dirSha256.slice(0, 12)}`,
+              `Loop Paused (${manifest.id})`,
+              `Loop '${manifest.id}' paused (${reason}). Verify changes and run: sd2 loop approve ${manifest.id}`,
+            );
+          },
+          onFindings: async ({ manifest, runId, autonomy, findings, fencedPayload, summary }) => {
+            await this.handleLoopFindings({
+              loopId: manifest.id,
+              targetPartyId: manifest.frontmatter.targetPartyId,
+              runId,
+              autonomy,
+              findingsCount: findings.length,
+              fencedPayload,
+              ...(summary !== undefined ? { summary } : {}),
+            });
+          },
+        },
+      });
+    } else {
+      this.loopEngine = null;
+    }
+  }
+
+  getProfile(): CompiledProfile {
+    return this.profile;
+  }
+
+  setOwnerBotDmChannelId(channelId: string | null): void {
+    this.ownerBotDmChannelId = channelId;
+    if (channelId !== null) {
+      this.store.setMeta('ownerBotDmChannelId', channelId);
+    }
+  }
+
+  registerVerifiedHubChannel(channelId: string): void {
+    this.verifiedOwnerOnlyHubIds.add(channelId);
+  }
+
+  revokeHubChannel(channelId: string): void {
+    this.verifiedOwnerOnlyHubIds.delete(channelId);
+  }
+
+  registerStartCardMessageId(externalMessageId: string): void {
+    this.startCardRootIds.add(externalMessageId);
+  }
+
+  private async fetchKernelState(): Promise<{ readonly seq: number; readonly state: State }> {
+    const res = await this.client.queryState();
+    return { seq: res.seq, state: StateSchema.parse(res.state) };
+  }
+
+  private resolveHostKindForParty(partyId: PartyId, state: State): HostKind {
+    const cfg = this.partyConfigs.get(partyId);
+    if (cfg?.hostKind !== undefined && this.hosts.has(cfg.hostKind)) {
+      return cfg.hostKind;
+    }
+    const openSession = listSessions(state).find(
+      (s) => s.partyId === partyId && s.status === 'open',
+    );
+    if (openSession !== undefined && this.hosts.has(openSession.hostKind)) {
+      return openSession.hostKind;
+    }
+    return this.defaultHostKind;
+  }
+
+  private resolveNoticeTargetChannel(preferAlert = false): string {
+    if (preferAlert && this.alertChannelId !== null) {
+      return this.alertChannelId;
+    }
+    if (this.ownerBotDmChannelId !== null) {
+      return this.ownerBotDmChannelId;
+    }
+    const firstHub = this.verifiedOwnerOnlyHubIds.values().next().value;
+    if (firstHub !== undefined) {
+      return firstHub;
+    }
+    return 'web:control';
+  }
+
+  private async emitOwnerAlert(
+    noticeId: string,
+    title: string,
+    body: string,
+    opts?: {
+      readonly channelId?: string;
+      readonly itemId?: string;
+      readonly upsertKey?: string;
+      readonly pinInChannel?: boolean;
+      readonly actions?: readonly NoticeActionButtonSpec[];
+    },
+  ): Promise<void> {
+    const channelId = opts?.channelId ?? this.resolveNoticeTargetChannel(true);
+    try {
+      await this.client.noticeSubmit({
+        mode: 'notice',
+        outboxId: noticeId,
+        channelId,
+        partyId: this.profile.data.persona.ownerPartyId,
+        title,
+        body,
+        ...(opts?.itemId !== undefined ? { itemId: opts.itemId } : {}),
+        ...(opts?.upsertKey !== undefined ? { upsertKey: opts.upsertKey } : {}),
+        ...(opts?.pinInChannel === true ? { pinInChannel: true } : {}),
+        ...(opts?.actions !== undefined ? { actions: [...opts.actions] } : {}),
+      });
+    } catch (err) {
+      this.onLog?.('warn', 'notice_submit_failed', {
+        noticeId,
+        channelId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async submitSystemCommandIdempotent(
+    id: string,
+    type: string,
+    payload: Record<string, unknown>,
+    expectedRev?: number,
+  ): Promise<boolean> {
+    const res = await this.client.submit({
+      id,
+      type,
+      actor: 'system',
+      ...(expectedRev !== undefined ? { expectedRev } : {}),
+      payload,
+    });
+    if ('outcome' in res && res.outcome === 'accepted') {
+      return true;
+    }
+    if ('outcome' in res && res.outcome === 'rejected') {
+      if (res.rejection.code === 'already_exists') {
+        return false;
+      }
+      throw new Error(
+        `Kernel rejected ${type} (${id}): ${res.rejection.code}: ${res.rejection.message}`,
+      );
+    }
+    throw new Error(`Command ${type} (${id}) returned unknown outcome`);
+  }
+
+  private async ingestInternalSignal(input: {
+    readonly source: 'internal:loop' | 'internal:tell' | 'internal:lamb' | 'internal:watch' | 'internal:audit';
+    readonly sourceId: string;
+    readonly channelId: string;
+    readonly senderRef: string;
+    readonly body: string;
+    readonly targetParty?: PartyId;
+  }): Promise<string> {
+    const signalId = `${input.source}:${input.sourceId}`;
+    const bodyHash = sha256(input.body);
+    const bodyBytes = Buffer.byteLength(input.body, 'utf8');
+    const now = this.clock();
+    const res = await this.client.signalIngest(
+      {
+        id: `orch_sig:${signalId}`,
+        type: 'signal.record',
+        actor: 'system',
+        payload: {
+          skeleton: {
+            signalId,
+            source: input.source,
+            sourceId: input.sourceId,
+            channel: { id: input.channelId, kind: 'internal' },
+            sender: { ref: input.senderRef, kind: 'system' },
+            sentAt: now,
+            refs: { mentions: input.targetParty !== undefined ? [input.targetParty] : [] },
+            contentType: 'text',
+            bodyHash,
+            bodyBytes,
+          },
+        },
+      },
+      input.body,
+    );
+    if ('outcome' in res && res.outcome === 'rejected' && res.rejection.code !== 'already_exists') {
+      throw new Error(
+        `Failed to ingest internal signal '${signalId}': ${res.rejection.code}: ${res.rejection.message}`,
+      );
+    }
+    return signalId;
+  }
+
+  /**
+   * Startup initialization & crash recovery (I-007-8):
+   * - Reconciles orphan run PIDs
+   * - Reports any interrupted `lamb_runs` back to their parent party WITHOUT respawning
+   * - Rebuilds `TriageIndex` & `SessionIndex` from committed events
+   * - Recovers any `dispatched` deliveries via `DeliveryRunner.recoverDispatchedDeliveries`
+   */
+  async initialize(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+
+    const storedOwnerDm = this.store.getMeta('ownerBotDmChannelId');
+    if (this.ownerBotDmChannelId === null && storedOwnerDm !== null) {
+      this.ownerBotDmChannelId = storedOwnerDm;
+    }
+
+    // 1. Clean up orphan run PID files left by any previous hard crash
+    await reconcileOrphanRunPids(this.dataDir, () => Promise.resolve(true));
+
+    // 2. Recover interrupted lambs (I-007-8: NEVER respawn interrupted lamb; report back to parent!)
+    const interruptedLambs = this.store.listLambRuns('running');
+    const now = this.clock();
+    for (const lamb of interruptedLambs) {
+      if (lamb.pgid !== null) {
+        await killProcessGroup(lamb.pgid, 1_000).catch(() => undefined);
+      }
+      this.store.upsertLambRun({
+        ...lamb,
+        status: 'interrupted',
+        finishedAt: now,
+        summary: 'Interrupted by orchestrator restart; not auto-respawned.',
+      });
+      await this.ingestInternalSignal({
+        source: 'internal:lamb',
+        sourceId: `interrupted:${lamb.lambId}`,
+        channelId: `internal:lamb:${lamb.parentPartyId}`,
+        senderRef: `lamb_${lamb.lambId}`,
+        targetParty: lamb.parentPartyId,
+        body: JSON.stringify({
+          kind: 'lamb_interrupted',
+          lambId: lamb.lambId,
+          parentPartyId: lamb.parentPartyId,
+          itemId: lamb.itemId,
+          taskFilePath: lamb.taskFilePath,
+          message:
+            'Lamb process was interrupted by orchestrator restart and will NOT be respawned automatically. Inspect task status before deciding whether to re-delegate.',
+        }),
+      });
+    }
+
+    // 3. Rebuild TriageIndex from committed event log
+    let rebuildAfterSeq = 0;
+    let idx = createEmptyTriageIndex();
+    while (true) {
+      const page = await this.client.readEvents(rebuildAfterSeq, 500, 0);
+      if (page.events.length === 0) break;
+      for (const row of page.events) {
+        const parsed = EventSchema.safeParse(row.event);
+        if (parsed.success) {
+          idx = evolveTriageIndex(idx, parsed.data, row.seq);
+        }
+        rebuildAfterSeq = Math.max(rebuildAfterSeq, row.seq);
+      }
+      if (page.events.length < 500) break;
+    }
+    this.triageIndex = idx;
+
+    // 4. Rebuild SessionIndex from authoritative kernel state and recover in-flight dispatched deliveries
+    const { state } = await this.fetchKernelState();
+    this.sessionIndex = rebuildSessionIndexFromState(state);
+
+    // Load latest outbox start-cards to populate startCardRootIds (U-104)
+    try {
+      const inspect = await this.client.outboxInspect({ limit: 200 });
+      for (const entry of inspect.entries) {
+        if (entry.startCard === true && entry.externalMessageId !== null) {
+          this.startCardRootIds.add(entry.externalMessageId);
+        }
+      }
+    } catch {
+      // ignore if outbox empty
+    }
+
+    await this.deliveryRunner.recoverDispatchedDeliveries((d) =>
+      this.resolveHostKindForParty(d.targetParty, state),
+    );
+  }
+
+  /**
+   * Starts the background event consumer + watchdog loops.
+   */
+  async start(externalSignal?: AbortSignal): Promise<void> {
+    await this.initialize();
+    if (this.abortController !== null) return;
+
+    const ac = new AbortController();
+    this.abortController = ac;
+    if (externalSignal !== undefined) {
+      if (externalSignal.aborted) {
+        ac.abort();
+      } else {
+        externalSignal.addEventListener('abort', () => ac.abort(), { once: true });
+      }
+    }
+
+    this.eventLoopPromise = this.runMainLoop(ac.signal);
+    this.watchdogTimer = setInterval(() => {
+      if (!ac.signal.aborted) {
+        void this.runWatchdogTick(this.clock()).catch((err: unknown) => {
+          this.onLog?.('warn', 'watchdog_tick_error', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+    }, this.watchdogIntervalMs);
+    this.watchdogTimer.unref();
+  }
+
+  /**
+   * Stage 1 of strict 3-stage shutdown (I-007-6):
+   * Stops event loop & watchdog, terminates managed CLI lamb process groups, and leaves
+   * desktop in-flight deliveries for restart `recoverDispatchedDeliveries`.
+   */
+  async stop(): Promise<void> {
+    if (this.watchdogTimer !== null) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    if (this.abortController !== null) {
+      this.abortController.abort();
+      this.abortController = null;
+    }
+    if (this.eventLoopPromise !== null) {
+      await this.eventLoopPromise.catch(() => undefined);
+      this.eventLoopPromise = null;
+    }
+    this.deliveryRunner.stopEventWatcher();
+    for (const [lambId, pgid] of this.activeLambPgids.entries()) {
+      await killProcessGroup(pgid, 1_500).catch(() => undefined);
+      this.activeLambPgids.delete(lambId);
+    }
+    this.store.close();
+  }
+
+  private async runMainLoop(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      try {
+        await this.stepOnce();
+      } catch (err) {
+        if (!signal.aborted) {
+          this.onLog?.('error', 'orchestrator_step_error', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      if (signal.aborted) break;
+      await new Promise<void>((res) => {
+        const t = setTimeout(res, this.pollIntervalMs);
+        t.unref();
+        const onAbort = (): void => {
+          clearTimeout(t);
+          res();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  }
+
+  /**
+   * Executes one deterministic pass: consume new events -> plan/dispatch ledger-folded pending deliveries.
+   * Exposed publicly for deterministic crash-recovery & T1 tests!
+   */
+  async stepOnce(): Promise<{
+    readonly eventsProcessed: number;
+    readonly deliveriesDispatched: number;
+  }> {
+    if (!this.started) {
+      await this.initialize();
+    }
+    const eventsProcessed = await this.processCommittedEventsOnce();
+    const deliveriesDispatched = await this.dispatchPendingDeliveriesOnce();
+    return { eventsProcessed, deliveriesDispatched };
+  }
+
+  async processCommittedEventsOnce(limit = 100): Promise<number> {
+    const cursor = this.store.getEventCursor();
+    const page = await this.client.readEvents(cursor, limit, 0);
+    if (page.events.length === 0) {
+      return 0;
+    }
+
+    let processed = 0;
+    for (const row of page.events) {
+      const parsed = EventSchema.safeParse(row.event);
+      if (!parsed.success) {
+        this.store.setEventCursor(row.seq, this.clock());
+        processed += 1;
+        continue;
+      }
+      const ev = parsed.data;
+      this.triageIndex = evolveTriageIndex(this.triageIndex, ev, row.seq);
+      await this.deliveryRunner.handleCommittedEvent(ev);
+      await this.handleCommittedEvent(ev);
+      // I-007-8: ONLY advance `event_cursor` AFTER every deterministic side effect commits!
+      this.store.setEventCursor(row.seq, this.clock());
+      processed += 1;
+    }
+    return processed;
+  }
+
+  private async handleCommittedEvent(ev: Event): Promise<void> {
+    if (ev.type === 'policy.applied') {
+      // I-007-9: Single authoritative profile hot-reload keyed by digest
+      const ver = ev.payload.version;
+      if (/^[0-9a-f]{64}$/i.test(ver)) {
+        const loaded = loadProfileSnapshotByDigest(this.dataDir, ver);
+        if (loaded !== null) {
+          this.profile = loaded;
+          this.store.setMeta('profileDigest', loaded.digest);
+        }
+      }
+      return;
+    }
+
+    if (ev.type === 'item.handedOff') {
+      // U-090: Announce handoff in Hub/Owner channel
+      await this.emitOwnerAlert(
+        `handoff:${ev.payload.itemId}:${ev.payload.to}:${String(ev.at)}`,
+        `Item Handed Off (${ev.payload.itemId})`,
+        `Item '${ev.payload.itemId}' handed off from ${ev.payload.from} to ${ev.payload.to}.`,
+        {
+          channelId: this.resolveNoticeTargetChannel(false),
+          itemId: ev.payload.itemId,
+        },
+      );
+      return;
+    }
+
+    if (ev.type === 'item.closed') {
+      // U-021: Auto-close `oneshot` sessions bound to this item's responsible party if no other open items remain
+      const { state } = await this.fetchKernelState();
+      const closedItem = getItem(state, ev.payload.itemId);
+      if (closedItem !== undefined) {
+        this.store.resolveOwnerEchoesForItem(closedItem.id, this.clock());
+        const remainingForParty = listItems(state).some(
+          (it) => it.status === 'open' && it.responsible === closedItem.responsible,
+        );
+        if (!remainingForParty) {
+          for (const sess of listSessions(state)) {
+            if (
+              sess.partyId === closedItem.responsible &&
+              sess.lifecycle === 'oneshot' &&
+              sess.status === 'open'
+            ) {
+              await this.submitSystemCommandIdempotent(
+                `auto_close_oneshot:${sess.hostSessionRef}:${closedItem.id}`,
+                'session.close',
+                {
+                  hostSessionRef: sess.hostSessionRef,
+                  reason: `oneshot_item_closed:${closedItem.id}`,
+                },
+              );
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (ev.type === 'delivery.reported') {
+      const { state } = await this.fetchKernelState();
+      const del = getDelivery(state, ev.payload.deliveryId);
+      if (del?.itemId !== undefined) {
+        this.store.resolveOwnerEchoesForItem(del.itemId, this.clock());
+      }
+      return;
+    }
+
+    if (ev.type === 'intent.judged') {
+      // U-129: Bus running dangerous command -> alert owner + carbon-copy audit party!
+      const p = ev.payload;
+      const intent = p.intent;
+      if (intent === undefined) return;
+      const tagNames = intent.tags.map((t) => t.tag);
+      const isDangerous =
+        p.decision !== 'allow' ||
+        tagNames.includes('destructive') ||
+        tagNames.includes('prod_write') ||
+        tagNames.includes('owner_credential');
+      if (
+        intent.actor === this.profile.data.persona.triagePartyId &&
+        intent.kind === 'do' &&
+        isDangerous
+      ) {
+        const resRef = intent.resource?.ref ?? 'n/a';
+        await this.emitOwnerAlert(
+          `bus-danger:${p.intentId}`,
+          `Triage Bus Dangerous Command Audit`,
+          `Triage bus (${intent.actor}) attempted '${intent.kind}' tags=[${tagNames.join(',')}] decision=${p.decision} resource=${resRef}`,
+        );
+        if (this.auditCopyPartyId !== null && this.auditCopyPartyId !== intent.actor) {
+          await this.ingestInternalSignal({
+            source: 'internal:audit',
+            sourceId: `bus-danger:${p.intentId}`,
+            channelId: `internal:audit:${this.auditCopyPartyId}`,
+            senderRef: 'orchestrator',
+            targetParty: this.auditCopyPartyId,
+            body: `Audit alert: triage bus (${intent.actor}) attempted tags=[${tagNames.join(',')}] decision=${p.decision} resource=${resRef}`,
+          });
+        }
+      }
+      return;
+    }
+
+    if (ev.type === 'signal.recorded') {
+      await this.handleSignalEvent(ev.payload.skeleton, 1, false);
+      return;
+    }
+
+    if (ev.type === 'signal.revised' || ev.type === 'signal.redacted') {
+      const { state } = await this.fetchKernelState();
+      const sigId = ev.payload.signalId;
+      const sigState = getSignal(state, sigId);
+      const facts = this.triageIndex.signals.get(sigId);
+      if (sigState !== undefined && facts !== undefined) {
+        const skeleton: SignalSkeleton = {
+          signalId: sigId,
+          source: facts.source,
+          sourceId: facts.sourceId,
+          channel: facts.channel,
+          sender: facts.sender,
+          sentAt: facts.sentAt,
+          refs: facts.refs,
+          contentType: facts.contentType,
+          bodyHash: sigState.bodyHash,
+          bodyBytes: 0,
+        };
+        await this.handleSignalEvent(skeleton, sigState.rev, sigState.redacted);
+      }
+    }
+  }
+
+  private async fetchSignalBodySafe(signalId: SignalId): Promise<string | null> {
+    try {
+      const res = await this.client.signalBody(signalId);
+      return res.body;
+    } catch {
+      return null;
+    }
+  }
+
+  private async handleSignalEvent(
+    skeleton: SignalSkeleton,
+    signalRev: number,
+    isRedacted: boolean,
+  ): Promise<void> {
+    const body = isRedacted ? null : await this.fetchSignalBodySafe(skeleton.signalId);
+
+    // 1. Control plane commands (`internal:control` submitted via `control.submit`)
+    if (skeleton.source === 'internal:control') {
+      await this.handleControlSignal(skeleton.signalId, body);
+      return;
+    }
+
+    // 2. Internal signals (`internal:loop|tell|lamb|watch|audit`) routed directly to target party (U-007)
+    if (
+      skeleton.source === 'internal:loop' ||
+      skeleton.source === 'internal:tell' ||
+      skeleton.source === 'internal:lamb' ||
+      skeleton.source === 'internal:watch' ||
+      skeleton.source === 'internal:audit'
+    ) {
+      await this.routeInternalSignal(skeleton, body);
+      return;
+    }
+
+    // 3. Interactive button clicks (`contentType === 'click'`, U-003 / U-107)
+    if (skeleton.contentType === 'click') {
+      await this.handleClickSignal(skeleton, body);
+      return;
+    }
+
+    // 4. External / Web human & bot messages
+    const { state } = await this.fetchKernelState();
+    const ownerPartyId = this.profile.data.persona.ownerPartyId;
+    const senderParty =
+      skeleton.source === 'web' && skeleton.sender.ref === ownerPartyId
+        ? ownerPartyId
+        : this.profile.partyBySenderKey.get(`${skeleton.source}\0${skeleton.sender.ref}`)?.id;
+
+    // 4a. Check owner commands strictly gated by I-007-3 surface rules!
+    const parsedCmd = parseOwnerCommandText(body);
+    if (parsedCmd !== null && senderParty === ownerPartyId) {
+      const rootRef = skeleton.refs.thread ?? skeleton.refs.root ?? skeleton.refs.replyTo;
+      const isStartCardThread =
+        rootRef !== undefined && this.startCardRootIds.has(rootRef);
+      const auth = authorizeOwnerCommandSurface(parsedCmd, {
+        senderPartyId: senderParty,
+        ownerPartyId,
+        contentType: skeleton.contentType,
+        channelId: skeleton.channel.id,
+        ownerBotDmChannelId: this.ownerBotDmChannelId,
+        verifiedOwnerOnlyHubIds: this.verifiedOwnerOnlyHubIds,
+        isStartCardThread,
+      });
+      if (auth.authorized) {
+        this.onCrashTestHook?.('after_command_before_apply');
+        await this.executeOwnerCommand(skeleton, signalRev, parsedCmd, state);
+        return;
+      }
+    }
+
+    // 4b. Owner context handling in colleague DM (`dmPeer === 'other'`) or group (`U-006`, `U-082`, `U-084`)
+    if (
+      senderParty === ownerPartyId &&
+      isHumanTextContentType(skeleton.contentType) &&
+      skeleton.channel.id !== this.ownerBotDmChannelId
+    ) {
+      await this.handleOwnerContextSignal(skeleton, body, state);
+      if (skeleton.channel.kind === 'dm' && skeleton.channel.dmPeer === 'other') {
+        // Record triage handled as owner_context — NEVER execute commands or auto_reply!
+        await this.submitSystemCommandIdempotent(
+          `tri:${skeleton.signalId}:${String(signalRev)}`,
+          'signal.triage',
+          {
+            signalId: skeleton.signalId,
+            signalRev,
+            profileVersion: this.profile.version,
+            disposition: 'handled',
+            action: 'owner_context',
+            ruleId: 'builtin:owner_context',
+            items: [],
+            facts: { tickets: [], guards: [] },
+          },
+        );
+        return;
+      }
+    }
+
+    // 4c. Deterministic signal triage planner covering ALL 10 TriagePlan['kind'] branches
+    const plan = planSignalTriage({
+      state,
+      index: this.triageIndex,
+      signal: skeleton,
+      signalRev,
+      signalRedacted: isRedacted,
+      body,
+      profile: this.profile,
+      now: this.clock(),
+    });
+
+    if (plan.kind === 'already_triaged') {
+      return;
+    }
+
+    // Enforce I-007-3 even if profile.routing.ownerCommands matched in an unauthorized channel!
+    if (plan.kind === 'command') {
+      const cmdFromPlan = parseOwnerCommandText(body);
+      const rootRef = skeleton.refs.thread ?? skeleton.refs.root ?? skeleton.refs.replyTo;
+      const isStartCardThread =
+        rootRef !== undefined && this.startCardRootIds.has(rootRef);
+      const auth =
+        cmdFromPlan !== null
+          ? authorizeOwnerCommandSurface(cmdFromPlan, {
+              senderPartyId: senderParty,
+              ownerPartyId,
+              contentType: skeleton.contentType,
+              channelId: skeleton.channel.id,
+              ownerBotDmChannelId: this.ownerBotDmChannelId,
+              verifiedOwnerOnlyHubIds: this.verifiedOwnerOnlyHubIds,
+              isStartCardThread,
+            })
+          : { authorized: false, reason: 'unrecognized_command' };
+      if (!auth.authorized) {
+        // Unauthorized channel surface (e.g. public group or colleague DM) -> record ignored/handled without running command!
+        await this.submitSystemCommandIdempotent(
+          `tri:${skeleton.signalId}:${String(signalRev)}`,
+          'signal.triage',
+          {
+            signalId: skeleton.signalId,
+            signalRev,
+            profileVersion: this.profile.version,
+            disposition: 'ignored',
+            action: 'unauthorized_command_surface',
+            ruleId: 'builtin:owner_command_surface_guard',
+            items: [],
+            facts: plan.facts,
+          },
+        );
+        return;
+      }
+      if (cmdFromPlan !== null) {
+        this.onCrashTestHook?.('after_command_before_apply');
+        await this.executeOwnerCommand(skeleton, signalRev, cmdFromPlan, state);
+        return;
+      }
+    }
+
+    // U-131: auto_reply strictly restricted to dmPeer === 'self_bot' && sender !== owner
+    if (plan.kind === 'auto_reply') {
+      if (
+        skeleton.channel.kind === 'dm' &&
+        skeleton.channel.dmPeer === 'self_bot' &&
+        senderParty !== ownerPartyId
+      ) {
+        await this.client.noticeSubmit({
+          mode: 'auto_reply',
+          outboxId: `autoreply:${skeleton.signalId}`,
+          signalId: skeleton.signalId,
+          ruleId: plan.ruleId,
+        });
+      }
+      for (const cmd of plan.commands) {
+        await this.submitSystemCommandIdempotent(cmd.id, cmd.type, cmd.payload, cmd.expectedRev);
+      }
+      return;
+    }
+
+    // Submit deterministic triage commands (item.open, item.attachSignal, obligation.create, signal.triage)
+    for (const cmd of plan.commands) {
+      await this.submitSystemCommandIdempotent(cmd.id, cmd.type, cmd.payload, cmd.expectedRev);
+    }
+
+    // For `delivered` kind (channel-bound direct delivery without item), open/attach item deterministically
+    if (plan.kind === 'delivered' && plan.deliverToPartyId !== undefined) {
+      const directItemId = `sig_item:${skeleton.signalId}`;
+      await this.submitSystemCommandIdempotent(
+        `orch_open_del:${skeleton.signalId}`,
+        'item.open',
+        {
+          itemId: directItemId,
+          title: (body ?? skeleton.signalId).slice(0, 80),
+          responsible: plan.deliverToPartyId,
+          signals: [skeleton.signalId],
+        },
+      );
+    }
+
+    // Track owner echoes for 5-minute bring-back (`U-058`/`U-106`)
+    if (
+      senderParty === ownerPartyId &&
+      skeleton.channel.id === this.ownerBotDmChannelId &&
+      plan.attachedItems.length > 0
+    ) {
+      const primaryItem = plan.attachedItems[0];
+      if (primaryItem !== undefined) {
+        const fresh = await this.fetchKernelState();
+        const item = getItem(fresh.state, primaryItem);
+        if (item !== undefined) {
+          this.store.recordOwnerEcho({
+            echoId: `echo:${skeleton.signalId}`,
+            signalId: skeleton.signalId,
+            itemId: item.id,
+            targetParty: item.responsible,
+            channelId: skeleton.channel.id,
+            createdAt: this.clock(),
+          });
+        }
+      }
+    }
+
+    // U-046: Add `:eyes:` reaction via xoxb- when an inbound Slack message is attached to an item
+    if (
+      skeleton.source === 'slack' &&
+      (plan.kind === 'opened' || plan.kind === 'coalesced' || plan.kind === 'held' || plan.kind === 'delivered')
+    ) {
+      try {
+        await this.client.noticeSubmit({
+          mode: 'reaction',
+          outboxId: `react:eyes:${skeleton.signalId}`,
+          signalId: skeleton.signalId,
+          action: 'add',
+          emoji: 'eyes',
+        });
+      } catch {
+        // Bot may not be in channel (documented U-046 partial degradation)
+      }
+    }
+
+    // Optional crash-test injection point right after triage commits & before delivery planning!
+    this.onCrashTestHook?.('after_triage_before_plan');
+  }
+
+  private async handleOwnerContextSignal(
+    skeleton: SignalSkeleton,
+    body: string | null,
+    state: State,
+  ): Promise<void> {
+    const ownerPartyId = this.profile.data.persona.ownerPartyId;
+    const now = this.clock();
+
+    // 1. U-082: 10-minute owner correction window -> system disputes inferred claim with evidenceSignalId!
+    if (isOwnerCorrectionText(body)) {
+      for (const ob of listObligations(state)) {
+        if (
+          ob.debtor === ownerPartyId &&
+          ob.status === 'claimed' &&
+          ob.claimSource === 'inferred' &&
+          ob.claimedAt !== undefined &&
+          now - ob.claimedAt <= 600_000
+        ) {
+          await this.submitSystemCommandIdempotent(
+            `dispute_inferred:${ob.id}:${skeleton.signalId}`,
+            'obligation.dispute',
+            {
+              obligationId: ob.id,
+              reason: `owner_correction_within_10m:${skeleton.signalId}`,
+              evidenceSignalId: skeleton.signalId,
+            },
+          );
+        }
+      }
+      return;
+    }
+
+    // 2. U-084: Owner replied elsewhere -> mark open owner decision obligation as `inferred` claim so creditor session verifies!
+    const channelItems = new Set<string>();
+    for (const item of listItems(state)) {
+      if (item.status !== 'open') continue;
+      for (const sId of item.signals) {
+        const s = getSignal(state, sId);
+        if (s?.channel?.id === skeleton.channel.id) {
+          channelItems.add(item.id);
+          break;
+        }
+      }
+    }
+    for (const ob of listObligations(state)) {
+      if (
+        ob.status === 'open' &&
+        ob.debtor === ownerPartyId &&
+        channelItems.has(ob.itemId)
+      ) {
+        await this.submitSystemCommandIdempotent(
+          `claim_inferred:${ob.id}:${skeleton.signalId}`,
+          'obligation.claim',
+          {
+            obligationId: ob.id,
+            source: 'inferred',
+            note: `owner_context in ${skeleton.channel.id} (${skeleton.signalId})`,
+          },
+        );
+      }
+    }
+  }
+
+  private async executeOwnerCommand(
+    skeleton: SignalSkeleton,
+    signalRev: number,
+    cmd: NonNullable<ReturnType<typeof parseOwnerCommandText>>,
+    state: State,
+  ): Promise<void> {
+    const replyCh = skeleton.channel.id === 'web:control'
+      ? 'web:control'
+      : this.resolveNoticeTargetChannel(false);
+
+    if (cmd.kind === 'todo') {
+      const openObs = listObligations(state).filter(
+        (o) => o.status !== 'closed' && o.debtor === this.profile.data.persona.ownerPartyId,
+      );
+      const lines =
+        openObs.length === 0
+          ? ['当前没有待你拍板或处理的事项。']
+          : openObs.map((o) => `- [${o.itemId}] ${o.owes} (${o.status}, creditor=${o.creditor})`);
+      await this.emitOwnerAlert(
+        `cmd_todo:${skeleton.signalId}`,
+        '待办清单',
+        lines.join('\n'),
+        { channelId: replyCh },
+      );
+    } else if (cmd.kind === 'board') {
+      const duty = await this.client.queryDuty();
+      const lines = [
+        `活跃会话: ${String(duty.sessions.length)} | 在办事项: ${String(duty.activeItems.length)}`,
+        ...duty.activeItems.slice(0, 15).map((i) => `- [${i.itemId}] ${i.title} (${i.responsible}${i.stopped ? ' STOPPED' : ''})`),
+      ];
+      await this.emitOwnerAlert(
+        `cmd_board:${skeleton.signalId}`,
+        '羊群看板',
+        lines.join('\n'),
+        { channelId: replyCh },
+      );
+    } else if (cmd.kind === 'loops') {
+      const summaries = this.loopEngine?.listSummaries() ?? [];
+      const lines =
+        summaries.length === 0
+          ? ['未配置业务循环。']
+          : summaries.map(
+              (s) =>
+                `- ${s.manifest.id}: autonomy=${s.state.autonomy} paused=${String(s.state.paused)} approved=${String(s.hashApproved)} activeItems=${String(s.activeItemsCount)}`,
+            );
+      await this.emitOwnerAlert(
+        `cmd_loops:${skeleton.signalId}`,
+        '业务循环状态',
+        lines.join('\n'),
+        { channelId: replyCh },
+      );
+    } else if (cmd.kind === 'stop') {
+      const targetItemId = cmd.targetItemId ?? this.findMostRecentOpenItemForChannel(skeleton, state);
+      if (targetItemId !== undefined) {
+        await this.submitSystemCommandIdempotent(
+          `cmd_stop:${skeleton.signalId}:${targetItemId}`,
+          'item.stop',
+          { itemId: targetItemId, reasonCode: 'owner_stop' },
+        );
+        await this.deliveryRunner.cancelRunsForItem(targetItemId, true);
+        await this.emitOwnerAlert(
+          `cmd_stop_ack:${skeleton.signalId}`,
+          `已叫停 ${targetItemId}`,
+          `事项 ${targetItemId} 已叫停并中止在途投递。`,
+          { channelId: replyCh, itemId: targetItemId },
+        );
+      }
+    } else if (cmd.kind === 'done') {
+      const targetItemId = cmd.targetItemId ?? this.findMostRecentOpenItemForChannel(skeleton, state);
+      if (targetItemId !== undefined) {
+        const item = getItem(state, targetItemId);
+        if (item !== undefined && item.status === 'open') {
+          for (const ob of listObligations(state)) {
+            if (ob.itemId === targetItemId && ob.status !== 'closed') {
+              await this.submitSystemCommandIdempotent(
+                `cmd_done_drop:${skeleton.signalId}:${ob.id}`,
+                'obligation.drop',
+                { obligationId: ob.id, reason: 'owner_command_done' },
+              );
+            }
+          }
+          await this.submitSystemCommandIdempotent(
+            `cmd_done_close:${skeleton.signalId}:${targetItemId}`,
+            'item.close',
+            { itemId: targetItemId, resolution: 'completed' },
+          );
+          await this.emitOwnerAlert(
+            `cmd_done_ack:${skeleton.signalId}`,
+            `已结案 ${targetItemId}`,
+            `事项 ${targetItemId} 已按你的指令关闭。`,
+            { channelId: replyCh, itemId: targetItemId },
+          );
+        }
+      }
+    } else if (cmd.kind === 'move_out_of_hub' || cmd.kind === 'move_into_hub') {
+      const targetItemId = cmd.targetItemId ?? this.findMostRecentOpenItemForChannel(skeleton, state);
+      if (targetItemId !== undefined) {
+        await this.emitOwnerAlert(
+          `cmd_hub_move:${skeleton.signalId}`,
+          cmd.kind === 'move_out_of_hub' ? `已移出聚合台 (${targetItemId})` : `已放入聚合台 (${targetItemId})`,
+          `已记录事项 ${targetItemId} 的展示归属变更（${cmd.kind}）。`,
+          { channelId: replyCh, itemId: targetItemId },
+        );
+      }
+    }
+
+    await this.submitSystemCommandIdempotent(
+      `tri:${skeleton.signalId}:${String(signalRev)}`,
+      'signal.triage',
+      {
+        signalId: skeleton.signalId,
+        signalRev,
+        profileVersion: this.profile.version,
+        disposition: 'handled',
+        action: `owner_cmd:${cmd.kind}`,
+        ruleId: `builtin:owner_cmd_${cmd.kind}`,
+        items: [],
+        facts: { tickets: [], guards: [] },
+      },
+    );
+  }
+
+  private findMostRecentOpenItemForChannel(
+    skeleton: SignalSkeleton,
+    state: State,
+  ): ItemId | undefined {
+    const threadRef = skeleton.refs.thread ?? skeleton.refs.root;
+    if (threadRef !== undefined) {
+      const tItems = this.triageIndex.itemsByThread.get(
+        `${skeleton.source}\0${skeleton.channel.id}\0${threadRef}`,
+      );
+      if (tItems !== undefined) {
+        for (const id of tItems) {
+          if (getItem(state, id)?.status === 'open') return id;
+        }
+      }
+    }
+    const open = listItems(state)
+      .filter((i) => i.status === 'open')
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+    return open[0]?.id;
+  }
+
+  private async handleClickSignal(skeleton: SignalSkeleton, body: string | null): Promise<void> {
+    if (body === null) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return;
+    }
+    if (parsed === null || typeof parsed !== 'object') return;
+    const actionKind: unknown = Reflect.get(parsed, 'actionKind');
+    const targetKind: unknown = Reflect.get(parsed, 'targetKind');
+    const targetRef: unknown = Reflect.get(parsed, 'targetRef');
+    const itemId: unknown = Reflect.get(parsed, 'itemId');
+
+    // U-107: Loop shadow card button feedback (`loop_promote` / `loop_pause`)
+    if (
+      this.loopEngine !== null &&
+      targetKind === 'loop' &&
+      typeof targetRef === 'string' &&
+      (actionKind === 'loop_promote' || actionKind === 'loop_pause')
+    ) {
+      const [loopId, runId] = targetRef.split(':');
+      if (loopId !== undefined && loopId.length > 0) {
+        const now = this.clock();
+        if (actionKind === 'loop_promote') {
+          this.loopEngine.setAutonomy(loopId, 'supervised');
+          if (runId !== undefined) this.loopEngine.store.recordRunFeedback(runId, 'promote');
+          this.loopEngine.store.upsertMemory(
+            loopId,
+            `feedback:${String(now)}`,
+            'Owner promoted loop from shadow preview card.',
+            'feedback',
+            now,
+          );
+        } else {
+          this.loopEngine.pauseLoop(loopId);
+          if (runId !== undefined) this.loopEngine.store.recordRunFeedback(runId, 'pause');
+          this.loopEngine.store.upsertMemory(
+            loopId,
+            `feedback:${String(now)}`,
+            'Owner paused loop from preview card.',
+            'feedback',
+            now,
+          );
+        }
+      }
+      return;
+    }
+
+    // Attach click signal to its Item so the responsible session wakes immediately (U-003 / U-078)
+    if (typeof itemId === 'string' && itemId.length > 0) {
+      const { state } = await this.fetchKernelState();
+      const item = getItem(state, itemId);
+      if (item !== undefined && item.status === 'open' && !item.signals.includes(skeleton.signalId)) {
+        await this.submitSystemCommandIdempotent(
+          `click_att:${skeleton.signalId}:${itemId}`,
+          'item.attachSignal',
+          { itemId, signal: skeleton.signalId },
+        );
+      }
+    }
+  }
+
+  private async routeInternalSignal(skeleton: SignalSkeleton, body: string | null): Promise<void> {
+    const { state } = await this.fetchKernelState();
+    const targetParty = skeleton.refs.mentions[0] ?? this.profile.data.persona.triagePartyId;
+    if (getParty(state, targetParty) === undefined) {
+      return;
+    }
+    const itemId = `sig_item:${skeleton.signalId}`;
+    if (getItem(state, itemId) === undefined) {
+      await this.submitSystemCommandIdempotent(
+        `int_open:${skeleton.signalId}`,
+        'item.open',
+        {
+          itemId,
+          title: `[${skeleton.source}] ${(body ?? skeleton.signalId).replace(/\s+/g, ' ').slice(0, 72)}`,
+          responsible: targetParty,
+          signals: [skeleton.signalId],
+        },
+      );
+    }
+  }
+
+  private async handleControlSignal(signalId: SignalId, rawBody: string | null): Promise<void> {
+    if (this.store.hasAppliedControl(signalId)) {
+      return;
+    }
+    if (rawBody === null) {
+      this.store.markControlApplied(signalId, 'empty_body', this.clock());
+      return;
+    }
+    let envelope: unknown;
+    try {
+      envelope = JSON.parse(rawBody);
+    } catch {
+      this.store.markControlApplied(signalId, 'invalid_json', this.clock());
+      return;
+    }
+    if (envelope === null || typeof envelope !== 'object') {
+      this.store.markControlApplied(signalId, 'non_object', this.clock());
+      return;
+    }
+
+    const kindVal: unknown = Reflect.get(envelope, 'kind');
+    const actorPartyVal: unknown = Reflect.get(envelope, 'actorPartyId');
+    const sessionIdVal: unknown = Reflect.get(envelope, 'sessionId');
+    const payloadVal: unknown = Reflect.get(envelope, 'payload');
+    const payload: Record<string, unknown> =
+      payloadVal !== null && typeof payloadVal === 'object' && !Array.isArray(payloadVal)
+        ? Object.fromEntries(Object.entries(payloadVal))
+        : {};
+    const actorPartyId = typeof actorPartyVal === 'string' ? actorPartyVal : 'system';
+    const sessionId = typeof sessionIdVal === 'string' ? sessionIdVal : undefined;
+
+    let outcome = 'ok';
+    const now = this.clock();
+
+    switch (kindVal) {
+      case 'item_stop': {
+        const itemId = getStrField(payload, 'itemId');
+        if (itemId !== undefined) {
+          await this.submitSystemCommandIdempotent(
+            `ctrl_stop:${signalId}`,
+            'item.stop',
+            {
+              itemId,
+              reasonCode: getStrField(payload, 'reasonCode') ?? 'owner_stop',
+            },
+          );
+          await this.deliveryRunner.cancelRunsForItem(itemId, true);
+        }
+        break;
+      }
+
+      case 'redeliver': {
+        const deliveryId = getStrField(payload, 'deliveryId');
+        if (deliveryId !== undefined) {
+          const { state } = await this.fetchKernelState();
+          const del = getDelivery(state, deliveryId);
+          if (del !== undefined) {
+            const newId = `redel:${deliveryId}:${signalId.slice(-8)}`;
+            await this.submitSystemCommandIdempotent(`ctrl_redel:${signalId}`, 'delivery.plan', {
+              deliveryId: newId,
+              targetParty: del.targetParty,
+              ...(del.itemId !== undefined ? { itemId: del.itemId } : {}),
+              obligationIds: [...del.obligationIds],
+              signalIds: [...del.signalIds],
+              priority: 'owner_urgent',
+              receiptRequired: del.receiptRequired,
+            });
+          }
+        }
+        break;
+      }
+
+      case 'session_reset':
+      case 'close_session': {
+        const partyId = getStrField(payload, 'partyId');
+        const targetSess = getStrField(payload, 'hostSessionRef');
+        const { state } = await this.fetchKernelState();
+        for (const sess of listSessions(state)) {
+          if (
+            sess.status === 'open' &&
+            ((targetSess !== undefined && sess.hostSessionRef === targetSess) ||
+              (partyId !== undefined && sess.partyId === partyId))
+          ) {
+            await this.submitSystemCommandIdempotent(
+              `ctrl_close_sess:${signalId}:${sess.hostSessionRef}`,
+              'session.close',
+              { hostSessionRef: sess.hostSessionRef, reason: String(kindVal) },
+            );
+          }
+        }
+        break;
+      }
+
+      case 'retire': {
+        const partyId = getStrField(payload, 'partyId');
+        if (partyId !== undefined) {
+          const { state } = await this.fetchKernelState();
+          for (const sess of listSessions(state)) {
+            if (sess.partyId === partyId && sess.status === 'open') {
+              await this.submitSystemCommandIdempotent(
+                `ctrl_retire_sess:${signalId}:${sess.hostSessionRef}`,
+                'session.close',
+                { hostSessionRef: sess.hostSessionRef, reason: 'retired' },
+              );
+            }
+          }
+        }
+        break;
+      }
+
+      case 'inbox_clear': {
+        const { state } = await this.fetchKernelState();
+        const inbox = getItem(state, 'triage:inbox');
+        if (inbox !== undefined && inbox.status === 'open') {
+          if (inbox.pinned) {
+            await this.submitSystemCommandIdempotent(
+              `ctrl_unpin_inbox:${signalId}`,
+              'item.unpin',
+              { itemId: 'triage:inbox' },
+            );
+          }
+          for (const ob of listObligations(state)) {
+            if (ob.itemId === 'triage:inbox' && ob.status !== 'closed') {
+              await this.submitSystemCommandIdempotent(
+                `ctrl_drop_inbox_ob:${signalId}:${ob.id}`,
+                'obligation.drop',
+                { obligationId: ob.id, reason: 'inbox_clear' },
+              );
+            }
+          }
+          await this.submitSystemCommandIdempotent(
+            `ctrl_close_inbox:${signalId}`,
+            'item.close',
+            { itemId: 'triage:inbox', resolution: 'cleared' },
+          );
+        }
+        break;
+      }
+
+      case 'forward': {
+        const targetParty = getStrField(payload, 'targetParty');
+        const origSigId = getStrField(payload, 'signalId');
+        const note = getStrField(payload, 'note') ?? '';
+        const ownerVerified = payload.ownerVerified === true;
+        if (targetParty !== undefined && origSigId !== undefined) {
+          const origBody = await this.fetchSignalBodySafe(origSigId);
+          await this.ingestInternalSignal({
+            source: 'internal:tell',
+            sourceId: `fwd:${signalId}`,
+            channelId: `internal:forward:${targetParty}`,
+            senderRef: actorPartyId,
+            targetParty,
+            body: JSON.stringify({
+              kind: 'forward',
+              fromParty: actorPartyId,
+              originalSignalId: origSigId,
+              ownerVerified,
+              note,
+              originalBody: origBody,
+            }),
+          });
+        }
+        break;
+      }
+
+      case 'tell': {
+        const targetParty = getStrField(payload, 'targetParty');
+        const message = getStrField(payload, 'message');
+        if (targetParty !== undefined && message !== undefined) {
+          // Ledger-folded rate limit per (fromParty -> targetParty) (`U-110`)
+          const recentCount = this.countRecentTells(actorPartyId, targetParty, now);
+          if (recentCount >= this.tellRateLimitMax) {
+            outcome = 'rate_limited';
+            break;
+          }
+          await this.ingestInternalSignal({
+            source: 'internal:tell',
+            sourceId: `tell:${actorPartyId}:${targetParty}:${signalId}`,
+            channelId: `internal:tell:${targetParty}`,
+            senderRef: actorPartyId,
+            targetParty,
+            body: `[tell from ${actorPartyId}] ${message}`,
+          });
+        }
+        break;
+      }
+
+      case 'new_session': {
+        const partyId = getStrField(payload, 'partyId');
+        const hostSessionRef = getStrField(payload, 'hostSessionRef') ?? `dyn:${partyId ?? 'seat'}:${signalId.slice(-8)}`;
+        const lifecycle = payload.lifecycle === 'oneshot' ? 'oneshot' : 'standing';
+        const model = getStrField(payload, 'model');
+        const reminder = getStrField(payload, 'reminder');
+        const dayKey = getLocalDayKey(now, this.quietHours.timezone);
+        if (this.store.getDailySessionCount(dayKey) >= this.maxNewSessionsPerDay) {
+          outcome = 'daily_quota_exceeded';
+          break;
+        }
+        if (partyId !== undefined) {
+          const { state } = await this.fetchKernelState();
+          if (getParty(state, partyId) === undefined) {
+            await this.submitSystemCommandIdempotent(
+              `ctrl_reg_party:${signalId}`,
+              'party.register',
+              { partyId, kind: 'seat', roles: [] },
+            );
+          }
+          await this.submitSystemCommandIdempotent(
+            `ctrl_bind_sess:${signalId}`,
+            'session.bind',
+            {
+              hostSessionRef,
+              partyId,
+              hostKind: this.defaultHostKind,
+              lifecycle,
+              ...(model !== undefined ? { model } : {}),
+              ...(reminder !== undefined ? { reminder } : {}),
+            },
+          );
+          this.store.incrementDailySessionCount(dayKey);
+        }
+        break;
+      }
+
+      case 'lamb_prepare':
+      case 'lamb_spawn': {
+        const lambId = getStrField(payload, 'lambId') ?? randomUUID().slice(0, 12);
+        const taskMarkdown = getStrField(payload, 'taskMarkdown') ?? getStrField(payload, 'task') ?? '';
+        const itemId = getStrField(payload, 'itemId') ?? null;
+        await this.prepareAndRegisterLamb({
+          lambId,
+          parentPartyId: actorPartyId,
+          parentSessionId: sessionId ?? null,
+          itemId,
+          taskMarkdown,
+          spawnNow: kindVal === 'lamb_spawn',
+        });
+        break;
+      }
+
+      case 'lamb_cancel': {
+        const lambId = getStrField(payload, 'lambId');
+        if (lambId !== undefined) {
+          const pgid = this.activeLambPgids.get(lambId);
+          if (pgid !== undefined) {
+            await killProcessGroup(pgid, 1_500).catch(() => undefined);
+            this.activeLambPgids.delete(lambId);
+          }
+          const existing = this.store.getLambRun(lambId);
+          if (existing !== undefined) {
+            this.store.upsertLambRun({
+              ...existing,
+              status: 'cancelled',
+              finishedAt: now,
+              summary: 'Cancelled by parent session',
+            });
+          }
+        }
+        break;
+      }
+
+      case 'lamb_report': {
+        const lambId = getStrField(payload, 'lambId') ?? actorPartyId.replace(/^lamb_/, '');
+        const summary = getStrField(payload, 'summary') ?? 'Lamb completed';
+        const existing = this.store.getLambRun(lambId);
+        const parentPartyId =
+          getStrField(payload, 'parentPartyId') ??
+          existing?.parentPartyId ??
+          this.profile.data.persona.triagePartyId;
+        if (existing !== undefined) {
+          this.store.upsertLambRun({
+            ...existing,
+            status: 'completed',
+            finishedAt: now,
+            summary,
+          });
+        }
+        await this.ingestInternalSignal({
+          source: 'internal:lamb',
+          sourceId: `report:${lambId}:${signalId}`,
+          channelId: `internal:lamb:${parentPartyId}`,
+          senderRef: actorPartyId,
+          targetParty: parentPartyId,
+          body: `[lamb_report ${lambId}] ${summary}`,
+        });
+        break;
+      }
+
+      case 'loop_run':
+      case 'loop_approve':
+      case 'loop_pause':
+      case 'loop_resume':
+      case 'loop_clear':
+      case 'loop_set_autonomy':
+      case 'loop_item': {
+        outcome = await this.handleLoopControl(kindVal, payload, now);
+        break;
+      }
+
+      case 'observe_alert': {
+        const report = await this.generateObserveReport();
+        if (!report.ok || report.issues.length > 0 || payload.forceAlert === true) {
+          const issueLines =
+            report.issues.length === 0
+              ? ['All health checks passed.']
+              : report.issues.map((i) => `- [${i.severity.toUpperCase()}] ${i.code}: ${i.detail}`);
+          await this.emitOwnerAlert(
+            `observe:${signalId}`,
+            report.ok ? 'Sheepdog Observe Report (OK)' : 'Sheepdog Observe ALERT',
+            issueLines.join('\n'),
+          );
+        }
+        break;
+      }
+
+      default:
+        outcome = `unhandled:${String(kindVal)}`;
+        break;
+    }
+
+    this.store.markControlApplied(signalId, outcome, now);
+  }
+
+  private countRecentTells(fromParty: string, targetParty: string, now: number): number {
+    let count = 0;
+    const cutoff = now - this.tellRateLimitWindowMs;
+    for (const facts of this.triageIndex.signals.values()) {
+      if (
+        facts.source === 'internal:tell' &&
+        facts.sender.ref === fromParty &&
+        facts.channel.id === `internal:tell:${targetParty}` &&
+        facts.sentAt >= cutoff
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Prepares & optionally launches a lamb (Spec 007 §0.1 / I-007-8 / U-112 / U-113):
+   * 1. Writes task file OUTSIDE protected root (`<lambDir>/<lambId>/task.md`, mode 0700).
+   * 2. Mints isolated short-lived `party:lamb_<id>` token via `sd2d` and writes it ONLY inside
+   *    protected root `<dataDir>/tokens/lamb_<id>.token` (`0600`) — NEVER inside `<lambDir>`!
+   * 3. Records `lamb_runs` row + ledger `internal:lamb` `started` signal BEFORE any spawn!
+   */
+  async prepareAndRegisterLamb(input: {
+    readonly lambId: string;
+    readonly parentPartyId: PartyId;
+    readonly parentSessionId: string | null;
+    readonly itemId: ItemId | null;
+    readonly taskMarkdown: string;
+    readonly spawnNow: boolean;
+  }): Promise<{
+    readonly lambId: string;
+    readonly lambPrincipal: string;
+    readonly taskFilePath: string;
+    readonly tokenFilePath: string;
+  }> {
+    const safeLambId = input.lambId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const lambTaskDir = join(this.lambDir, safeLambId);
+    ensureDir0700(this.lambDir);
+    ensureDir0700(lambTaskDir);
+
+    const taskFilePath = join(lambTaskDir, 'task.md');
+    writeFileSync(taskFilePath, input.taskMarkdown, { encoding: 'utf8', mode: 0o600 });
+
+    const minted = await this.client.mintEphemeralLamb({
+      parentPartyId: input.parentPartyId,
+      ttlMs: 30 * 60_000,
+    });
+
+    // Token file placed STRICTLY inside protected root `<dataDir>/tokens/` (NEVER in `<lambDir>`)!
+    const tokensDir = join(this.dataDir, 'tokens');
+    ensureDir0700(tokensDir);
+    const tokenFilePath = join(tokensDir, `${minted.partyId}.token`);
+    writeFileSync(tokenFilePath, `${minted.token}\n`, { encoding: 'utf8', mode: 0o600 });
+    chmodSync(tokenFilePath, 0o600);
+
+    const now = this.clock();
+    // I-007-8: Record `started` in orchestrator.db & ledger BEFORE spawning!
+    this.store.upsertLambRun({
+      lambId: safeLambId,
+      parentPartyId: input.parentPartyId,
+      parentSessionId: input.parentSessionId,
+      itemId: input.itemId,
+      taskFilePath,
+      status: input.spawnNow ? 'running' : 'prepared',
+      pgid: null,
+      startedAt: now,
+      finishedAt: null,
+      summary: null,
+    });
+
+    await this.ingestInternalSignal({
+      source: 'internal:lamb',
+      sourceId: `started:${safeLambId}`,
+      channelId: `internal:lamb:${input.parentPartyId}`,
+      senderRef: minted.partyId,
+      targetParty: input.parentPartyId,
+      body: JSON.stringify({
+        kind: input.spawnNow ? 'lamb_started' : 'lamb_prepared',
+        lambId: safeLambId,
+        lambPrincipal: minted.principal,
+        taskFilePath,
+      }),
+    });
+
+    return {
+      lambId: safeLambId,
+      lambPrincipal: minted.principal,
+      taskFilePath,
+      tokenFilePath,
+    };
+  }
+
+  private async handleLoopControl(
+    kind: string,
+    payload: Record<string, unknown>,
+    now: number,
+  ): Promise<string> {
+    if (this.loopEngine === null) {
+      return 'loops_disabled';
+    }
+    const loopId = getStrField(payload, 'loopId');
+    if (loopId === undefined) {
+      return 'missing_loop_id';
+    }
+    if (kind === 'loop_approve') {
+      const res = this.loopEngine.approveLoop(loopId, getStrField(payload, 'approvedBy') ?? 'owner');
+      return `approved:${res.sha256.slice(0, 12)}`;
+    }
+    if (kind === 'loop_pause') {
+      this.loopEngine.pauseLoop(loopId);
+      return 'paused';
+    }
+    if (kind === 'loop_resume') {
+      this.loopEngine.resumeLoop(loopId);
+      return 'resumed';
+    }
+    if (kind === 'loop_clear') {
+      this.loopEngine.clearLoop(loopId);
+      return 'cleared';
+    }
+    if (kind === 'loop_set_autonomy') {
+      const aut = payload.autonomy;
+      if (aut === 'shadow' || aut === 'supervised' || aut === 'autonomous') {
+        this.loopEngine.setAutonomy(loopId, aut);
+        return `autonomy:${aut}`;
+      }
+      return 'invalid_autonomy';
+    }
+    if (kind === 'loop_run') {
+      const res = await this.loopEngine.runLoop(loopId, { force: payload.force === true });
+      return `run:${res.status}:${String(res.findings.length)}`;
+    }
+    if (kind === 'loop_item') {
+      const itemKey = getStrField(payload, 'itemKey');
+      const status = payload.status;
+      if (
+        itemKey !== undefined &&
+        (status === 'active' || status === 'closed' || status === 'exempted')
+      ) {
+        const stage = getStrField(payload, 'stage');
+        const summary = getStrField(payload, 'summary');
+        const nextCheckAt = getNumField(payload, 'nextCheckAt');
+        this.loopEngine.store.upsertLoopItem({
+          loopId,
+          itemKey,
+          status,
+          ...(stage !== undefined ? { stage } : {}),
+          ...(summary !== undefined ? { summary } : {}),
+          ...(nextCheckAt !== undefined ? { nextCheckAt } : {}),
+          now,
+        });
+        return `item:${status}`;
+      }
+      return 'invalid_loop_item';
+    }
+    return 'noop';
+  }
+
+  private async buildLoopProbeSnapshot(
+    requestedInputs: readonly string[],
+  ): Promise<Record<string, readonly Record<string, unknown>[]>> {
+    const out: Record<string, readonly Record<string, unknown>[]> = {};
+    const needsKernel = requestedInputs.some(
+      (i) => i === 'signals' || i === 'items' || i === 'obligations' || i === 'sessions',
+    );
+    if (!needsKernel) return out;
+    const { state } = await this.fetchKernelState();
+    if (requestedInputs.includes('items')) {
+      out.items = listItems(state).map((it) => ({
+        id: it.id,
+        title: it.title,
+        status: it.status,
+        responsible: it.responsible,
+        stopped: it.stop !== undefined,
+        lastActivityAt: it.lastActivityAt,
+      }));
+    }
+    if (requestedInputs.includes('obligations')) {
+      out.obligations = listObligations(state).map((ob) => ({
+        id: ob.id,
+        itemId: ob.itemId,
+        debtor: ob.debtor,
+        creditor: ob.creditor,
+        owes: ob.owes,
+        status: ob.status,
+        openedAt: ob.createdAt,
+      }));
+    }
+    if (requestedInputs.includes('sessions')) {
+      out.sessions = listSessions(state).map((s) => ({
+        hostSessionRef: s.hostSessionRef,
+        partyId: s.partyId,
+        hostKind: s.hostKind,
+        lifecycle: s.lifecycle,
+        status: s.status,
+      }));
+    }
+    if (requestedInputs.includes('signals')) {
+      const recentSignals: Record<string, unknown>[] = [];
+      for (const f of this.triageIndex.signals.values()) {
+        recentSignals.push({
+          signalId: f.signalId,
+          source: f.source,
+          channelId: f.channel.id,
+          senderRef: f.sender.ref,
+          sentAt: f.sentAt,
+          contentType: f.contentType,
+        });
+      }
+      recentSignals.sort((a, b) => {
+        const at = typeof a.sentAt === 'number' ? a.sentAt : 0;
+        const bt = typeof b.sentAt === 'number' ? b.sentAt : 0;
+        return bt - at;
+      });
+      out.signals = recentSignals.slice(0, 200);
+    }
+    return out;
+  }
+
+  private async handleLoopFindings(args: {
+    readonly loopId: string;
+    readonly targetPartyId: PartyId;
+    readonly runId: string;
+    readonly autonomy: 'shadow' | 'supervised' | 'autonomous';
+    readonly findingsCount: number;
+    readonly fencedPayload: string;
+    readonly summary?: string;
+  }): Promise<void> {
+    if (args.autonomy === 'shadow') {
+      // U-107: Shadow loop sends preview card with Promote / Pause feedback buttons
+      await this.emitOwnerAlert(
+        `loop-shadow:${args.runId}`,
+        `[Loop Shadow] ${args.loopId} (${String(args.findingsCount)} findings)`,
+        `${args.summary ?? 'Shadow loop detected actionable findings.'}\n\n${args.fencedPayload.slice(0, 1200)}`,
+        {
+          channelId: this.resolveNoticeTargetChannel(false),
+          actions: [
+            {
+              actionKind: 'loop_promote',
+              label: 'Promote to Supervised',
+              targetKind: 'loop',
+              targetRef: `${args.loopId}:${args.runId}`,
+            },
+            {
+              actionKind: 'loop_pause',
+              label: 'Pause Loop',
+              targetKind: 'loop',
+              targetRef: `${args.loopId}:${args.runId}`,
+            },
+          ],
+        },
+      );
+      return;
+    }
+
+    await this.ingestInternalSignal({
+      source: 'internal:loop',
+      sourceId: args.runId,
+      channelId: `internal:loop:${args.loopId}`,
+      senderRef: `loop:${args.loopId}`,
+      targetParty: args.targetPartyId,
+      body: args.fencedPayload,
+    });
+  }
+
+  /**
+   * Ledger-folded pending delivery planning & host dispatch (`U-022`, `U-030`..`U-045`).
+   */
+  async dispatchPendingDeliveriesOnce(): Promise<number> {
+    const { state } = await this.fetchKernelState();
+    this.sessionIndex = rebuildSessionIndexFromState(state);
+
+    // 1. Plan deterministic deliveries for any open Item signals not yet in any non-cancelled Delivery
+    const pendingPlans = computePendingDeliveriesFromLedger(state, this.profile);
+    for (const plan of pendingPlans) {
+      if (getDelivery(state, plan.deliveryId) === undefined) {
+        await this.submitSystemCommandIdempotent(
+          `plan:${plan.deliveryId}`,
+          'delivery.plan',
+          {
+            deliveryId: plan.deliveryId,
+            targetParty: plan.targetParty,
+            itemId: plan.itemId,
+            obligationIds: [...plan.obligationIds],
+            signalIds: [...plan.signalIds],
+            priority: plan.priority,
+            receiptRequired: plan.receiptRequired,
+          },
+        );
+      }
+    }
+
+    // 2. Dispatch queued deliveries (owner_urgent first!)
+    const fresh = await this.fetchKernelState();
+    const freshState = fresh.state;
+    this.sessionIndex = rebuildSessionIndexFromState(freshState);
+
+    const queued = listDeliveries(freshState)
+      .filter((d) => d.status === 'queued')
+      .sort((a, b) => {
+        if (a.priority !== b.priority) {
+          return a.priority === 'owner_urgent' ? -1 : 1;
+        }
+        return a.createdAt - b.createdAt;
+      });
+
+    let dispatched = 0;
+    for (const del of queued) {
+      if (del.itemId !== undefined) {
+        const it = getItem(freshState, del.itemId);
+        if (it === undefined || it.status !== 'open' || it.stop !== undefined) {
+          continue;
+        }
+      }
+      const hostKind = this.resolveHostKindForParty(del.targetParty, freshState);
+      const host = this.hosts.get(hostKind);
+      if (host === undefined) continue;
+
+      const partyCfg = this.partyConfigs.get(del.targetParty);
+      const slot = selectSessionSlotForParty(
+        this.sessionIndex,
+        del.targetParty,
+        this.activeDispatchSessions,
+        partyCfg?.maxSessions ?? 1,
+      );
+
+      let hostSessionRef: string | undefined;
+      let mode: 'turn' | 'steer' = 'turn';
+      let reminder = partyCfg?.reminder;
+      let model = partyCfg?.model;
+
+      if (slot.kind === 'reuse') {
+        hostSessionRef = slot.session.hostSessionRef;
+        reminder = slot.session.reminder ?? reminder;
+        model = slot.session.model ?? model;
+      } else if (slot.kind === 'busy') {
+        if (del.priority === 'owner_urgent' && host.capabilities.steer) {
+          hostSessionRef = slot.activeSessionRef;
+          mode = 'steer';
+        } else {
+          continue;
+        }
+      }
+
+      const promptInput = await this.buildDeliveryPromptInput(del, freshState, reminder);
+      if (hostSessionRef !== undefined) {
+        this.activeDispatchSessions.add(hostSessionRef);
+      }
+      try {
+        const outcome = await this.deliveryRunner.dispatchDelivery({
+          hostKind,
+          promptInput,
+          ...(hostSessionRef !== undefined ? { hostSessionRef } : {}),
+          mode,
+          ...(partyCfg?.cwd !== undefined ? { cwd: partyCfg.cwd } : {}),
+          ...(model !== undefined ? { model } : {}),
+        });
+        if (outcome.status === 'started') {
+          dispatched += 1;
+          if (outcome.hostSessionRef !== undefined) {
+            // Ensure session is durably recorded in ledger via `session.bind`
+            if (this.sessionIndex.bySession.get(outcome.hostSessionRef) === undefined) {
+              await this.submitSystemCommandIdempotent(
+                `bind_after_start:${outcome.hostSessionRef}:${del.id}`,
+                'session.bind',
+                {
+                  hostSessionRef: outcome.hostSessionRef,
+                  partyId: del.targetParty,
+                  hostKind,
+                  lifecycle: 'standing',
+                  ...(model !== undefined ? { model } : {}),
+                  ...(reminder !== undefined ? { reminder } : {}),
+                },
+              );
+            }
+          }
+        } else if (
+          outcome.status === 'failed' &&
+          outcome.detail.toLowerCase().includes('session') &&
+          hostSessionRef !== undefined
+        ) {
+          // U-041: session_not_found -> close dead session binding & replan onto fresh session with summary!
+          await this.handleDeadSessionRecovery(del, hostSessionRef, freshState);
+        } else if (outcome.status === 'unverifiable_pending') {
+          // U-039: Notify owner when transcript verification is ambiguous
+          await this.emitOwnerAlert(
+            `unverifiable:${del.id}`,
+            `Delivery Verification Pending (${del.id})`,
+            `Delivery '${del.id}' to '${del.targetParty}' returned unverifiable transcript status; please inspect.`,
+            { ...(del.itemId !== undefined ? { itemId: del.itemId } : {}) },
+          );
+        }
+      } finally {
+        if (hostSessionRef !== undefined) {
+          this.activeDispatchSessions.delete(hostSessionRef);
+        }
+      }
+    }
+    return dispatched;
+  }
+
+  private async handleDeadSessionRecovery(
+    del: Delivery,
+    deadSessionRef: string,
+    state: State,
+  ): Promise<void> {
+    await this.submitSystemCommandIdempotent(
+      `close_dead:${deadSessionRef}:${del.id}`,
+      'session.close',
+      { hostSessionRef: deadSessionRef, reason: 'session_not_found' },
+    );
+    const freshDelId = `fresh:${del.id}:${String(del.attempt + 1)}`;
+    if (getDelivery(state, freshDelId) === undefined) {
+      await this.submitSystemCommandIdempotent(
+        `replan_fresh:${freshDelId}`,
+        'delivery.plan',
+        {
+          deliveryId: freshDelId,
+          targetParty: del.targetParty,
+          ...(del.itemId !== undefined ? { itemId: del.itemId } : {}),
+          obligationIds: [...del.obligationIds],
+          signalIds: [...del.signalIds],
+          priority: del.priority,
+          receiptRequired: del.receiptRequired,
+        },
+      );
+    }
+  }
+
+  private async buildDeliveryPromptInput(
+    del: Delivery,
+    state: State,
+    reminder?: string,
+  ): Promise<DeliveryPromptInput> {
+    const signals: DeliveryPromptSignalEntry[] = [];
+    for (const sigId of del.signalIds) {
+      const sigState = getSignal(state, sigId);
+      const body = (await this.fetchSignalBodySafe(sigId)) ?? '';
+      signals.push({
+        signalId: sigId,
+        rev: sigState?.rev ?? 1,
+        sender: sigState?.sender?.ref ?? 'unknown',
+        channelId: sigState?.channel?.id ?? 'unknown',
+        excerpt: body,
+        totalBytes: Buffer.byteLength(body, 'utf8'),
+      });
+    }
+
+    const item = del.itemId !== undefined ? getItem(state, del.itemId) : undefined;
+    const instructionLines: string[] = [
+      `Rules pointer: call sheepdog_rules_read before outbound actions (policy=${state.policy?.version ?? 'none'}).`,
+    ];
+
+    // U-115: Inject live flock duty summary for triage bus batches
+    if (del.targetParty === this.profile.data.persona.triagePartyId) {
+      try {
+        const duty = await this.client.queryDuty();
+        instructionLines.push(
+          `Flock summary: openSessions=${String(duty.sessions.length)} activeItems=${String(duty.activeItems.length)}`,
+        );
+      } catch {
+        // ignore transient duty error
+      }
+    }
+
+    // U-038: Append per-session redline reminder at the end of batch instruction
+    if (reminder !== undefined && reminder.trim().length > 0) {
+      instructionLines.push(`Reminder: ${reminder.trim()}`);
+    }
+
+    return {
+      deliveryId: del.id,
+      targetParty: del.targetParty,
+      ...(del.itemId !== undefined ? { itemId: del.itemId } : {}),
+      ...(item !== undefined ? { itemTitle: item.title } : {}),
+      priority: del.priority,
+      receiptRequired: del.receiptRequired,
+      instruction: instructionLines.join('\n'),
+      signals,
+    };
+  }
+
+  /**
+   * Periodic watchdog tick covering:
+   * - Quiet-hours deferred notice flush (`09:00 Asia/Shanghai` release, `U-083`)
+   * - Obligation watches & escalation ladder (`U-026`, `U-083`, `U-085`)
+   * - 5-minute owner echo bring-back (`U-058`/`U-106`)
+   * - Stall auto-resume (1x, `U-040`), HOL nudge (`U-042`), fake-running self-heal (`U-124`)
+   * - Due Loop ticks (`U-122`/`U-123`)
+   * - Hourly Retention GC (`U-126`)
+   */
+  async runWatchdogTick(now: number = this.clock()): Promise<{
+    readonly releasedQuietNotices: number;
+    readonly deferredQuietNotices: number;
+    readonly escalationsSent: number;
+    readonly overdueEchoAlerts: number;
+    readonly loopRuns: number;
+  }> {
+    let releasedQuietNotices = 0;
+    let deferredQuietNotices = 0;
+    let escalationsSent = 0;
+    let overdueEchoAlerts = 0;
+    let loopRuns = 0;
+
+    // 1. Flush due quiet-hours deferred notices once >= 09:00 in configured timezone!
+    if (!isInQuietHours(now, this.quietHours)) {
+      const due = this.store.listDueQuietNotices(now);
+      for (const row of due) {
+        try {
+          const payload: unknown = JSON.parse(row.payloadJson);
+          if (payload !== null && typeof payload === 'object') {
+            const title = typeof Reflect.get(payload, 'title') === 'string'
+              ? String(Reflect.get(payload, 'title'))
+              : 'Deferred Escalation';
+            const body = typeof Reflect.get(payload, 'body') === 'string'
+              ? String(Reflect.get(payload, 'body'))
+              : '';
+            const itemIdVal: unknown = Reflect.get(payload, 'itemId');
+            await this.emitOwnerAlert(row.noticeKey, title, body, {
+              channelId: this.resolveNoticeTargetChannel(false),
+              ...(typeof itemIdVal === 'string' ? { itemId: itemIdVal } : {}),
+            });
+          }
+          this.store.deleteQuietNotice(row.noticeKey);
+          releasedQuietNotices += 1;
+        } catch {
+          // retry next tick
+        }
+      }
+    }
+
+    const { state } = await this.fetchKernelState();
+    const ownerPartyId = this.profile.data.persona.ownerPartyId;
+
+    // 2. Obligation watches & escalations (`U-026`, `U-083`, `U-085`)
+    for (const ob of listObligations(state)) {
+      if (ob.status !== 'open') continue;
+      const elapsedMs = Math.max(0, now - ob.createdAt);
+
+      // U-085: 24h session reminder before expiration
+      if (ob.debtor === ownerPartyId && elapsedMs >= 23 * 3_600_000) {
+        const key24 = `ob24h:${ob.id}`;
+        if (!this.store.hasSentNudge(key24)) {
+          await this.ingestInternalSignal({
+            source: 'internal:watch',
+            sourceId: key24,
+            channelId: `internal:watch:${ob.creditor}`,
+            senderRef: 'orchestrator',
+            targetParty: ob.creditor,
+            body: `Obligation '${ob.id}' on item '${ob.itemId}' has waited ~24h for owner decision; verify whether already resolved elsewhere.`,
+          });
+          this.store.markNudgeSent(key24, now);
+        }
+      }
+
+      const debtorParty = getParty(state, ob.debtor);
+      const isExternalDebtor = debtorParty?.kind === 'external';
+
+      // Default escalation thresholds:
+      // - External debtor watches (U-026): 15m notify_creditor, 30m notify_creditor, 60m escalate
+      // - Owner debtor asks (U-083): 30m, 2h, 18h (next-day 10:00)
+      const steps: readonly { readonly atMs: number; readonly action: 'notify_creditor' | 'escalate' }[] =
+        ob.ladder.length > 0
+          ? ob.ladder.map((s) => ({
+              atMs: s.afterMs,
+              action: s.action === 'escalate' ? 'escalate' : 'notify_creditor',
+            }))
+          : isExternalDebtor
+            ? [
+                { atMs: 15 * 60_000, action: 'notify_creditor' },
+                { atMs: 30 * 60_000, action: 'notify_creditor' },
+                { atMs: 60 * 60_000, action: 'escalate' },
+              ]
+            : ob.debtor === ownerPartyId
+              ? [
+                  { atMs: 30 * 60_000, action: 'escalate' },
+                  { atMs: 120 * 60_000, action: 'escalate' },
+                ]
+              : [];
+
+      for (let idx = 0; idx < steps.length; idx += 1) {
+        const step = steps[idx];
+        if (step === undefined || elapsedMs < step.atMs) continue;
+        const nudgeKey = `ob_step:${ob.id}:${String(idx)}`;
+        if (this.store.hasSentNudge(nudgeKey)) continue;
+
+        if (step.action === 'notify_creditor') {
+          await this.ingestInternalSignal({
+            source: 'internal:watch',
+            sourceId: nudgeKey,
+            channelId: `internal:watch:${ob.creditor}`,
+            senderRef: 'orchestrator',
+            targetParty: ob.creditor,
+            body: `Watch reminder (#${String(idx + 1)}): waiting on '${ob.debtor}' for obligation '${ob.id}' (item=${ob.itemId}, elapsed=${String(Math.round(elapsedMs / 60_000))}m).`,
+          });
+          this.store.markNudgeSent(nudgeKey, now);
+          escalationsSent += 1;
+        } else {
+          // Owner-facing escalation: respect Quiet Hours (00:00-09:00 Asia/Shanghai)!
+          const title = `待处理催办 (${ob.itemId})`;
+          const body = `事项 ${ob.itemId} 的 ${ob.owes}（debtor=${ob.debtor}）已等待 ${String(Math.round(elapsedMs / 60_000))} 分钟，请确认。`;
+          if (isInQuietHours(now, this.quietHours)) {
+            const releaseAt = nextQuietHoursReleaseAt(now, this.quietHours);
+            this.store.enqueueQuietNotice({
+              noticeKey: nudgeKey,
+              obligationId: ob.id,
+              releaseAt,
+              payloadJson: JSON.stringify({ title, body, itemId: ob.itemId }),
+              createdAt: now,
+            });
+            this.store.markNudgeSent(nudgeKey, now);
+            deferredQuietNotices += 1;
+          } else {
+            await this.emitOwnerAlert(nudgeKey, title, body, {
+              channelId: this.resolveNoticeTargetChannel(false),
+              itemId: ob.itemId,
+            });
+            this.store.markNudgeSent(nudgeKey, now);
+            escalationsSent += 1;
+          }
+        }
+      }
+    }
+
+    // 3. 5-minute owner echo bring-back (`U-058`/`U-106`)
+    const overdueEchoes = this.store.listOverdueOwnerEchoes(now - this.ownerEchoTimeoutMs);
+    for (const echo of overdueEchoes) {
+      await this.emitOwnerAlert(
+        `echo-overdue:${echo.echoId}`,
+        `超时未回音提醒 (${echo.targetParty})`,
+        `你发给 ${echo.targetParty} 的消息（signal=${echo.signalId}, item=${echo.itemId ?? 'n/a'}）超过 5 分钟未见回音，请检查会话状态。`,
+        { ...(echo.itemId !== null ? { itemId: echo.itemId } : {}) },
+      );
+      this.store.markOwnerEchoAlerted(echo.echoId, now);
+      overdueEchoAlerts += 1;
+    }
+
+    // 4. Stall auto-resume 1x (`U-040`), HOL nudge (`U-042`), 2m verify alert (`U-039`), fake-running self-heal (`U-124`)
+    const queuedCountByParty = new Map<PartyId, number>();
+    for (const d of listDeliveries(state)) {
+      if (d.status === 'queued') {
+        queuedCountByParty.set(d.targetParty, (queuedCountByParty.get(d.targetParty) ?? 0) + 1);
+      }
+    }
+    for (const d of listDeliveries(state)) {
+      if (d.status === 'dispatched' && now - d.updatedAt >= this.verifyAlertAfterMs) {
+        const hk = this.resolveHostKindForParty(d.targetParty, state);
+        await this.deliveryRunner.verifyDispatchedDelivery(d, hk).catch(() => undefined);
+      }
+      if (d.status === 'started' && now - d.updatedAt >= this.stallResumeAfterMs) {
+        const stallKey = `stall_resume:${d.id}`;
+        if (!this.store.hasSentNudge(stallKey)) {
+          await this.ingestInternalSignal({
+            source: 'internal:watch',
+            sourceId: stallKey,
+            channelId: `internal:watch:${d.targetParty}`,
+            senderRef: 'orchestrator',
+            targetParty: d.targetParty,
+            body: `Auto-resume check: delivery '${d.id}' has been idle for >${String(Math.round(this.stallResumeAfterMs / 60_000))}m without a receipt. Please continue or call sheepdog_receipt.`,
+          });
+          this.store.markNudgeSent(stallKey, now);
+        }
+      }
+      if (
+        d.status === 'started' &&
+        now - d.updatedAt >= this.holNudgeAfterMs &&
+        (queuedCountByParty.get(d.targetParty) ?? 0) > 0
+      ) {
+        const holKey = `hol_nudge:${d.id}`;
+        if (!this.store.hasSentNudge(holKey)) {
+          await this.ingestInternalSignal({
+            source: 'internal:watch',
+            sourceId: holKey,
+            channelId: `internal:watch:${d.targetParty}`,
+            senderRef: 'orchestrator',
+            targetParty: d.targetParty,
+            body: `HOL pressure nudge: ${String(queuedCountByParty.get(d.targetParty) ?? 0)} queued deliveries are waiting behind '${d.id}'. Wrap up or submit sheepdog_receipt to release the turn lock.`,
+          });
+          this.store.markNudgeSent(holKey, now);
+        }
+      }
+    }
+
+    // 5. Run due declarative loops (`U-122`/`U-123`)
+    if (this.loopEngine !== null) {
+      const outcomes = await this.loopEngine.tickDueLoops();
+      loopRuns = outcomes.length;
+    }
+
+    // 6. Hourly Retention GC (`U-126`): clean expired lamb task dirs (>7d, not running) & old control logs
+    if (now - this.lastGcAt >= 3_600_000) {
+      this.lastGcAt = now;
+      this.runRetentionGc(now);
+    }
+
+    return {
+      releasedQuietNotices,
+      deferredQuietNotices,
+      escalationsSent,
+      overdueEchoAlerts,
+      loopRuns,
+    };
+  }
+
+  runRetentionGc(now: number = this.clock()): { readonly lambDirsRemoved: number } {
+    const cutoff = now - this.retentionMs;
+    this.store.pruneRetention(cutoff);
+    let lambDirsRemoved = 0;
+    if (existsSync(this.lambDir)) {
+      const activeLambIds = new Set(
+        this.store.listLambRuns('running').map((r) => r.lambId),
+      );
+      try {
+        for (const entry of readdirSync(this.lambDir, { withFileTypes: true })) {
+          if (!entry.isDirectory() || activeLambIds.has(entry.name)) continue;
+          const full = join(this.lambDir, entry.name);
+          const st = statSync(full);
+          if (st.mtimeMs < cutoff) {
+            rmSync(full, { recursive: true, force: true });
+            lambDirsRemoved += 1;
+          }
+        }
+      } catch {
+        // ignore GC scan error
+      }
+    }
+    return { lambDirsRemoved };
+  }
+
+  async generateObserveReport(): Promise<ObserveReport> {
+    const [{ state }, outboxInspect] = await Promise.all([
+      this.fetchKernelState(),
+      this.client.outboxInspect({ limit: 100 }).catch(() => undefined),
+    ]);
+    return computeObserveReport({
+      state,
+      ...(outboxInspect !== undefined ? { outboxInspect } : {}),
+      ...(this.loopEngine !== null ? { loopEngine: this.loopEngine } : {}),
+      now: this.clock(),
+    });
+  }
+}
+
+export type { Item, Obligation };

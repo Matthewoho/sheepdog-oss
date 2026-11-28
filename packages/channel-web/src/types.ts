@@ -93,4 +93,6 @@ export interface WebWorkbenchBackend {
   resolveOutbox(input: WebResolveOutboxInput): Promise<{ readonly ok: boolean; readonly status: string }>;
   stopItem(itemId: string): Promise<{ readonly ok: boolean; readonly summary: string }>;
   sendOwnerMessage(body: string, channelId: string): Promise<{ readonly ok: boolean; readonly sourceId: string }>;
+  /** Optional daemon-backed single-use code redemption for `sd2 web-link` (Spec 007 P0-A). */
+  redeemBootstrapCode?(code: string): Promise<boolean>;
 }

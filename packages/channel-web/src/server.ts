@@ -215,12 +215,19 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
             matchedKey = k;
           }
         }
-        if (matchedKey === null) {
-          sendJson(res, 401, { error: 'Invalid or expired redeem code' });
+        if (matchedKey !== null) {
+          redeemCodes.delete(matchedKey);
+          sendJson(res, 200, { token: sessionToken });
           return;
         }
-        redeemCodes.delete(matchedKey);
-        sendJson(res, 200, { token: sessionToken });
+        if (options.backend.redeemBootstrapCode !== undefined) {
+          const validFromDaemon = await options.backend.redeemBootstrapCode(codeVal);
+          if (validFromDaemon) {
+            sendJson(res, 200, { token: sessionToken });
+            return;
+          }
+        }
+        sendJson(res, 401, { error: 'Invalid or expired redeem code' });
       } catch (err) {
         sendJson(res, getHttpStatusCode(err), {
           error: err instanceof Error ? err.message : String(err),

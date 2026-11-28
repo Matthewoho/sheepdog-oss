@@ -61,8 +61,13 @@ describe('@sheepdog/mcp unit tests (protocol, tools, read-only unbound guard, pr
         'sheepdog_rules_read',
         'sheepdog_precedents',
         'sheepdog_say',
+        'sheepdog_forward',
+        'sheepdog_tell',
+        'sheepdog_duty',
+        'sheepdog_lamb',
+        'sheepdog_loop_item',
       ]);
-      expect(MCP_TOOLS).toHaveLength(7);
+      expect(MCP_TOOLS).toHaveLength(12);
 
       const unknownMethod = await server.handleJsonRpcMessage({
         jsonrpc: '2.0',
@@ -121,6 +126,26 @@ describe('@sheepdog/mcp unit tests (protocol, tools, read-only unbound guard, pr
           14,
           'sheepdog_say',
           { kind: 'reply', body: 'hi', channelKind: 'dm' },
+        ],
+        [
+          15,
+          'sheepdog_forward',
+          { signalId: 'sig-1', targetPartyId: 'worker-b' },
+        ],
+        [
+          16,
+          'sheepdog_tell',
+          { targetPartyId: 'worker-b', body: 'handoff note' },
+        ],
+        [
+          17,
+          'sheepdog_lamb',
+          { action: 'prepare', lambId: 'lamb-1', taskMarkdown: '# Do work' },
+        ],
+        [
+          18,
+          'sheepdog_loop_item',
+          { loopId: 'cost-loop', itemKey: 'k1', status: 'closed' },
         ],
       ] as const) {
         const res = await server.handleJsonRpcMessage({

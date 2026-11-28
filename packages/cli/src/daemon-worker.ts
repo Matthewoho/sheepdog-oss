@@ -1,6 +1,9 @@
+import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import type { DaemonHandle, EphemeralTokenRegistration } from '@sheepdog/daemon';
 import { startGatedDaemon } from '@sheepdog/gate';
+import type { OutboundGate, OutboundGateFinding } from '@sheepdog/policy';
 import { loadConfiguredProfile } from './config.js';
 
 interface DaemonWorkerBootstrap {
@@ -9,8 +12,64 @@ interface DaemonWorkerBootstrap {
   readonly approvalChannelIds?: readonly string[];
   readonly alertChannelIds?: readonly string[];
   readonly loopsDir?: string;
+  readonly extraOutboundGatesModule?: string;
   readonly protectedLoopbackPorts?: readonly number[];
   readonly ephemeralTokens?: readonly EphemeralTokenRegistration[];
+}
+
+function parseGateFinding(raw: unknown): OutboundGateFinding | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const gateId: unknown = Reflect.get(raw, 'gateId');
+  const severity: unknown = Reflect.get(raw, 'severity');
+  const code: unknown = Reflect.get(raw, 'code');
+  const message: unknown = Reflect.get(raw, 'message');
+  const fixHint: unknown = Reflect.get(raw, 'fixHint');
+  if (
+    typeof gateId === 'string' &&
+    (severity === 'reject' || severity === 'warn') &&
+    typeof code === 'string' &&
+    typeof message === 'string' &&
+    typeof fixHint === 'string'
+  ) {
+    return { gateId, severity, code, message, fixHint };
+  }
+  return null;
+}
+
+async function loadExtraOutboundGates(modulePath: string): Promise<readonly OutboundGate[]> {
+  const url = pathToFileURL(resolve(modulePath)).href;
+  const mod: unknown = await import(url);
+  if (mod === null || typeof mod !== 'object') {
+    throw new Error(`extraOutboundGatesModule '${modulePath}' did not export an object`);
+  }
+  const candidate: unknown = Object.hasOwn(mod, 'extraOutboundGates')
+    ? Reflect.get(mod, 'extraOutboundGates')
+    : Reflect.get(mod, 'default');
+  if (!Array.isArray(candidate)) {
+    throw new Error(`extraOutboundGatesModule '${modulePath}' must export an array of OutboundGate`);
+  }
+  const plugins: OutboundGate[] = [];
+  for (const item of candidate) {
+    if (item === null || typeof item !== 'object') continue;
+    const idVal: unknown = Reflect.get(item, 'id');
+    const checkFn: unknown = Reflect.get(item, 'check');
+    if (typeof idVal === 'string' && typeof checkFn === 'function') {
+      plugins.push({
+        id: idVal,
+        check(req, profile): readonly OutboundGateFinding[] {
+          const rawRes: unknown = Reflect.apply(checkFn, item, [req, profile]);
+          if (!Array.isArray(rawRes)) return [];
+          const findings: OutboundGateFinding[] = [];
+          for (const f of rawRes) {
+            const parsed = parseGateFinding(f);
+            if (parsed !== null) findings.push(parsed);
+          }
+          return findings;
+        },
+      });
+    }
+  }
+  return plugins;
 }
 
 function parseEphemeralTokens(raw: unknown): readonly EphemeralTokenRegistration[] | undefined {
@@ -40,6 +99,7 @@ function parseBootstrap(raw: string): DaemonWorkerBootstrap {
   const approvalChannelIds: unknown = Reflect.get(parsed, 'approvalChannelIds');
   const alertChannelIds: unknown = Reflect.get(parsed, 'alertChannelIds');
   const loopsDir: unknown = Reflect.get(parsed, 'loopsDir');
+  const extraOutboundGatesModule: unknown = Reflect.get(parsed, 'extraOutboundGatesModule');
   const protectedLoopbackPorts: unknown = Reflect.get(parsed, 'protectedLoopbackPorts');
   const ephemeralTokens = parseEphemeralTokens(Reflect.get(parsed, 'ephemeralTokens'));
   return {
@@ -55,6 +115,9 @@ function parseBootstrap(raw: string): DaemonWorkerBootstrap {
       : {}),
     ...(typeof loopsDir === 'string' && loopsDir.trim().length > 0
       ? { loopsDir: loopsDir.trim() }
+      : {}),
+    ...(typeof extraOutboundGatesModule === 'string' && extraOutboundGatesModule.trim().length > 0
+      ? { extraOutboundGatesModule: extraOutboundGatesModule.trim() }
       : {}),
     ...(Array.isArray(protectedLoopbackPorts)
       ? {
@@ -116,6 +179,10 @@ async function main(): Promise<void> {
           ...(cfg.profilePath !== undefined ? { profilePath: cfg.profilePath } : {}),
           stateDir: cfg.dataDir,
         });
+        const extraOutboundGates =
+          cfg.extraOutboundGatesModule !== undefined
+            ? await loadExtraOutboundGates(cfg.extraOutboundGatesModule)
+            : undefined;
         daemon = await startGatedDaemon({
           dataDir: cfg.dataDir,
           tickIntervalMs: 1000,
@@ -131,6 +198,7 @@ async function main(): Promise<void> {
               ? { alertChannelIds: cfg.alertChannelIds }
               : {}),
             ...(cfg.loopsDir !== undefined ? { loopsDir: cfg.loopsDir } : {}),
+            ...(extraOutboundGates !== undefined ? { extraOutboundGates } : {}),
             ...(cfg.protectedLoopbackPorts !== undefined
               ? { protectedLoopbackPorts: cfg.protectedLoopbackPorts }
               : {}),

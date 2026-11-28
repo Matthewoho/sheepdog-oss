@@ -12,7 +12,20 @@ import {
   verifyDataDir,
 } from '@sheepdog/daemon';
 import { startGatedDaemon } from '@sheepdog/gate';
-import { initialState } from '@sheepdog/kernel';
+import {
+  KERNEL_VERSION,
+  StateSchema,
+  getItem,
+  initialState,
+  listDeliveries,
+  listItems,
+  listObligations,
+  listParties,
+  listSessions,
+  type State,
+} from '@sheepdog/kernel';
+import { LoopEngine } from '@sheepdog/loops';
+import { OrchestratorStore, computeObserveReport } from '@sheepdog/orchestrator';
 import { compileProfileSyncCommands } from '@sheepdog/profile';
 import {
   DEFAULT_CLI_CONFIG,
@@ -26,6 +39,8 @@ import {
   writeCliConfig,
 } from './config.js';
 import { startSupervisedRuntime } from './supervisor.js';
+
+export const SD2_CLI_VERSION = '2.0.0-spec007';
 
 function getStr(
   values: Readonly<Record<string, string | boolean | ReadonlyArray<string | boolean> | undefined>>,
@@ -69,6 +84,11 @@ function requireCliToken(dataDir: string): string {
   return tok;
 }
 
+async function fetchLiveState(client: SheepdogClient): Promise<{ readonly seq: number; readonly state: State }> {
+  const res = await client.queryState();
+  return { seq: res.seq, state: StateSchema.parse(res.state) };
+}
+
 export interface InitResult {
   readonly ok: true;
   readonly configDir: string;
@@ -104,15 +124,11 @@ export async function runInit(opts: {
   });
 
   // Spec 007 P0-A: NEVER persist system:admin or party:owner!
-  // Only short-lived CLI & host adapter principals persist as hashed entries in tokens.json + 0600 files under <dataDir>/tokens/.
   ensurePersistentPrincipalToken(paths.dataDir, 'system:cli');
   ensurePersistentPrincipalToken(paths.dataDir, 'system:host-antigravity');
   ensurePersistentPrincipalToken(paths.dataDir, 'system:host-codex');
 
-  // Ephemeral in-process system:admin token used solely during `sd2 init` profile bootstrap; vanishes on exit!
   const ephemeralAdminToken = randomBytes(32).toString('hex');
-
-  // Boot temporary daemon to sync active profile into ledger.db cleanly
   const daemon = await startGatedDaemon({
     dataDir: paths.dataDir,
     tickIntervalMs: 0,
@@ -128,8 +144,7 @@ export async function runInit(opts: {
   try {
     const client = new SheepdogClient({ dataDir: paths.dataDir, token: ephemeralAdminToken });
     const stateRes = await client.queryState();
-    const isFresh = stateRes.seq === 0;
-    if (isFresh) {
+    if (stateRes.seq === 0) {
       const plan = compileProfileSyncCommands(initialState(), profile, 0);
       if (plan.ok) {
         for (const cmd of plan.commands) {
@@ -254,8 +269,7 @@ export async function runDoctor(opts: {
       tokenErrors.push(`${p} token file hash mismatch in tokens.json`);
     }
   }
-  const hasPlaintextInJson = tokenEntries.some((e) => 'token' in e);
-  if (hasPlaintextInJson) {
+  if (tokenEntries.some((e) => 'token' in e)) {
     tokenErrors.push('tokens.json contains legacy plaintext token entry');
   }
   if (principals.includes('system:admin') || principals.includes('party:owner')) {
@@ -281,7 +295,6 @@ export async function runDoctor(opts: {
       : `Errors: ${ledgerCheck.errors.join('; ')}`,
   });
 
-  // Live daemon health check (informational if stopped)
   const sockPath = join(paths.dataDir, 'sock');
   const cliTokForHealth = readPrincipalTokenFile(paths.dataDir, 'system:cli');
   if (existsSync(sockPath) && cliTokForHealth !== null) {
@@ -310,27 +323,49 @@ export async function runDoctor(opts: {
   };
 }
 
+function parseCommonFlags(args: readonly string[], allowPositionals = true) {
+  return parseArgs({
+    args: [...args],
+    options: {
+      'config-dir': { type: 'string' },
+      'data-dir': { type: 'string' },
+      profile: { type: 'string' },
+      json: { type: 'boolean' },
+      'send-alert': { type: 'boolean' },
+      retry: { type: 'string' },
+      ack: { type: 'string' },
+      force: { type: 'boolean' },
+      status: { type: 'string' },
+      stage: { type: 'string' },
+      summary: { type: 'string' },
+      'loops-dir': { type: 'string' },
+    },
+    strict: true,
+    allowPositionals,
+  });
+}
+
 /**
- * Runs the unified `sd2` CLI (`init | up | doctor | status | items | stop`).
- * Note: `sd2 approve` is intentionally omitted (Spec 006 §1.1 / P1-6) so managed agents
- * sharing the OS user cannot exploit a CLI approval deputy; approvals go via Web or signed platform clicks.
+ * Runs the unified `sd2` CLI covering Spec 007 `U-135` / `U-136` / `U-137` + `sd2 web-link` + `sd2 observe`.
+ * Note: `sd2 approve` is intentionally forbidden (Spec 006 §1.1 / Spec 007 §0.1).
  */
 export async function runSd2Cli(argv: readonly string[]): Promise<number> {
   const cmd = argv[0];
 
   try {
+    if (cmd === 'approve') {
+      throw new Error(
+        "'sd2 approve' is permanently disabled by security policy; approve via Web workbench ('sd2 web-link') or signed Slack card.",
+      );
+    }
+
+    if (cmd === 'version' || cmd === '--version' || cmd === '-v') {
+      writeOut(`${JSON.stringify({ cliVersion: SD2_CLI_VERSION, kernelVersion: KERNEL_VERSION })}\n`);
+      return 0;
+    }
+
     if (cmd === 'init') {
-      const parsed = parseArgs({
-        args: argv.slice(1),
-        options: {
-          'config-dir': { type: 'string' },
-          'data-dir': { type: 'string' },
-          profile: { type: 'string' },
-          json: { type: 'boolean' },
-        },
-        strict: true,
-        allowPositionals: false,
-      });
+      const parsed = parseCommonFlags(argv.slice(1), false);
       const cfgDir = getStr(parsed.values, 'config-dir');
       const dataDir = getStr(parsed.values, 'data-dir');
       const profilePath = getStr(parsed.values, 'profile');
@@ -350,17 +385,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === 'doctor') {
-      const parsed = parseArgs({
-        args: argv.slice(1),
-        options: {
-          'config-dir': { type: 'string' },
-          'data-dir': { type: 'string' },
-          profile: { type: 'string' },
-          json: { type: 'boolean' },
-        },
-        strict: true,
-        allowPositionals: false,
-      });
+      const parsed = parseCommonFlags(argv.slice(1), false);
       const cfgDir = getStr(parsed.values, 'config-dir');
       const dataDir = getStr(parsed.values, 'data-dir');
       const profilePath = getStr(parsed.values, 'profile');
@@ -386,10 +411,12 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
           'config-dir': { type: 'string' },
           'data-dir': { type: 'string' },
           profile: { type: 'string' },
+          'loops-dir': { type: 'string' },
           shadow: { type: 'boolean' },
           'enable-external-inbound': { type: 'boolean' },
           'web-port': { type: 'string' },
           'no-web': { type: 'boolean' },
+          'no-orchestrator': { type: 'boolean' },
           json: { type: 'boolean' },
         },
         strict: true,
@@ -409,10 +436,17 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         paths.configDir,
         getStr(parsed.values, 'profile') ?? cfg.profilePath,
       );
+      const loopsDir = getStr(parsed.values, 'loops-dir') ?? cfg.loopsDir;
       const shadowMode = getBool(parsed.values, 'shadow');
       const enableExternalInbound = getBool(parsed.values, 'enable-external-inbound');
       const webEnabled = !getBool(parsed.values, 'no-web') && cfg.web.enabled;
       const webPort = parsePortFlag(getStr(parsed.values, 'web-port'), cfg.web.port);
+      const alertChannelIds = [
+        ...(cfg.alertChannelId !== undefined ? [cfg.alertChannelId] : []),
+        ...(cfg.channels.slack?.alertChannelId !== undefined
+          ? [cfg.channels.slack.alertChannelId]
+          : []),
+      ];
       const runtime = await startSupervisedRuntime({
         dataDir: paths.dataDir,
         ownerPartyId: cfg.ownerPartyId,
@@ -420,11 +454,20 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         webEnabled,
         webPort,
         approvalChannelIds: cfg.approvalChannels,
+        ...(alertChannelIds.length > 0 ? { alertChannelIds } : {}),
+        ...(loopsDir !== undefined ? { loopsDir } : {}),
+        ...(cfg.lambDir !== undefined ? { lambDir: cfg.lambDir } : {}),
+        ...(cfg.extraOutboundGatesModule !== undefined
+          ? { extraOutboundGatesModule: cfg.extraOutboundGatesModule }
+          : {}),
+        ...(cfg.alertChannelId !== undefined ? { alertChannelId: cfg.alertChannelId } : {}),
         enableExternalInbound,
+        enableOrchestrator: !getBool(parsed.values, 'no-orchestrator'),
         channelsConfig: cfg.channels,
         ...(profilePath !== undefined ? { profilePath } : {}),
       });
 
+      // Spec 007 P0-A: NEVER print bootstrapUrl (#code=...) to stdout! Use `sd2 web-link` on demand!
       if (getBool(parsed.values, 'json')) {
         writeOut(
           `${JSON.stringify({
@@ -432,18 +475,23 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
             shadowMode,
             daemonPid: runtime.daemonPid,
             channelsPid: runtime.channelsPid,
+            orchestratorPid: runtime.orchestratorPid,
             epoch: runtime.epoch,
             webUrl: runtime.webUrl,
-            bootstrapUrl: runtime.bootstrapUrl,
             webPort: runtime.webPort,
           })}\n`,
         );
       } else {
         writeOut(
           `Sheepdog 2.0 running (${shadowMode ? 'SHADOW MODE' : 'LIVE MODE'})\n` +
-            `  sd2d pid:     ${String(runtime.daemonPid)}\n` +
-            `  channels pid: ${String(runtime.channelsPid)} (epoch ${String(runtime.epoch)})\n` +
-            (runtime.bootstrapUrl !== null ? `  workbench:    ${runtime.bootstrapUrl}\n` : ''),
+            `  sd2d pid:         ${String(runtime.daemonPid)}\n` +
+            `  channels pid:     ${String(runtime.channelsPid)} (epoch ${String(runtime.epoch)})\n` +
+            (runtime.orchestratorPid !== null
+              ? `  orchestrator pid: ${String(runtime.orchestratorPid)}\n`
+              : '') +
+            (runtime.webUrl !== null
+              ? `  workbench:        ${runtime.webUrl} (run 'sd2 web-link' for a one-time login URL)\n`
+              : ''),
         );
       }
 
@@ -470,79 +518,450 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
       return exitCode;
     }
 
-    if (cmd === 'status' || cmd === 'items') {
-      const parsed = parseArgs({
-        args: argv.slice(1),
-        options: {
-          'config-dir': { type: 'string' },
-          'data-dir': { type: 'string' },
-          json: { type: 'boolean' },
-        },
-        strict: true,
-        allowPositionals: false,
-      });
-      const cfgDir = getStr(parsed.values, 'config-dir');
-      const dataDirFlag = getStr(parsed.values, 'data-dir');
-      const paths = resolveCliPaths({
-        ...(cfgDir !== undefined ? { configDir: cfgDir } : {}),
-        ...(dataDirFlag !== undefined ? { dataDir: dataDirFlag } : {}),
-      });
-      const cliTok = requireCliToken(paths.dataDir);
-      const client = new SheepdogClient({ dataDir: paths.dataDir, token: cliTok });
-      if (cmd === 'status') {
-        const [health, inspect] = await Promise.all([
-          client.health(),
-          client.outboxInspect({ limit: 50 }),
-        ]);
-        const out = {
-          health,
-          outboxCounts: inspect.counts,
-          openAsks: inspect.pendingAsks.filter((a) => a.status === 'open').length,
+    // All remaining subcommands share common flag parsing + paths
+    const parsed = parseCommonFlags(argv.slice(1), true);
+    const cfgDir = getStr(parsed.values, 'config-dir');
+    const dataDirFlag = getStr(parsed.values, 'data-dir');
+    const paths = resolveCliPaths({
+      ...(cfgDir !== undefined ? { configDir: cfgDir } : {}),
+      ...(dataDirFlag !== undefined ? { dataDir: dataDirFlag } : {}),
+    });
+    const cfg = loadCliConfig(paths.configPath);
+
+    // `sd2 observe [--send-alert]` MUST handle all-3-processes-down fallback cleanly (U-116/U-117)!
+    if (cmd === 'observe') {
+      const sendAlert = getBool(parsed.values, 'send-alert');
+      const cliTok = readPrincipalTokenFile(paths.dataDir, 'system:cli');
+      if (cliTok === null) {
+        const downAlert = {
+          ok: false,
+          daemonReachable: false,
+          error: 'Missing system:cli token; run sd2 init',
+          at: Date.now(),
         };
-        writeOut(`${JSON.stringify(out, null, 2)}\n`);
-        return 0;
+        process.stderr.write(`${JSON.stringify(downAlert)}\n`);
+        return 2;
       }
+      const client = new SheepdogClient({ dataDir: paths.dataDir, token: cliTok });
+      try {
+        const [{ state }, inspect] = await Promise.all([
+          fetchLiveState(client),
+          client.outboxInspect({ limit: 100 }),
+        ]);
+        let loopEngine: LoopEngine | undefined;
+        let orchStore: OrchestratorStore | undefined;
+        const loopsDir = getStr(parsed.values, 'loops-dir') ?? cfg.loopsDir;
+        if (loopsDir !== undefined && existsSync(join(paths.dataDir, 'orchestrator.db'))) {
+          orchStore = new OrchestratorStore(paths.dataDir);
+          loopEngine = new LoopEngine({ loopsDir, db: orchStore.db });
+        }
+        try {
+          const report = computeObserveReport({
+            state,
+            outboxInspect: inspect,
+            ...(loopEngine !== undefined ? { loopEngine } : {}),
+            now: Date.now(),
+          });
+          if (sendAlert && (!report.ok || report.issues.length > 0)) {
+            await client.controlSubmit({
+              requestId: `cli-observe:${randomUUID()}`,
+              kind: 'observe_alert',
+              payload: { forceAlert: true },
+            });
+          }
+          writeOut(`${JSON.stringify(report, null, 2)}\n`);
+          return report.ok ? 0 : 1;
+        } finally {
+          orchStore?.close();
+        }
+      } catch (err) {
+        const downPayload = {
+          ok: false,
+          daemonReachable: false,
+          alert: 'CRITICAL: Sheepdog daemon unreachable (all processes may be down)',
+          error: err instanceof Error ? err.message : String(err),
+          dataDir: paths.dataDir,
+          at: Date.now(),
+        };
+        process.stderr.write(`${JSON.stringify(downPayload)}\n`);
+        if (sendAlert && cfg.observeFallbackWebhookUrl !== undefined) {
+          await fetch(cfg.observeFallbackWebhookUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(downPayload),
+          }).catch(() => undefined);
+        }
+        return 2;
+      }
+    }
+
+    const cliTok = requireCliToken(paths.dataDir);
+    const client = new SheepdogClient({ dataDir: paths.dataDir, token: cliTok });
+
+    if (cmd === 'web-link') {
+      const link = await client.webIssueBootstrapLink();
+      if (getBool(parsed.values, 'json')) {
+        writeOut(`${JSON.stringify(link)}\n`);
+      } else {
+        writeOut(`${link.url}\n`);
+      }
+      return 0;
+    }
+
+    if (cmd === 'status') {
+      const [health, inspect, duty] = await Promise.all([
+        client.health(),
+        client.outboxInspect({ limit: 50 }),
+        client.queryDuty(),
+      ]);
+      writeOut(
+        `${JSON.stringify(
+          {
+            health,
+            outboxCounts: inspect.counts,
+            openAsks: inspect.pendingAsks.filter((a) => a.status === 'open').length,
+            openSessions: duty.sessions.length,
+            activeItems: duty.activeItems.length,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return 0;
+    }
+
+    if (cmd === 'items') {
       const stateRes = await client.queryState();
       writeOut(`${JSON.stringify(stateRes, null, 2)}\n`);
       return 0;
     }
 
-    if (cmd === 'stop') {
-      const parsed = parseArgs({
-        args: argv.slice(1),
-        options: {
-          'config-dir': { type: 'string' },
-          'data-dir': { type: 'string' },
-          json: { type: 'boolean' },
-        },
-        strict: true,
-        allowPositionals: true,
+    if (cmd === 'sessions' || cmd === 'board') {
+      const duty = await client.queryDuty();
+      writeOut(
+        `${JSON.stringify(cmd === 'sessions' ? { sessions: duty.sessions } : duty, null, 2)}\n`,
+      );
+      return 0;
+    }
+
+    if (cmd === 'pending' || cmd === 'actions') {
+      const inspect = await client.outboxInspect({ limit: 100 });
+      const openAsks = inspect.pendingAsks.filter((a) => a.status === 'open');
+      writeOut(`${JSON.stringify({ pendingAsks: openAsks, count: openAsks.length }, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'escalations' || cmd === 'watches') {
+      const { state } = await fetchLiveState(client);
+      const openObs = listObligations(state).filter((o) => o.status !== 'closed');
+      const filtered =
+        cmd === 'watches'
+          ? openObs.filter((o) => o.debtor !== cfg.ownerPartyId)
+          : openObs.filter((o) => o.debtor === cfg.ownerPartyId);
+      writeOut(`${JSON.stringify({ obligations: filtered, count: filtered.length }, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'acks') {
+      const { state } = await fetchLiveState(client);
+      const deliveries = listDeliveries(state).map((d) => ({
+        deliveryId: d.id,
+        targetParty: d.targetParty,
+        status: d.status,
+        rulesAckVersion: d.rulesAckVersion ?? null,
+        hasReceipt: d.receipt !== undefined,
+        updatedAt: d.updatedAt,
+      }));
+      writeOut(`${JSON.stringify({ deliveries }, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'notices') {
+      const retryId = getStr(parsed.values, 'retry');
+      const ackId = getStr(parsed.values, 'ack');
+      if (retryId !== undefined) {
+        const res = await client.controlSubmit({
+          requestId: `cli-notice-retry:${retryId}:${randomUUID()}`,
+          kind: 'notice_retry',
+          payload: { outboxId: retryId },
+        });
+        writeOut(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (ackId !== undefined) {
+        const res = await client.controlSubmit({
+          requestId: `cli-notice-ack:${ackId}:${randomUUID()}`,
+          kind: 'notice_ack',
+          payload: { outboxId: ackId },
+        });
+        writeOut(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      const list = await client.outboxInspect({ limit: 100 });
+      const notices = list.entries.filter((e) => e.origin === 'system_notice');
+      writeOut(`${JSON.stringify({ notices, count: notices.length }, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'track') {
+      const { state } = await fetchLiveState(client);
+      const openItems = listItems(state).filter((i) => i.status === 'open');
+      writeOut(`${JSON.stringify({ trackedItems: openItems, count: openItems.length }, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'hub') {
+      const list = await client.outboxInspect({ limit: 100 });
+      const hubEntries = list.entries.filter(
+        (e) =>
+          e.pinInChannel === true ||
+          (cfg.hubChannelId !== undefined && e.channelId === cfg.hubChannelId) ||
+          (cfg.channels.slack?.hubChannelId !== undefined &&
+            e.channelId === cfg.channels.slack.hubChannelId),
+      );
+      writeOut(
+        `${JSON.stringify(
+          {
+            hubChannelId: cfg.hubChannelId ?? cfg.channels.slack?.hubChannelId ?? null,
+            entries: hubEntries,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return 0;
+    }
+
+    if (cmd === 'lamb') {
+      if (!existsSync(join(paths.dataDir, 'orchestrator.db'))) {
+        writeOut(`${JSON.stringify({ lambs: [] }, null, 2)}\n`);
+        return 0;
+      }
+      const orchStore = new OrchestratorStore(paths.dataDir);
+      try {
+        writeOut(`${JSON.stringify({ lambs: orchStore.listLambRuns() }, null, 2)}\n`);
+      } finally {
+        orchStore.close();
+      }
+      return 0;
+    }
+
+    if (cmd === 'security-log') {
+      const page = await client.readEvents(0, 500, 0);
+      const secEvents = page.events.filter((e) => {
+        const t: unknown = Reflect.get(e.event, 'type');
+        return t === 'intent.judged' || t === 'item.stopped';
       });
+      writeOut(`${JSON.stringify({ events: secEvents.slice(-100) }, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'inbox') {
+      const { state } = await fetchLiveState(client);
+      const inboxItem = getItem(state, 'triage:inbox');
+      writeOut(`${JSON.stringify({ inbox: inboxItem ?? null }, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'thread') {
+      const itemId = parsed.positionals[0];
+      if (itemId === undefined) throw new Error('Usage: sd2 thread <itemId>');
+      const res = await client.queryItem(itemId);
+      writeOut(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'show') {
+      const signalId = parsed.positionals[0];
+      if (signalId === undefined) throw new Error('Usage: sd2 show <signalId>');
+      const [meta, body] = await Promise.all([
+        client.signalGet(signalId),
+        client.signalBody(signalId).catch(() => ({ body: null, bodyBytes: 0, rev: 0 })),
+      ]);
+      writeOut(`${JSON.stringify({ signal: meta.signal, body: body.body }, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'roster') {
+      const { state } = await fetchLiveState(client);
+      const parties = listParties(state);
+      const sessions = listSessions(state);
+      writeOut(`${JSON.stringify({ parties, sessions }, null, 2)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'stop') {
       const itemId = parsed.positionals[0];
       if (itemId === undefined || itemId.trim().length === 0) {
         throw new Error('Usage: sd2 stop <itemId> [--data-dir <dir>]');
       }
-      const cfgDir = getStr(parsed.values, 'config-dir');
-      const dataDirFlag = getStr(parsed.values, 'data-dir');
-      const paths = resolveCliPaths({
-        ...(cfgDir !== undefined ? { configDir: cfgDir } : {}),
-        ...(dataDirFlag !== undefined ? { dataDir: dataDirFlag } : {}),
-      });
-      const cliTok = requireCliToken(paths.dataDir);
-      const client = new SheepdogClient({ dataDir: paths.dataDir, token: cliTok });
       const res = await client.controlSubmit({
         requestId: `cli-stop:${itemId}:${randomUUID()}`,
         kind: 'item_stop',
-        payload: {
-          itemId,
-          reasonCode: 'owner_stop',
-        },
+        payload: { itemId, reasonCode: 'owner_stop' },
       });
       writeOut(`${JSON.stringify(res)}\n`);
       return res.ok ? 0 : 1;
     }
 
-    throw new Error('Usage: sd2 <init|up|doctor|status|items|stop> [options]');
+    if (cmd === 'redeliver') {
+      const deliveryId = parsed.positionals[0];
+      if (deliveryId === undefined) throw new Error('Usage: sd2 redeliver <deliveryId>');
+      const res = await client.controlSubmit({
+        requestId: `cli-redeliver:${deliveryId}:${randomUUID()}`,
+        kind: 'redeliver',
+        payload: { deliveryId },
+      });
+      writeOut(`${JSON.stringify(res)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'session-reset' || cmd === 'close-session' || cmd === 'retire') {
+      const partyId = parsed.positionals[0];
+      if (partyId === undefined) throw new Error(`Usage: sd2 ${cmd} <partyId>`);
+      const kind =
+        cmd === 'session-reset'
+          ? 'session_reset'
+          : cmd === 'close-session'
+            ? 'close_session'
+            : 'retire';
+      const res = await client.controlSubmit({
+        requestId: `cli-${cmd}:${partyId}:${randomUUID()}`,
+        kind,
+        payload: { partyId },
+      });
+      writeOut(`${JSON.stringify(res)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'inbox-clear' || cmd === 'reload') {
+      const res = await client.controlSubmit({
+        requestId: `cli-${cmd}:${randomUUID()}`,
+        kind: cmd === 'inbox-clear' ? 'inbox_clear' : 'reload',
+        payload: {},
+      });
+      writeOut(`${JSON.stringify(res)}\n`);
+      return 0;
+    }
+
+    if (cmd === 'loop') {
+      const sub = parsed.positionals[0];
+      const loopId = parsed.positionals[1];
+      const loopsDir = getStr(parsed.values, 'loops-dir') ?? cfg.loopsDir;
+
+      if (sub === 'list' || sub === 'show') {
+        if (loopsDir === undefined) {
+          writeOut(`${JSON.stringify({ loops: [], note: 'loopsDir not configured' }, null, 2)}\n`);
+          return 0;
+        }
+        const orchStore = new OrchestratorStore(paths.dataDir);
+        try {
+          const engine = new LoopEngine({ loopsDir, db: orchStore.db });
+          if (sub === 'list') {
+            writeOut(`${JSON.stringify({ loops: engine.listSummaries() }, null, 2)}\n`);
+            return 0;
+          }
+          if (loopId === undefined) throw new Error('Usage: sd2 loop show <loopId>');
+          const summary = engine.listSummaries().find((s) => s.manifest.id === loopId);
+          writeOut(
+            `${JSON.stringify(
+              {
+                summary: summary ?? null,
+                items: engine.store.listLoopItems(loopId),
+                runs: engine.store.listRuns(loopId, 20),
+                memory: engine.store.listMemory(loopId),
+              },
+              null,
+              2,
+            )}\n`,
+          );
+          return 0;
+        } finally {
+          orchStore.close();
+        }
+      }
+
+      if (loopId === undefined) {
+        throw new Error(
+          'Usage: sd2 loop <list|show|run|item|set-autonomy|pause|resume|approve|clear> [loopId]',
+        );
+      }
+
+      if (sub === 'run') {
+        const res = await client.controlSubmit({
+          requestId: `cli-loop-run:${loopId}:${randomUUID()}`,
+          kind: 'loop_run',
+          payload: { loopId, force: getBool(parsed.values, 'force') },
+        });
+        writeOut(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (sub === 'approve') {
+        const res = await client.controlSubmit({
+          requestId: `cli-loop-approve:${loopId}:${randomUUID()}`,
+          kind: 'loop_approve',
+          payload: { loopId, approvedBy: 'owner' },
+        });
+        writeOut(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (sub === 'pause' || sub === 'resume' || sub === 'clear') {
+        const kind =
+          sub === 'pause' ? 'loop_pause' : sub === 'resume' ? 'loop_resume' : 'loop_clear';
+        const res = await client.controlSubmit({
+          requestId: `cli-loop-${sub}:${loopId}:${randomUUID()}`,
+          kind,
+          payload: { loopId },
+        });
+        writeOut(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (sub === 'set-autonomy') {
+        const autonomy = parsed.positionals[2];
+        if (autonomy !== 'shadow' && autonomy !== 'supervised' && autonomy !== 'autonomous') {
+          throw new Error('Usage: sd2 loop set-autonomy <loopId> <shadow|supervised|autonomous>');
+        }
+        const res = await client.controlSubmit({
+          requestId: `cli-loop-aut:${loopId}:${randomUUID()}`,
+          kind: 'loop_set_autonomy',
+          payload: { loopId, autonomy },
+        });
+        writeOut(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (sub === 'item') {
+        const itemKey = parsed.positionals[2];
+        const status = getStr(parsed.values, 'status') ?? parsed.positionals[3];
+        if (
+          itemKey === undefined ||
+          (status !== 'active' && status !== 'closed' && status !== 'exempted')
+        ) {
+          throw new Error(
+            'Usage: sd2 loop item <loopId> <itemKey> --status <active|closed|exempted>',
+          );
+        }
+        const stage = getStr(parsed.values, 'stage');
+        const summary = getStr(parsed.values, 'summary');
+        const res = await client.controlSubmit({
+          requestId: `cli-loop-item:${loopId}:${itemKey}:${randomUUID()}`,
+          kind: 'loop_item',
+          payload: {
+            loopId,
+            itemKey,
+            status,
+            ...(stage !== undefined ? { stage } : {}),
+            ...(summary !== undefined ? { summary } : {}),
+          },
+        });
+        writeOut(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      throw new Error(`Unknown loop subcommand '${sub ?? ''}'`);
+    }
+
+    throw new Error(
+      'Usage: sd2 <init|up|doctor|status|version|web-link|sessions|board|items|pending|escalations|watches|acks|actions|notices|track|hub|lamb|security-log|inbox|thread|show|roster|observe|stop|redeliver|session-reset|close-session|retire|inbox-clear|reload|loop> [options]',
+    );
   } catch (err) {
     process.stderr.write(`sd2 error: ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;

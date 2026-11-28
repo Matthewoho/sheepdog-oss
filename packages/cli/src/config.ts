@@ -25,6 +25,12 @@ export const CliConfigSchema = z
     version: z.literal(1),
     ownerPartyId: z.string().min(1).default('owner'),
     profilePath: z.string().min(1).optional(),
+    loopsDir: z.string().min(1).optional(),
+    lambDir: z.string().min(1).optional(),
+    alertChannelId: z.string().min(1).optional(),
+    hubChannelId: z.string().min(1).optional(),
+    observeFallbackWebhookUrl: z.string().url().optional(),
+    extraOutboundGatesModule: z.string().min(1).optional(),
     web: z
       .object({
         enabled: z.boolean().default(true),
@@ -39,8 +45,13 @@ export const CliConfigSchema = z
           .object({
             enabled: z.boolean().default(false),
             botTokenRef: EnvRefSchema.default('env:SHEEPDOG2_SLACK_BOT_TOKEN'),
+            userTokenRef: EnvRefSchema.optional(),
             appTokenRef: EnvRefSchema.default('env:SHEEPDOG2_SLACK_APP_TOKEN'),
             signingSecretRef: EnvRefSchema.optional(),
+            ownerUserId: z.string().min(1).optional(),
+            hubChannelId: z.string().min(1).optional(),
+            alertChannelId: z.string().min(1).optional(),
+            mediaDir: z.string().min(1).optional(),
             apiBaseUrl: z.string().url().optional(),
           })
           .strict()

@@ -3261,7 +3261,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           const asks = outboxStore.listPendingAsks(limit);
           const counts = outboxStore.countByStatus();
           // Spec 007 §0.1: `system:cli` receives redacted outbox.inspect with NO action tokenIds!
-          const redactTokens = principal === 'system:cli';
+          const redactTokens = principal !== 'system:channel' && principal !== 'system:admin';
           return {
             ok: true,
             result: {

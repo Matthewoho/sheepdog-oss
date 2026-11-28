@@ -151,8 +151,80 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         risk: { type: 'string' },
         rollback: { type: 'string' },
         floor: { type: 'string' },
+        identity: { type: 'string', enum: ['auto', 'bot', 'user'] },
+        startCard: { type: 'boolean' },
+        threadKey: { type: 'string' },
+        lastSeenSignalSeq: { type: 'integer', minimum: 0 },
+        acknowledgeLatestSeq: { type: 'boolean' },
       },
       required: ['kind', 'body', 'channelKind'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sheepdog_forward',
+    description:
+      'Forward a signal from the triage bus to a specialist party. Daemon verifies ownerVerified authoritatively from ledger.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        signalId: { type: 'string' },
+        targetParty: { type: 'string' },
+        note: { type: 'string' },
+      },
+      required: ['signalId', 'targetParty'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sheepdog_tell',
+    description: 'Send a rate-limited internal peer message to another registered party.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetParty: { type: 'string' },
+        message: { type: 'string' },
+      },
+      required: ['targetParty', 'message'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sheepdog_duty',
+    description: 'Read live flock duty summary (open sessions, active items, queued deliveries).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'sheepdog_lamb',
+    description:
+      'Prepare, spawn, cancel, or report on a read-only lamb subagent. Lamb tokens are isolated and cannot call sheepdog_say.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['prepare', 'spawn', 'cancel', 'report'] },
+        lambId: { type: 'string' },
+        itemId: { type: 'string' },
+        taskMarkdown: { type: 'string' },
+        summary: { type: 'string' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sheepdog_loop_item',
+    description: 'Update a declarative loop item lifecycle state (active, closed, exempted).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        loopId: { type: 'string' },
+        itemKey: { type: 'string' },
+        status: { type: 'string', enum: ['active', 'closed', 'exempted'] },
+        stage: { type: 'string' },
+        summary: { type: 'string' },
+        nextCheckAt: { type: 'integer', minimum: 0 },
+      },
+      required: ['loopId', 'itemKey', 'status'],
       additionalProperties: false,
     },
   },
@@ -229,6 +301,47 @@ const SayArgsSchema = z
     risk: z.string().optional(),
     rollback: z.string().optional(),
     floor: z.string().optional(),
+    identity: z.enum(['auto', 'bot', 'user']).optional(),
+    startCard: z.boolean().optional(),
+    threadKey: z.string().min(1).optional(),
+    lastSeenSignalSeq: z.number().int().min(0).optional(),
+    acknowledgeLatestSeq: z.boolean().optional(),
+  })
+  .strict();
+
+const ForwardArgsSchema = z
+  .object({
+    signalId: z.string().min(1),
+    targetParty: z.string().min(1),
+    note: z.string().max(2000).optional(),
+  })
+  .strict();
+
+const TellArgsSchema = z
+  .object({
+    targetParty: z.string().min(1),
+    message: z.string().min(1).max(4000),
+  })
+  .strict();
+
+const LambArgsSchema = z
+  .object({
+    action: z.enum(['prepare', 'spawn', 'cancel', 'report']),
+    lambId: z.string().min(1).optional(),
+    itemId: z.string().min(1).optional(),
+    taskMarkdown: z.string().max(32_000).optional(),
+    summary: z.string().max(4000).optional(),
+  })
+  .strict();
+
+const LoopItemArgsSchema = z
+  .object({
+    loopId: z.string().min(1),
+    itemKey: z.string().min(1),
+    status: z.enum(['active', 'closed', 'exempted']),
+    stage: z.string().min(1).optional(),
+    summary: z.string().max(4000).optional(),
+    nextCheckAt: z.number().int().min(0).optional(),
   })
   .strict();
 
@@ -882,6 +995,15 @@ export class SheepdogMcpServer {
                 ...(p.risk !== undefined ? { risk: p.risk } : {}),
                 ...(p.rollback !== undefined ? { rollback: p.rollback } : {}),
                 ...(p.floor !== undefined ? { floor: p.floor } : {}),
+                ...(p.identity !== undefined ? { identity: p.identity } : {}),
+                ...(p.startCard !== undefined ? { startCard: p.startCard } : {}),
+                ...(p.threadKey !== undefined ? { threadKey: p.threadKey } : {}),
+                ...(p.lastSeenSignalSeq !== undefined
+                  ? { lastSeenSignalSeq: p.lastSeenSignalSeq }
+                  : {}),
+                ...(p.acknowledgeLatestSeq !== undefined
+                  ? { acknowledgeLatestSeq: p.acknowledgeLatestSeq }
+                  : {}),
               },
               this.rpcTimeoutMs,
             );
@@ -902,6 +1024,148 @@ export class SheepdogMcpServer {
           },
           true,
         );
+      }
+
+      case 'sheepdog_duty': {
+        const res = await this.client.queryDuty(this.rpcTimeoutMs);
+        return makeToolResult(res);
+      }
+
+      case 'sheepdog_forward': {
+        const binding = this.resolveSessionBinding(meta);
+        if (!binding.isBound) {
+          return makeToolResult(
+            { ok: false, error: 'session_unbound', message: 'Forward requires a bound session' },
+            true,
+          );
+        }
+        const parsed = ForwardArgsSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: parsed.error.issues[0]?.message },
+            true,
+          );
+        }
+        const res = await this.client.controlSubmit(
+          {
+            requestId: `mcp-fwd:${randomUUID()}`,
+            kind: 'forward',
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+            payload: {
+              signalId: parsed.data.signalId,
+              targetParty: parsed.data.targetParty,
+              ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
+            },
+          },
+          this.rpcTimeoutMs,
+        );
+        return makeToolResult(res);
+      }
+
+      case 'sheepdog_tell': {
+        const binding = this.resolveSessionBinding(meta);
+        if (!binding.isBound) {
+          return makeToolResult(
+            { ok: false, error: 'session_unbound', message: 'Tell requires a bound session' },
+            true,
+          );
+        }
+        const parsed = TellArgsSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: parsed.error.issues[0]?.message },
+            true,
+          );
+        }
+        const res = await this.client.controlSubmit(
+          {
+            requestId: `mcp-tell:${randomUUID()}`,
+            kind: 'tell',
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+            payload: {
+              targetParty: parsed.data.targetParty,
+              message: parsed.data.message,
+            },
+          },
+          this.rpcTimeoutMs,
+        );
+        return makeToolResult(res);
+      }
+
+      case 'sheepdog_lamb': {
+        const binding = this.resolveSessionBinding(meta);
+        const parsed = LambArgsSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: parsed.error.issues[0]?.message },
+            true,
+          );
+        }
+        if (parsed.data.action !== 'report' && !binding.isBound) {
+          return makeToolResult(
+            { ok: false, error: 'session_unbound', message: 'Lamb management requires a bound session' },
+            true,
+          );
+        }
+        const kindMap = {
+          prepare: 'lamb_prepare',
+          spawn: 'lamb_spawn',
+          cancel: 'lamb_cancel',
+          report: 'lamb_report',
+        } as const;
+        const res = await this.client.controlSubmit(
+          {
+            requestId: `mcp-lamb:${randomUUID()}`,
+            kind: kindMap[parsed.data.action],
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+            payload: {
+              ...(parsed.data.lambId !== undefined ? { lambId: parsed.data.lambId } : {}),
+              ...(parsed.data.itemId !== undefined ? { itemId: parsed.data.itemId } : {}),
+              ...(parsed.data.taskMarkdown !== undefined
+                ? { taskMarkdown: parsed.data.taskMarkdown }
+                : {}),
+              ...(parsed.data.summary !== undefined ? { summary: parsed.data.summary } : {}),
+            },
+          },
+          this.rpcTimeoutMs,
+        );
+        return makeToolResult(res);
+      }
+
+      case 'sheepdog_loop_item': {
+        const binding = this.resolveSessionBinding(meta);
+        if (!binding.isBound) {
+          return makeToolResult(
+            { ok: false, error: 'session_unbound', message: 'Loop item update requires a bound session' },
+            true,
+          );
+        }
+        const parsed = LoopItemArgsSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return makeToolResult(
+            { ok: false, error: 'invalid_arguments', message: parsed.error.issues[0]?.message },
+            true,
+          );
+        }
+        const res = await this.client.controlSubmit(
+          {
+            requestId: `mcp-loop-item:${randomUUID()}`,
+            kind: 'loop_item',
+            ...(binding.sessionId !== undefined ? { sessionId: binding.sessionId } : {}),
+            payload: {
+              loopId: parsed.data.loopId,
+              itemKey: parsed.data.itemKey,
+              status: parsed.data.status,
+              ...(parsed.data.stage !== undefined ? { stage: parsed.data.stage } : {}),
+              ...(parsed.data.summary !== undefined ? { summary: parsed.data.summary } : {}),
+              ...(parsed.data.nextCheckAt !== undefined
+                ? { nextCheckAt: parsed.data.nextCheckAt }
+                : {}),
+            },
+          },
+          this.rpcTimeoutMs,
+        );
+        return makeToolResult(res);
       }
 
       default:

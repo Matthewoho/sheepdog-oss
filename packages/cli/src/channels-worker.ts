@@ -467,6 +467,10 @@ async function main(): Promise<void> {
             await drainSpoolBatch(drainOptions);
             return { ok: true, sourceId };
           },
+          async redeemBootstrapCode(code: string) {
+            const res = await client.webRedeemBootstrapCode({ code });
+            return res.ok;
+          },
         };
 
         if (cfg.webEnabled) {
@@ -475,6 +479,7 @@ async function main(): Promise<void> {
             port: cfg.webPort,
             backend,
           });
+          await client.webRegisterEndpoint({ webUrl: webServer.baseUrl }).catch(() => undefined);
         }
 
         spoolDrainTimer = setInterval(() => {

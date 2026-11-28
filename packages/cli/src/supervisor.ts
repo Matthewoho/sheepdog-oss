@@ -30,6 +30,8 @@ export interface SupervisorOptions {
   readonly dataDir: string;
   /** Optional override for tests; by default rotated fresh per `sd2 up` boot in memory only (Spec 007 P0-A). */
   readonly channelToken?: string;
+  /** Optional override for tests; by default rotated fresh per `sd2 up` boot in memory only (Spec 007 P0-A). */
+  readonly orchestratorToken?: string;
   readonly ownerPartyId: string;
   readonly shadowMode: boolean;
   readonly webEnabled: boolean;
@@ -37,7 +39,13 @@ export interface SupervisorOptions {
   readonly approvalChannelIds: readonly string[];
   readonly alertChannelIds?: readonly string[];
   readonly loopsDir?: string;
+  readonly lambDir?: string;
+  readonly extraOutboundGatesModule?: string;
+  readonly ownerBotDmChannelId?: string | null;
+  readonly verifiedOwnerOnlyHubIds?: readonly string[];
+  readonly alertChannelId?: string | null;
   readonly enableExternalInbound: boolean;
+  readonly enableOrchestrator?: boolean;
   readonly channelsConfig?: CliConfig['channels'];
   readonly profilePath?: string;
   readonly slackInternalUserIds?: readonly string[];
@@ -46,12 +54,14 @@ export interface SupervisorOptions {
 export interface SupervisedRuntimeHandle {
   readonly daemonPid: number;
   readonly channelsPid: number;
+  readonly orchestratorPid: number | null;
   readonly sockPath: string;
   readonly epoch: number;
   readonly webUrl: string | null;
+  /** Retained internally for tests only; NEVER printed by `sd2 up` stdout (use `sd2 web-link`). */
   readonly bootstrapUrl: string | null;
   readonly webPort: number | null;
-  /** Resolves with non-zero exit code if either supervised child crashes unexpectedly. */
+  /** Resolves with non-zero exit code if any supervised child crashes unexpectedly. */
   readonly unexpectedExit: Promise<number>;
   stop(): Promise<void>;
 }
@@ -159,16 +169,18 @@ function stopChildOrderly(child: ManagedChild, timeoutMs = 8_000): Promise<void>
 }
 
 /**
- * Two-process supervisor (Spec 006 §3.8):
- * 1. Spawns isolated `daemon-worker` (`sd2d`) in its own process group with scrubbed env (ZERO platform secrets).
- * 2. Spawns isolated `channels-worker` (`sd2-channels`) in its own process group, passing `system:channel` token via stdin.
- * 3. On `stop()`, shuts down in strict order: channels-worker (stop inbound -> drain/ack outbox -> stop Web) BEFORE `sd2d`.
+ * Three-process supervisor (Spec 007 I-007-6):
+ * 1. Spawns isolated `daemon-worker` (`sd2d`) with scrubbed env (ZERO platform secrets).
+ * 2. Spawns isolated `channels-worker` (`sd2-channels`) with per-boot rotated `system:channel` token via stdin.
+ * 3. Spawns isolated `orchestrator-worker` (`sd2-orchestrator`) with scrubbed env + per-boot rotated `system:orchestrator` token via stdin.
+ * 4. On `stop()`, shuts down in strict 3-stage order: `orchestrator -> channels -> sd2d`.
  */
 export async function startSupervisedRuntime(
   options: SupervisorOptions,
 ): Promise<SupervisedRuntimeHandle> {
   const daemonScript = resolveWorkerScript('daemon-worker.js');
   const channelsScript = resolveWorkerScript('channels-worker.js');
+  const orchestratorScript = resolveWorkerScript('orchestrator-worker.js');
 
   const resolvedProfile =
     options.profilePath !== undefined
@@ -183,6 +195,8 @@ export async function startSupervisedRuntime(
 
   // Spec 007 P0-A: Rotate fresh 256-bit per-boot ephemeral tokens in memory (NEVER written to tokens.json!)
   const channelToken = options.channelToken ?? randomBytes(32).toString('hex');
+  const orchestratorToken = options.orchestratorToken ?? randomBytes(32).toString('hex');
+  const enableOrchestrator = options.enableOrchestrator ?? true;
 
   // Process #1: sd2d (scrubbed env — ZERO SLACK_*/LARK_*/TELEGRAM_* secrets!)
   const daemonChild = spawn(process.execPath, [daemonScript], {
@@ -192,6 +206,8 @@ export async function startSupervisedRuntime(
   });
 
   let channelsChild: ManagedChild | null = null;
+  let orchestratorChild: ManagedChild | null = null;
+
   try {
     const daemonBootstrap = {
       dataDir: options.dataDir,
@@ -199,10 +215,16 @@ export async function startSupervisedRuntime(
       approvalChannelIds: options.approvalChannelIds,
       ...(options.alertChannelIds !== undefined ? { alertChannelIds: options.alertChannelIds } : {}),
       ...(options.loopsDir !== undefined ? { loopsDir: options.loopsDir } : {}),
+      ...(options.extraOutboundGatesModule !== undefined
+        ? { extraOutboundGatesModule: options.extraOutboundGatesModule }
+        : {}),
       ...(options.webEnabled && options.webPort > 0
         ? { protectedLoopbackPorts: [options.webPort] }
         : {}),
-      ephemeralTokens: [{ token: channelToken, principal: 'system:channel' }],
+      ephemeralTokens: [
+        { token: channelToken, principal: 'system:channel' },
+        { token: orchestratorToken, principal: 'system:orchestrator' },
+      ],
     };
     daemonChild.stdin.write(`${JSON.stringify(daemonBootstrap)}\n`);
     const daemonReady = await waitForReadyLine(daemonChild, 'sd2d');
@@ -233,6 +255,34 @@ export async function startSupervisedRuntime(
     const webUrl = typeof chReady.webUrl === 'string' ? chReady.webUrl : null;
     const bootstrapUrl = typeof chReady.bootstrapUrl === 'string' ? chReady.bootstrapUrl : null;
     const webPort = typeof chReady.webPort === 'number' ? chReady.webPort : null;
+    const resolvedOwnerDm =
+      typeof chReady.ownerBotDmChannelId === 'string'
+        ? chReady.ownerBotDmChannelId
+        : (options.ownerBotDmChannelId ?? null);
+
+    // Process #3: sd2-orchestrator (scrubbed env + per-boot rotated system:orchestrator token via stdin!)
+    if (enableOrchestrator) {
+      orchestratorChild = spawn(process.execPath, [orchestratorScript], {
+        detached: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: buildScrubbedDaemonEnv(process.env),
+      });
+      orchestratorChild.stdin.write(
+        `${JSON.stringify({
+          dataDir: options.dataDir,
+          orchestratorToken,
+          ...(options.profilePath !== undefined ? { profilePath: options.profilePath } : {}),
+          ...(options.loopsDir !== undefined ? { loopsDir: options.loopsDir } : {}),
+          ...(options.lambDir !== undefined ? { lambDir: options.lambDir } : {}),
+          ownerBotDmChannelId: resolvedOwnerDm,
+          ...(options.verifiedOwnerOnlyHubIds !== undefined
+            ? { verifiedOwnerOnlyHubIds: options.verifiedOwnerOnlyHubIds }
+            : {}),
+          ...(options.alertChannelId !== undefined ? { alertChannelId: options.alertChannelId } : {}),
+        })}\n`,
+      );
+      await waitForReadyLine(orchestratorChild, 'sd2-orchestrator');
+    }
 
     let stopped = false;
     let resolveUnexpected: ((code: number) => void) | null = null;
@@ -243,14 +293,16 @@ export async function startSupervisedRuntime(
     const stopAll = async (): Promise<void> => {
       if (stopped) return;
       stopped = true;
-      // Strict 3-stage orderly shutdown: channels worker drains & acks BEFORE daemon stops!
+      // Strict 3-stage orderly shutdown (I-007-6): orchestrator -> channels -> sd2d!
+      if (orchestratorChild !== null) {
+        await stopChildOrderly(orchestratorChild);
+      }
       if (channelsChild !== null) {
         await stopChildOrderly(channelsChild);
       }
       await stopChildOrderly(daemonChild);
     };
 
-    // Crash supervision: if either child exits unexpectedly, cleanly stop sibling & resolve unexpectedExit!
     const handleChildCrash = (): void => {
       if (!stopped) {
         void stopAll().finally(() => {
@@ -260,10 +312,12 @@ export async function startSupervisedRuntime(
     };
     daemonChild.once('exit', handleChildCrash);
     channelsChild.once('exit', handleChildCrash);
+    orchestratorChild?.once('exit', handleChildCrash);
 
     return {
       daemonPid: daemonChild.pid ?? -1,
       channelsPid: channelsChild.pid ?? -1,
+      orchestratorPid: orchestratorChild?.pid ?? null,
       sockPath,
       epoch,
       webUrl,
@@ -273,6 +327,9 @@ export async function startSupervisedRuntime(
       stop: stopAll,
     };
   } catch (err) {
+    if (orchestratorChild !== null) {
+      await stopChildOrderly(orchestratorChild).catch(() => undefined);
+    }
     if (channelsChild !== null) {
       await stopChildOrderly(channelsChild).catch(() => undefined);
     }
