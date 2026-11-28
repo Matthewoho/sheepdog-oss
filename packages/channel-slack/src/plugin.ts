@@ -231,6 +231,27 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
   const botInChannelCache = new Map<string, boolean>();
   const userInfoCache = new Map<string, CachedUserInfo>();
   const activeMediaDownloads = new Set<Promise<void>>();
+  const trackedThreadRoots = new Map<string, Set<string>>();
+  const MAX_TRACKED_THREADS_PER_CHANNEL = 50;
+
+  function trackThreadRoot(rawChannelId: string, threadTs: string | undefined): void {
+    if (threadTs === undefined || threadTs.trim().length === 0) return;
+    const chId = rawChannelId.startsWith('slack:') ? rawChannelId.slice(6) : rawChannelId;
+    let set = trackedThreadRoots.get(chId);
+    if (set === undefined) {
+      set = new Set<string>();
+      trackedThreadRoots.set(chId, set);
+    }
+    if (set.has(threadTs)) {
+      set.delete(threadTs);
+    }
+    set.add(threadTs);
+    while (set.size > MAX_TRACKED_THREADS_PER_CHANNEL) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+      else break;
+    }
+  }
 
   function trackOutboundId(outboxId: string): void {
     knownOutboundIds.add(outboxId);
@@ -513,6 +534,10 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
       const normalized = normalizeSlackEvent(rawEvent, buildNormalizeContext());
       if (normalized !== null) {
         eventsToSpool.push(normalized);
+        if (normalized.type === 'message_upsert') {
+          const thrRoot = getStr(rawEventObj, 'thread_ts') ?? getStr(rawEventObj, 'ts');
+          trackThreadRoot(normalized.channelId, thrRoot);
+        }
         if (normalized.type === 'message_upsert' && !normalized.isSelfBot) {
           const files = extractSlackFiles(rawEvent);
           if (files.length > 0) {
@@ -666,7 +691,9 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
 
     for (const [chId, meta] of channelMap.entries()) {
       if (isAborted()) break;
-      const activeThreadRoots = new Set<string>();
+      // Seed activeThreadRoots with recently tracked threads so replies posted during disconnect
+      // to pre-disconnect older parent threads (`ts < oldestStr`) are ALWAYS caught up (U-009)!
+      const activeThreadRoots = new Set<string>(trackedThreadRoots.get(chId) ?? []);
       let cursor: string | undefined;
 
       // 1. Paginated conversations.history with include_all_metadata=true

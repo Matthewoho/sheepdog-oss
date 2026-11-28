@@ -58,12 +58,23 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
       if (rParsed !== null && typeof rParsed === 'object') {
         const action: unknown = Reflect.get(rParsed, 'action');
         const emoji: unknown = Reflect.get(rParsed, 'emoji');
-        const targetMessageTs: unknown = Reflect.get(rParsed, 'targetMessageTs');
+        const rawTarget: unknown =
+          Reflect.get(rParsed, 'targetMessageTs') ?? Reflect.get(rParsed, 'sourceId');
+        let targetMessageTs =
+          typeof rawTarget === 'string' && rawTarget.length > 0 ? rawTarget : '';
+        if (entry.channelId !== null && targetMessageTs.startsWith(`${entry.channelId}:`)) {
+          targetMessageTs = targetMessageTs.slice(entry.channelId.length + 1);
+        } else if (targetMessageTs.includes(':')) {
+          const parts = targetMessageTs.split(':');
+          const last = parts[parts.length - 1];
+          if (last !== undefined && /^\d+(?:\.\d+)?$/.test(last)) {
+            targetMessageTs = last;
+          }
+        }
         if (
           (action === 'add' || action === 'remove') &&
           typeof emoji === 'string' &&
           emoji.length > 0 &&
-          typeof targetMessageTs === 'string' &&
           targetMessageTs.length > 0
         ) {
           reactionOp = { action, emoji, targetMessageTs };

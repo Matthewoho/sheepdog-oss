@@ -342,8 +342,8 @@ export function handleItemClose(
   }
 
   const isOwner = hasRole(state, cmd.actor, 'owner');
-  if (cmd.actor !== item.responsible && !isOwner) {
-    return reject('forbidden', 'Only current responsible party or owner may close an item');
+  if (cmd.actor !== 'system' && cmd.actor !== item.responsible && !isOwner) {
+    return reject('forbidden', 'Only current responsible party, owner, or system may close an item');
   }
 
   if (cmd.payload.terminateOpen === true && !isOwner) {

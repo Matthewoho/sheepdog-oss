@@ -331,6 +331,7 @@ export interface OutboxStore {
     now: number,
   ): ConsumeCardActionTokenResult;
   clearActionTokensForOutbox(outboxId: string, consumedBy: string, now: number): number;
+  invalidateOpenApproveTokensForChannel(channelId: string, consumedBy: string, now: number): number;
   listActionTokensForAsk(askRef: string): readonly ActionTokenRow[];
   listActionTokensForOutbox(outboxId: string, onlyUnconsumed?: boolean): readonly ActionTokenRow[];
   upsertAudienceCache(
@@ -1948,6 +1949,21 @@ export function openOutboxStore(dataDir: string): OutboxStore {
           WHERE outbox_id = ? AND consumed_at IS NULL
         `)
         .run(now, consumedBy, outboxId);
+      return Number(res.changes);
+    },
+
+    invalidateOpenApproveTokensForChannel(
+      channelId: string,
+      consumedBy: string,
+      now: number,
+    ): number {
+      const res = db
+        .prepare(`
+          UPDATE action_tokens
+          SET consumed_at = ?, consumed_by = ?
+          WHERE expected_channel_id = ? AND action_kind = 'approve' AND consumed_at IS NULL
+        `)
+        .run(now, consumedBy, channelId);
       return Number(res.changes);
     },
 

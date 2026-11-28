@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -252,21 +253,32 @@ async function main(): Promise<void> {
                   : {}),
                 getWatermark: () => spoolCursorRef.getCursor('slack:watermark'),
                 setWatermark: (ts: string) => spoolCursorRef.setCursor('slack:watermark', ts),
+                onMediaDownloaded: (signalId, attachment) => {
+                  try {
+                    const mediaIndexPath = join(cfg.dataDir, 'media-attachments.jsonl');
+                    appendFileSync(
+                      mediaIndexPath,
+                      `${JSON.stringify({ signalId, attachment, at: Date.now() })}\n`,
+                      { encoding: 'utf8', mode: 0o600 },
+                    );
+                  } catch (err) {
+                    process.stderr.write(
+                      `${JSON.stringify({ level: 'warn', event: 'media_index_write_failed', signalId, error: redactor.redact(err instanceof Error ? err.message : String(err)) })}\n`,
+                    );
+                  }
+                },
+                onMediaRejected: (signalId, fileId, reason) => {
+                  process.stderr.write(
+                    `${JSON.stringify({ level: 'warn', event: 'media_download_rejected', signalId, fileId, reason: redactor.redact(reason) })}\n`,
+                  );
+                },
                 onHubOwnerOnlyRevoked: (hubCh, reason) => {
-                  const target =
-                    resolvedOwnerBotDmChannelId ??
-                    slackCfg.alertChannelId ??
-                    'web:control';
-                  void client
-                    .noticeSubmit({
-                      mode: 'notice',
-                      partyId: 'system',
-                      outboxId: `hub_owner_only_revoked:${hubCh}:${String(Math.floor(Date.now() / 60_000))}`,
-                      channelId: target,
-                      title: 'Hub Security Alert',
-                      body: `Hub channel '${hubCh}' is no longer owner-only (${reason}). Approval buttons and mirroring have been halted immediately.`,
-                    })
-                    .catch(() => undefined);
+                  // Trigger authoritative audience refresh into sd2d so sd2d atomically invalidates
+                  // open Hub approve tokens AND emits the owner security alert (I-007-4 / P1-1)!
+                  process.stderr.write(
+                    `${JSON.stringify({ level: 'warn', event: 'hub_owner_only_revoked', hubChannelId: hubCh, reason: redactor.redact(reason) })}\n`,
+                  );
+                  void registry.refreshAudience(hubCh, client, rootAc.signal).catch(() => undefined);
                 },
                 redactor,
               });
@@ -401,6 +413,14 @@ async function main(): Promise<void> {
               })
               .catch(() => undefined);
           }
+          // Probe configured Hub channel audience on startup so ownerOnly status is cached immediately!
+          const configuredHub = cfg.channelsConfig.slack?.hubChannelId;
+          if (configuredHub !== undefined && configuredHub.trim().length > 0) {
+            const canonicalHub = configuredHub.startsWith('slack:')
+              ? configuredHub
+              : `slack:${configuredHub}`;
+            await registry.refreshAudience(canonicalHub, client, rootAc.signal).catch(() => undefined);
+          }
         }
 
         if (cfg.enableExternalInbound && !cfg.shadowMode) {
@@ -476,7 +496,7 @@ async function main(): Promise<void> {
                     }))
                   : [],
               deliveries: dutyRes !== null ? [...dutyRes.pendingDeliveries] : [],
-              loops: [],
+              loops: dutyRes?.loops !== undefined ? [...dutyRes.loops] : [],
               ops: {
                 registeredPlatforms: registry.list().map((p) => p.platform),
                 openSessionsCount: dutyRes?.sessions.length ?? 0,

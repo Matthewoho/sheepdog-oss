@@ -187,6 +187,7 @@ async function main(): Promise<void> {
           dataDir: cfg.dataDir,
           tickIntervalMs: 1000,
           queuePollIntervalMs: 250,
+          bodyRetentionMs: 7 * 24 * 60 * 60 * 1000,
           ...(cfg.ephemeralTokens !== undefined ? { ephemeralTokens: cfg.ephemeralTokens } : {}),
           gate: {
             profile,

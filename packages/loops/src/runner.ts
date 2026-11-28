@@ -73,6 +73,7 @@ export interface LoopEngineHooks {
 export interface LoopEngineOptions {
   readonly loopsDir: string;
   readonly db: DatabaseSync;
+  readonly readOnly?: boolean;
   readonly secretEnv?: Readonly<Record<string, string | undefined>>;
   readonly clock?: () => number;
   readonly hooks?: LoopEngineHooks;
@@ -261,7 +262,7 @@ export class LoopEngine {
 
   constructor(options: LoopEngineOptions) {
     this.loopsDir = options.loopsDir;
-    this.store = new LoopStore(options.db);
+    this.store = new LoopStore(options.db, { ...(options.readOnly === true ? { readOnly: true } : {}) });
     this.secretEnv = options.secretEnv ?? process.env;
     this.clock = options.clock ?? (() => Date.now());
     this.hooks = options.hooks ?? {};
@@ -272,9 +273,11 @@ export class LoopEngine {
     readonly errors: readonly { readonly dirName: string; readonly error: string }[];
   } {
     const res = discoverLoopManifests(this.loopsDir);
-    const now = this.clock();
-    for (const m of res.manifests) {
-      this.store.ensureLoopState(m.id, m.frontmatter.autonomy, now);
+    if (!this.store.readOnly) {
+      const now = this.clock();
+      for (const m of res.manifests) {
+        this.store.ensureLoopState(m.id, m.frontmatter.autonomy, now);
+      }
     }
     return res;
   }
@@ -318,7 +321,22 @@ export class LoopEngine {
     const { manifests } = this.discover();
     const now = this.clock();
     return manifests.map((manifest) => {
-      const state = this.store.ensureLoopState(manifest.id, manifest.frontmatter.autonomy, now);
+      const state: LoopStateRow = this.store.readOnly
+        ? (this.store.getLoopState(manifest.id) ?? {
+            loopId: manifest.id,
+            autonomy: manifest.frontmatter.autonomy,
+            paused: false,
+            pauseReason: null,
+            lastRunAt: null,
+            lastSuccessAt: null,
+            lastFindingAt: null,
+            nextDueAt: null,
+            consecutiveEmpty: 0,
+            consecutiveErrors: 0,
+            lastError: null,
+            updatedAt: now,
+          })
+        : this.store.ensureLoopState(manifest.id, manifest.frontmatter.autonomy, now);
       const approved = this.store.getApprovedHash(manifest.id);
       const hashApproved = approved !== undefined && approved.approvedSha256 === manifest.dirSha256;
       const activeItemsCount = this.store.listLoopItems(manifest.id, 'active').length;

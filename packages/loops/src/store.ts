@@ -123,9 +123,14 @@ function parseRunStatus(raw: string): LoopRunRow['status'] {
  */
 export class LoopStore {
   private readonly db: DatabaseSync;
+  readonly readOnly: boolean;
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DatabaseSync, options: { readonly readOnly?: boolean } = {}) {
     this.db = db;
+    this.readOnly = options.readOnly === true;
+    if (this.readOnly) {
+      return;
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS loop_state (
         loop_id TEXT PRIMARY KEY,

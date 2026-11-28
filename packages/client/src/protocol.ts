@@ -1226,6 +1226,20 @@ export const DutySessionSummarySchema = z
   .strict();
 export type DutySessionSummary = z.infer<typeof DutySessionSummarySchema>;
 
+export const DutyLoopSummarySchema = z
+  .object({
+    loopId: NonEmptyStringSchema,
+    name: NonEmptyStringSchema,
+    autonomy: z.enum(['shadow', 'supervised', 'autonomous']),
+    paused: z.boolean(),
+    pauseReason: z.string().nullable(),
+    hashApproved: z.boolean(),
+    activeItemsCount: NonNegIntSchema,
+    lastRunAt: NonNegIntSchema.nullable(),
+  })
+  .strict();
+export type DutyLoopSummary = z.infer<typeof DutyLoopSummarySchema>;
+
 export const QueryDutyResultSchema = z
   .object({
     sessions: z.array(DutySessionSummarySchema),
@@ -1270,6 +1284,8 @@ export const QueryDutyResultSchema = z
     ),
     openAsksCount: NonNegIntSchema,
     outboxCounts: OutboxCountsSchema,
+    verifiedOwnerOnlyHubIds: z.array(NonEmptyStringSchema).optional(),
+    loops: z.array(DutyLoopSummarySchema).optional(),
     seq: NonNegIntSchema,
   })
   .strict();

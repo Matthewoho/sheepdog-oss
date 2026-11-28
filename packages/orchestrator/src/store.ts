@@ -76,19 +76,32 @@ function ensureDir0700(dirPath: string): void {
   }
 }
 
+export interface OrchestratorStoreOptions {
+  readonly readOnly?: boolean;
+}
+
 /**
  * Single-writer SQLite store (`<dataDir>/orchestrator.db`, mode 0600, WAL + synchronous = FULL)
  * owned exclusively by `sd2-orchestrator` and shared with `@sheepdog/loops` (I-007-7).
+ * Callers outside `sd2-orchestrator` (such as CLI read commands) MUST pass `{ readOnly: true }`.
  */
 export class OrchestratorStore {
   readonly dbPath: string;
   readonly db: DatabaseSync;
+  readonly readOnly: boolean;
   private closed = false;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options: OrchestratorStoreOptions = {}) {
     const resolved = resolve(dataDir);
-    ensureDir0700(resolved);
+    this.readOnly = options.readOnly === true;
     this.dbPath = join(resolved, 'orchestrator.db');
+    if (this.readOnly) {
+      const uri = `file://${encodeURI(this.dbPath)}?mode=ro`;
+      this.db = new DatabaseSync(uri, { readOnly: true });
+      this.db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;');
+      return;
+    }
+    ensureDir0700(resolved);
     this.db = new DatabaseSync(this.dbPath);
     if (existsSync(this.dbPath)) {
       chmodSync(this.dbPath, 0o600);

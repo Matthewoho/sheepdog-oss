@@ -12,8 +12,8 @@ import {
   readTokens,
   type DaemonHandle,
 } from '@sheepdog/daemon';
-import { EMPTY_BODY_SHA256 } from '@sheepdog/kernel';
-import { STARTER_PROFILE_DATA, compileProfile } from '@sheepdog/profile';
+import { EMPTY_BODY_SHA256, initialState } from '@sheepdog/kernel';
+import { STARTER_PROFILE_DATA, compileProfile, compileProfileSyncCommands } from '@sheepdog/profile';
 import { openOutboxStore, startGatedDaemon } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -838,5 +838,264 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
     // Keep unused import check clean
     expect(EMPTY_BODY_SHA256.length).toBe(64);
     expect(typeof writeFileSync).toBe('function');
+  });
+
+  it('T1 Audit Fixes (P0-3 / P0-5 / P1-1): reactionOpJson sets bare targetMessageTs & Hub ownerOnly revocation invalidates pre-existing approve buttons + alerts owner', async () => {
+    const dataDir = makeTempDir('sd2-audit-p0-');
+    const now = 1_760_000_000_000;
+    const profile = compileProfile({
+      ...STARTER_PROFILE_DATA,
+      lexicon: {
+        ...STARTER_PROFILE_DATA.lexicon,
+        parties: [
+          {
+            id: 'owner',
+            kind: 'seat',
+            roles: ['owner'],
+            displayName: 'Owner',
+            senderRefs: [{ source: 'slack', ref: 'U_OWNER_1' }],
+          },
+          {
+            id: 'triage',
+            kind: 'seat',
+            roles: ['triage'],
+            displayName: 'Triage',
+          },
+          {
+            id: 'worker',
+            kind: 'seat',
+            roles: [],
+            displayName: 'Worker',
+          },
+        ],
+      },
+    });
+
+    const daemon = await startGatedDaemon({
+      dataDir,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      clock: () => now,
+      gate: {
+        profile,
+        profileStateDir: dataDir,
+        approvalChannelIds: ['web:control', 'slack:C0HUB9999'],
+      },
+    });
+
+    try {
+      const adminTok = addToken(dataDir, 'system:admin').token;
+      const chTok = addToken(dataDir, 'system:channel').token;
+      const orchTok = addToken(dataDir, 'system:orchestrator').token;
+      const workerTok = addToken(dataDir, 'party:worker').token;
+      const adminClient = new SheepdogClient({ dataDir, token: adminTok });
+      const chClient = new SheepdogClient({ dataDir, token: chTok });
+      const orchClient = new SheepdogClient({ dataDir, token: orchTok });
+      const workerClient = new SheepdogClient({ dataDir, token: workerTok });
+
+      const plan = compileProfileSyncCommands(initialState(), profile, 0);
+      expect(plan.ok).toBe(true);
+      if (plan.ok) {
+        for (const cmd of plan.commands) {
+          await adminClient.submit({ id: cmd.id, type: cmd.type, actor: 'system', payload: cmd.payload });
+        }
+      }
+
+      // Pin owner DM and verify Hub as ownerOnly=true initially
+      await chClient.audienceUpsert({
+        channelId: 'slack:D0OWNER99',
+        channelKind: 'dm',
+        hasExternalOrg: false,
+        memberCount: 2,
+        ownerOnly: true,
+        isOwnerBotDm: true,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: 3_600_000,
+      });
+      await chClient.audienceUpsert({
+        channelId: 'slack:C0HUB9999',
+        channelKind: 'group',
+        hasExternalOrg: false,
+        memberCount: 2,
+        ownerOnly: true,
+        isOwnerBotDm: false,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: 3_600_000,
+      });
+
+      // P0-3: Ingest a Slack signal with channel-prefixed sourceId and submit a reaction notice -> reactionOpJson MUST contain bare targetMessageTs!
+      const pingText = 'ping';
+      await chClient.signalIngest(
+        {
+          id: 'sig-react-1',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: 'sig:slack:C0TEST001:1700001234.567890',
+              source: 'slack',
+              sourceId: 'slack:C0TEST001:1700001234.567890',
+              channel: { id: 'slack:C0TEST001', kind: 'group' },
+              sender: { ref: 'U_COLLEAGUE', kind: 'human' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(pingText),
+              bodyBytes: Buffer.byteLength(pingText),
+            },
+          },
+        },
+        pingText,
+      );
+      const reactRes = await orchClient.noticeSubmit({
+        mode: 'reaction',
+        signalId: 'sig:slack:C0TEST001:1700001234.567890',
+        action: 'add',
+        emoji: 'eyes',
+      });
+      expect(reactRes.ok).toBe(true);
+      const inspectReact = await chClient.outboxInspect({ limit: 50 });
+      const reactEntry = inspectReact.entries.find((e) => e.outboxId === reactRes.outboxId);
+      expect(reactEntry?.reactionOpJson).toBeTruthy();
+      const parsedReact: unknown = JSON.parse(reactEntry!.reactionOpJson!);
+      expect(
+        parsedReact !== null &&
+          typeof parsedReact === 'object' &&
+          Reflect.get(parsedReact, 'targetMessageTs') === '1700001234.567890' &&
+          Reflect.get(parsedReact, 'emoji') === 'eyes',
+      ).toBe(true);
+
+      // P0-5 + P1-1: Issue an approval card onto verified ownerOnly Hub -> then 3rd user joins Hub ->
+      // pre-existing Hub approve button MUST be rejected AND Hub Security Alert MUST be staged!
+      await adminClient.submit({
+        id: 'bind-hub-sess',
+        type: 'session.bind',
+        actor: 'system',
+        payload: {
+          hostSessionRef: 'sess-hub-worker',
+          partyId: 'worker',
+          hostKind: 'antigravity-desktop',
+          lifecycle: 'standing',
+        },
+      });
+      await adminClient.submit({
+        id: 'open-hub-item',
+        type: 'item.open',
+        actor: 'system',
+        payload: { itemId: 'item-hub-1', title: 'External reply approval', responsible: 'worker' },
+      });
+      await adminClient.submit({
+        id: 'plan-hub-del',
+        type: 'delivery.plan',
+        actor: 'system',
+        payload: {
+          deliveryId: 'del-hub-1',
+          targetParty: 'worker',
+          itemId: 'item-hub-1',
+          obligationIds: [],
+          signalIds: [],
+          priority: 'normal',
+          receiptRequired: false,
+        },
+      });
+      await adminClient.submit({
+        id: 'disp-hub-del',
+        type: 'delivery.dispatch',
+        actor: 'system',
+        payload: {
+          deliveryId: 'del-hub-1',
+          attempt: 1,
+          payloadHash: 'a'.repeat(64),
+          payloadBytes: 10,
+          mode: 'turn',
+          hostSessionRef: 'sess-hub-worker',
+        },
+      });
+      await adminClient.submit({
+        id: 'start-hub-del',
+        type: 'delivery.start',
+        actor: 'system',
+        payload: {
+          deliveryId: 'del-hub-1',
+          hostSessionRef: 'sess-hub-worker',
+          evidenceKind: 'host_ack',
+        },
+      });
+      await workerClient.submit({
+        id: 'ack-hub-rules',
+        type: 'delivery.ackRules',
+        actor: 'worker',
+        expectedRev: 3,
+        payload: { deliveryId: 'del-hub-1', state: 'read' },
+      });
+      const askRes = await workerClient.saySubmit({
+        requestId: 'req-hub-ask',
+        deliveryId: 'del-hub-1',
+        kind: 'reply',
+        body: 'Replying to external Slack channel requiring owner approval.',
+        audience: {
+          channelId: 'slack:C0EXT9999',
+          channelKind: 'group',
+          hasExternalOrg: true,
+          memberCount: 5,
+        },
+      });
+      expect(askRes.status).toBe('pending_approval');
+
+      const inspectBefore = await chClient.outboxInspect({ limit: 50 });
+      const hubCard = inspectBefore.entries.find(
+        (e) => e.kind === 'approval_card' && e.channelId === 'slack:C0HUB9999',
+      );
+      expect(hubCard).toBeDefined();
+      const hubApproveBtn = hubCard!.actionButtons?.find((b) => b.actionKind === 'approve');
+      expect(hubApproveBtn?.tokenId).toBeDefined();
+
+      // Confirm query.duty lists the verified Hub BEFORE revocation
+      const dutyBefore = await orchClient.queryDuty();
+      expect(dutyBefore.verifiedOwnerOnlyHubIds).toContain('slack:C0HUB9999');
+
+      // Third member joins Hub -> audience.upsert(ownerOnly: false)
+      await chClient.audienceUpsert({
+        channelId: 'slack:C0HUB9999',
+        channelKind: 'group',
+        hasExternalOrg: false,
+        memberCount: 3,
+        ownerOnly: false,
+        isOwnerBotDm: false,
+        checkedWithTokenKind: 'bot',
+        observedAt: now + 1000,
+        ttlMs: 3_600_000,
+      });
+
+      // query.duty no longer lists the compromised Hub
+      const dutyAfter = await orchClient.queryDuty();
+      expect(dutyAfter.verifiedOwnerOnlyHubIds).not.toContain('slack:C0HUB9999');
+
+      // Clicking the pre-existing Hub approve button MUST NOT succeed!
+      const clickAfterRevoke = await chClient.actionExecute({
+        tokenId: hubApproveBtn!.tokenId!,
+        senderSource: 'slack',
+        senderRef: 'U_OWNER_1',
+        externalChannelId: 'C0HUB9999',
+        externalMessageId: '1700001299.000001',
+      });
+      expect(clickAfterRevoke.outcome).not.toBe('approved_completed');
+      expect(clickAfterRevoke.outcome).not.toBe('approved_ticket');
+
+      // Authoritative Hub Security Alert MUST be staged into outbox for owner DM / web:control!
+      const inspectAfter = await chClient.outboxInspect({ limit: 50 });
+      expect(
+        inspectAfter.entries.some(
+          (e) =>
+            e.origin === 'system_notice' &&
+            e.channelId === 'slack:D0OWNER99' &&
+            e.payloadJson.includes('Hub Security Alert'),
+        ),
+      ).toBe(true);
+    } finally {
+      await daemon.stop();
+    }
   });
 });

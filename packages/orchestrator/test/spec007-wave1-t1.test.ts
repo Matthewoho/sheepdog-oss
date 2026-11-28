@@ -601,4 +601,159 @@ describe('Spec 007 Wave 1 Orchestrator Crash Recovery & T1 Falsification (W1a/W1
       await daemon.stop();
     }
   });
+
+  it('T1 Audit Fixes (P0-4 / P1-3): forward preserves authoritative envelope.ownerVerified, lamb_report cannot spoof parentPartyId, and done/inbox_clear/reload succeed', async () => {
+    const dataDir = makeTempDir('sd2-w1-audit-');
+    const lambDir = makeTempDir('sd2-w1-audit-lambs-');
+    const profile = makeTestProfile();
+    const now = Date.parse('2026-11-28T11:30:00+08:00');
+
+    const daemon = await startGatedDaemon({
+      dataDir,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      gate: {
+        profile,
+        profileStateDir: dataDir,
+        approvalChannelIds: ['web:control', 'slack:DOWNERBOT1'],
+      },
+    });
+
+    try {
+      const adminTok = addToken(dataDir, 'system:admin').token;
+      const chTok = addToken(dataDir, 'system:channel').token;
+      const orchTok = addToken(dataDir, 'system:orchestrator').token;
+      const triageTok = addToken(dataDir, 'party:triage').token;
+      const adminClient = new SheepdogClient({ dataDir, token: adminTok });
+      const chClient = new SheepdogClient({ dataDir, token: chTok });
+      const orchClient = new SheepdogClient({ dataDir, token: orchTok });
+      const triageClient = new SheepdogClient({ dataDir, token: triageTok });
+
+      await bootstrapProfile(adminClient, profile);
+      await chClient.audienceUpsert({
+        channelId: 'slack:DOWNERBOT1',
+        channelKind: 'dm',
+        hasExternalOrg: false,
+        memberCount: 2,
+        ownerOnly: true,
+        isOwnerBotDm: true,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: 86_400_000,
+      });
+
+      const orch = new SheepdogOrchestrator({
+        dataDir,
+        lambDir,
+        client: orchClient,
+        profile,
+        hosts: new Map(),
+        ownerBotDmChannelId: 'slack:DOWNERBOT1',
+        clock: () => now,
+      });
+      await orch.initialize();
+
+      // 1. P0-4a: Owner Slack signal forwarded by triage -> forwarded internal signal MUST have ownerVerified=true!
+      const ownerFwdBody = '请帮我核查一下测试环境节点';
+      await chClient.signalIngest(
+        {
+          id: 'sig-owner-fwd',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: 'sig:slack:DOWNERBOT1:1700005000.000100',
+              source: 'slack',
+              sourceId: 'slack:DOWNERBOT1:1700005000.000100',
+              channel: { id: 'slack:DOWNERBOT1', kind: 'dm', dmPeer: 'self_bot' },
+              sender: { ref: 'U_OWNER', kind: 'human' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(ownerFwdBody),
+              bodyBytes: Buffer.byteLength(ownerFwdBody),
+            },
+          },
+        },
+        ownerFwdBody,
+      );
+      await triageClient.controlSubmit({
+        requestId: 'fwd-owner-1',
+        kind: 'forward',
+        payload: {
+          signalId: 'sig:slack:DOWNERBOT1:1700005000.000100',
+          targetParty: 'worker-a',
+          note: 'routing owner request',
+          ownerVerified: false, // caller tries to lie; sd2d overrides authoritatively to true!
+        },
+      });
+      await orch.stepOnce();
+      await orch.stepOnce();
+      const stFwd = StateSchema.parse((await adminClient.queryState()).state);
+      const fwdItem = listItems(stFwd).find(
+        (i) => i.responsible === 'worker-a' && i.title.includes('[internal:tell]'),
+      );
+      expect(fwdItem).toBeDefined();
+      const fwdSigId = fwdItem!.signals[0]!;
+      const fwdBody = (await adminClient.signalBody(fwdSigId)).body ?? '';
+      const fwdParsed: unknown = JSON.parse(fwdBody);
+      expect(
+        fwdParsed !== null &&
+          typeof fwdParsed === 'object' &&
+          Reflect.get(fwdParsed, 'ownerVerified') === true,
+      ).toBe(true);
+
+      // 2. P0-4b: Lamb attempting to spoof payload.parentPartyId='triage' MUST still route to its true parent ('worker-a')!
+      const prepared = await orch.prepareAndRegisterLamb({
+        lambId: 'spoof-lamb-1',
+        parentPartyId: 'worker-a',
+        parentSessionId: null,
+        itemId: null,
+        taskMarkdown: '# Task\nReport safely',
+        spawnNow: false,
+      });
+      const lambToken = readFileSync(prepared.tokenFilePath, 'utf8').trim();
+      const lambClient = new SheepdogClient({ dataDir, token: lambToken });
+      await lambClient.controlSubmit({
+        requestId: 'lamb-spoof-parent',
+        kind: 'lamb_report',
+        payload: {
+          lambId: 'spoof-lamb-1',
+          parentPartyId: 'triage', // SPOOFED target!
+          summary: 'finished safe check',
+        },
+      });
+      await orch.stepOnce();
+      await orch.stepOnce();
+      const stLamb = StateSchema.parse((await adminClient.queryState()).state);
+      const lambReportItems = listItems(stLamb).filter((i) => i.title.includes('[internal:lamb]'));
+      expect(lambReportItems.length).toBeGreaterThanOrEqual(1);
+      expect(lambReportItems.every((i) => i.responsible === 'worker-a')).toBe(true);
+
+      // 3. P1-3: `inbox_clear` & `done` succeed cleanly against `.strict()` `item.close` (`reason`) + `reload` handled!
+      await adminClient.submit({
+        id: 'open-inbox-p1',
+        type: 'item.open',
+        actor: 'system',
+        payload: { itemId: 'triage:inbox', title: 'Inbox', responsible: 'triage' },
+      });
+      await adminClient.controlSubmit({
+        requestId: 'inbox-clear-1',
+        kind: 'inbox_clear',
+        payload: {},
+      });
+      await adminClient.controlSubmit({
+        requestId: 'reload-1',
+        kind: 'reload',
+        payload: {},
+      });
+      await orch.stepOnce();
+      const stClosed = StateSchema.parse((await adminClient.queryState()).state);
+      expect(getItem(stClosed, 'triage:inbox')?.status).toBe('closed');
+
+      await orch.stop();
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

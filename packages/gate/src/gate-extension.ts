@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ActionExecuteParamsSchema,
   AudienceUpsertParamsSchema,
@@ -29,6 +30,7 @@ import {
   WebRegisterEndpointParamsSchema,
   parsePrincipal,
   type ActionExecuteResult,
+  type DutyLoopSummary,
   type OutboxActionButton,
   type OutboxClaimedEntry,
   type OutboxEntryProtocol,
@@ -3330,8 +3332,10 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
           }
           // Clamp observedAt to daemon clock and cap ttlMs <= 1 hour so future timestamps cannot make cache immortal
-          const clampedObservedAt = Math.min(p.observedAt, ctx.clock());
+          const now = ctx.clock();
+          const clampedObservedAt = Math.min(p.observedAt, now);
           const clampedTtlMs = Math.min(p.ttlMs, 3_600_000);
+          const prevAud = outboxStore.getAudienceCache(p.channelId);
           outboxStore.upsertAudienceCache({
             channelId: p.channelId,
             channelKind: p.channelKind,
@@ -3345,6 +3349,51 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               ? { checkedWithTokenKind: p.checkedWithTokenKind }
               : {}),
           });
+          // Spec 007 I-007-4: Dynamic revocation of non-DM Slack Hub `ownerOnly` IMMEDIATELY invalidates
+          // pre-existing open approve tokens on that channel AND emits an authoritative owner security alert!
+          const isExternalNonDm =
+            p.channelId.startsWith('slack:') && !p.channelId.startsWith('slack:D');
+          if (isExternalNonDm && p.ownerOnly === false) {
+            outboxStore.invalidateOpenApproveTokensForChannel(
+              p.channelId,
+              'system:hub_owner_only_revoked',
+              now,
+            );
+            if (prevAud?.ownerOnly === true || configuredApprovalChannelIds.includes(p.channelId)) {
+              const alertTargets = new Set<string>(['web:control']);
+              const ownerDm = outboxStore.getOwnerBotDmChannelId();
+              if (ownerDm !== undefined) alertTargets.add(ownerDm);
+              for (const alertCh of configuredAlertChannelIds) {
+                if (alertCh !== p.channelId) alertTargets.add(alertCh);
+              }
+              const bucket = String(Math.floor(now / 60_000));
+              for (const targetCh of alertTargets) {
+                const alertId = `hub_revoked:${sha256Hex(`${p.channelId}:${targetCh}:${bucket}`).slice(0, 24)}`;
+                if (outboxStore.getOutbox(alertId) === undefined) {
+                  outboxStore.stageOutbox({
+                    outboxId: alertId,
+                    origin: 'system_notice',
+                    intentId: alertId,
+                    commandId: alertId,
+                    partyId: 'system',
+                    kind: 'notice',
+                    channelId: targetCh,
+                    payloadJson: JSON.stringify({
+                      kind: 'notice',
+                      title: 'Hub Security Alert',
+                      body: `Hub channel '${p.channelId}' is no longer owner-only (members=${String(p.memberCount)}, external=${String(p.hasExternalOrg)}). All open approval buttons on it were revoked immediately.`,
+                      cardTone: 'orange',
+                    }),
+                    identityMode: 'bot',
+                    idempotencyKey: alertId,
+                    idempotencyWindowMs: getDefaultIdempotencyWindowMs(targetCh),
+                    initialStatus: 'pending',
+                    createdAt: now,
+                  });
+                }
+              }
+            }
+          }
           return {
             ok: true,
             result: {
@@ -3781,6 +3830,22 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           }
 
           // token.actionKind === 'approve'
+          // Spec 007 I-007-4: Re-verify live Hub `ownerOnly` status before executing any external non-DM approval!
+          if (
+            token.expectedChannelId.startsWith('slack:') &&
+            !token.expectedChannelId.startsWith('slack:D') &&
+            !resolveEffectiveApprovalChannels(now).includes(token.expectedChannelId)
+          ) {
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'channel_mismatch',
+              askRef: ask.askRef,
+              outboxId: token.outboxId,
+              summary: `Channel '${token.expectedChannelId}' is no longer an owner-only approval surface (I-007-4)`,
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
           if (
             ask.itemId === null ||
             (ask.itemIdProvenance !== 'structural' && ask.itemIdProvenance !== 'parsed')
@@ -4208,6 +4273,17 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 message: `Signal '${p.signalId}' not found or missing channel metadata for reaction notice`,
               };
             }
+            const rawSourceId = sig.sourceId;
+            let targetMessageTs = rawSourceId;
+            if (targetMessageTs.startsWith(`${sig.channel.id}:`)) {
+              targetMessageTs = targetMessageTs.slice(sig.channel.id.length + 1);
+            } else if (targetMessageTs.includes(':')) {
+              const parts = targetMessageTs.split(':');
+              const last = parts[parts.length - 1];
+              if (last !== undefined && /^\d+(?:\.\d+)?$/.test(last)) {
+                targetMessageTs = last;
+              }
+            }
             const reactionOutboxId =
               p.outboxId ??
               `react:${sha256Hex(canonicalJson({ signalId: p.signalId, action: p.action, emoji: p.emoji })).slice(0, 32)}`;
@@ -4224,12 +4300,14 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                   kind: 'reaction',
                   signalId: p.signalId,
                   sourceId: sig.sourceId,
+                  targetMessageTs,
                   action: p.action,
                   emoji: p.emoji,
                 }),
                 reactionOpJson: JSON.stringify({
                   signalId: p.signalId,
                   sourceId: sig.sourceId,
+                  targetMessageTs,
                   action: p.action,
                   emoji: p.emoji,
                 }),
@@ -4527,7 +4605,11 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           }
 
           // Spec 007 I-007-2: `forward` derives authoritative `ownerVerified` from ledger signal, NEVER trusts caller!
+          // Also strip `parentPartyId` from lamb callers so a lamb can NEVER spoof its parent target!
           const sanitizedPayload: Record<string, unknown> = { ...p.payload };
+          if (parentPartyId !== undefined) {
+            delete sanitizedPayload.parentPartyId;
+          }
           let ownerVerified: boolean | undefined;
           if (p.kind === 'forward') {
             delete sanitizedPayload.ownerVerified;
@@ -4670,6 +4752,93 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             quarantined_legacy: 0,
             audience_drifted: 0,
           };
+          const now = ctx.clock();
+          const verifiedOwnerOnlyHubIds = (outboxStore?.listVerifiedOwnerOnlyChannels(now) ?? [])
+            .filter((r) => r.ownerOnly && !r.isOwnerBotDm)
+            .map((r) => r.channelId);
+          const loops: DutyLoopSummary[] = [];
+          const dataDirForLoops =
+            outboxStore !== null ? dirname(outboxStore.dbPath) : options.profileStateDir;
+          if (dataDirForLoops !== undefined) {
+            const orchDbPath = join(dataDirForLoops, 'orchestrator.db');
+            if (existsSync(orchDbPath)) {
+              let roDb: DatabaseSync | null = null;
+              try {
+                roDb = new DatabaseSync(`${pathToFileURL(orchDbPath).href}?mode=ro`, {
+                  readOnly: true,
+                });
+                roDb.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 1000;');
+                const hasState = roDb
+                  .prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'loop_state'`)
+                  .get();
+                if (hasState !== undefined) {
+                  const activeCounts = new Map<string, number>();
+                  const hasItems = roDb
+                    .prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'loop_items'`)
+                    .get();
+                  if (hasItems !== undefined) {
+                    const cntRows = roDb
+                      .prepare(
+                        `SELECT loop_id, COUNT(*) AS cnt FROM loop_items WHERE status = 'active' GROUP BY loop_id`,
+                      )
+                      .all();
+                    for (const cr of cntRows) {
+                      if (cr !== null && typeof cr === 'object') {
+                        const lid: unknown = Reflect.get(cr, 'loop_id');
+                        const cnt: unknown = Reflect.get(cr, 'cnt');
+                        if (typeof lid === 'string' && typeof cnt === 'number') {
+                          activeCounts.set(lid, cnt);
+                        }
+                      }
+                    }
+                  }
+                  const approvedSet = new Set<string>();
+                  const hasHashes = roDb
+                    .prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'loop_hashes'`)
+                    .get();
+                  if (hasHashes !== undefined) {
+                    const hashRows = roDb.prepare(`SELECT loop_id FROM loop_hashes`).all();
+                    for (const hr of hashRows) {
+                      if (hr !== null && typeof hr === 'object') {
+                        const lid: unknown = Reflect.get(hr, 'loop_id');
+                        if (typeof lid === 'string') approvedSet.add(lid);
+                      }
+                    }
+                  }
+                  const stateRows = roDb
+                    .prepare(
+                      `SELECT loop_id, autonomy, paused, pause_reason, last_run_at FROM loop_state ORDER BY loop_id ASC`,
+                    )
+                    .all();
+                  for (const sr of stateRows) {
+                    if (sr === null || typeof sr !== 'object') continue;
+                    const lidVal: unknown = Reflect.get(sr, 'loop_id');
+                    if (typeof lidVal !== 'string' || lidVal.length === 0) continue;
+                    const autoVal: unknown = Reflect.get(sr, 'autonomy');
+                    const autonomy: 'shadow' | 'supervised' | 'autonomous' =
+                      autoVal === 'shadow' || autoVal === 'autonomous' ? autoVal : 'supervised';
+                    const pausedVal: unknown = Reflect.get(sr, 'paused');
+                    const pauseReasonVal: unknown = Reflect.get(sr, 'pause_reason');
+                    const lastRunVal: unknown = Reflect.get(sr, 'last_run_at');
+                    loops.push({
+                      loopId: lidVal,
+                      name: lidVal,
+                      autonomy,
+                      paused: pausedVal === 1 || pausedVal === true,
+                      pauseReason: typeof pauseReasonVal === 'string' ? pauseReasonVal : null,
+                      hashApproved: approvedSet.has(lidVal),
+                      activeItemsCount: activeCounts.get(lidVal) ?? 0,
+                      lastRunAt: typeof lastRunVal === 'number' ? lastRunVal : null,
+                    });
+                  }
+                }
+              } catch {
+                // Non-fatal: orchestrator.db may not have loop tables initialized yet
+              } finally {
+                roDb?.close();
+              }
+            }
+          }
           return {
             ok: true,
             result: {
@@ -4687,6 +4856,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               openObligations,
               openAsksCount,
               outboxCounts,
+              verifiedOwnerOnlyHubIds,
+              loops,
               seq: ctx.getSeq(),
             },
           };

@@ -284,6 +284,54 @@ export class SheepdogOrchestrator {
     this.verifiedOwnerOnlyHubIds.delete(channelId);
   }
 
+  private async syncVerifiedHubChannelsFromDaemon(): Promise<void> {
+    try {
+      const duty = await this.client.queryDuty();
+      if (duty.verifiedOwnerOnlyHubIds !== undefined) {
+        this.verifiedOwnerOnlyHubIds.clear();
+        for (const ch of duty.verifiedOwnerOnlyHubIds) {
+          this.verifiedOwnerOnlyHubIds.add(ch);
+        }
+      }
+    } catch {
+      // Non-fatal: keep last known Hub set if queryDuty transiently fails
+    }
+  }
+
+  private async upsertHubPinnedIndex(state: State): Promise<void> {
+    const hubCh = Array.from(this.verifiedOwnerOnlyHubIds)[0];
+    if (hubCh === undefined) return;
+    const excludedRaw = this.store.getMeta('hub_excluded_items');
+    const excluded = new Set<string>(
+      excludedRaw !== null && excludedRaw.length > 0 ? excludedRaw.split(',') : [],
+    );
+    const openItems = listItems(state)
+      .filter((it) => it.status === 'open' && !excluded.has(it.id))
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+      .slice(0, 20);
+    const lines =
+      openItems.length === 0
+        ? ['当前无活跃聚合台事项。']
+        : openItems.map(
+            (it, idx) =>
+              `T-${String(idx + 1)} [${it.id}] ${it.title} (${it.responsible}${it.stop !== undefined ? ' STOPPED' : ''})`,
+          );
+    try {
+      await this.client.noticeSubmit({
+        mode: 'notice',
+        partyId: 'system',
+        channelId: hubCh,
+        upsertKey: 'hub:pinned_index',
+        pinInChannel: true,
+        title: 'Sheepdog Hub 聚合台索引',
+        body: lines.join('\n'),
+        cardTone: 'blue',
+      });
+    } catch {
+      // Hub may have been revoked between check and submit
+    }
+  }
+
   registerStartCardMessageId(externalMessageId: string): void {
     this.startCardRootIds.add(externalMessageId);
   }
@@ -508,6 +556,8 @@ export class SheepdogOrchestrator {
       // ignore if outbox empty
     }
 
+    await this.syncVerifiedHubChannelsFromDaemon();
+
     await this.deliveryRunner.recoverDispatchedDeliveries((d) =>
       this.resolveHostKindForParty(d.targetParty, state),
     );
@@ -665,10 +715,27 @@ export class SheepdogOrchestrator {
 
     if (ev.type === 'item.closed') {
       // U-021: Auto-close `oneshot` sessions bound to this item's responsible party if no other open items remain
+      // U-046: Remove `:eyes:` reaction on Slack inbound signals attached to the closed item
       const { state } = await this.fetchKernelState();
       const closedItem = getItem(state, ev.payload.itemId);
       if (closedItem !== undefined) {
         this.store.resolveOwnerEchoesForItem(closedItem.id, this.clock());
+        for (const sigId of closedItem.signals) {
+          const sig = getSignal(state, sigId);
+          if (sig?.source === 'slack') {
+            try {
+              await this.client.noticeSubmit({
+                mode: 'reaction',
+                outboxId: `react:eyes:rm:${sigId}`,
+                signalId: sigId,
+                action: 'remove',
+                emoji: 'eyes',
+              });
+            } catch {
+              // Non-fatal if bot cannot modify reaction
+            }
+          }
+        }
         const remainingForParty = listItems(state).some(
           (it) => it.status === 'open' && it.responsible === closedItem.responsible,
         );
@@ -699,6 +766,23 @@ export class SheepdogOrchestrator {
       const del = getDelivery(state, ev.payload.deliveryId);
       if (del?.itemId !== undefined) {
         this.store.resolveOwnerEchoesForItem(del.itemId, this.clock());
+        // U-046: Remove `:eyes:` reaction when the session completes/reports on the attached Slack signals
+        for (const sigId of del.signalIds) {
+          const sig = getSignal(state, sigId);
+          if (sig?.source === 'slack') {
+            try {
+              await this.client.noticeSubmit({
+                mode: 'reaction',
+                outboxId: `react:eyes:rm:${sigId}`,
+                signalId: sigId,
+                action: 'remove',
+                emoji: 'eyes',
+              });
+            } catch {
+              // Non-fatal
+            }
+          }
+        }
       }
       return;
     }
@@ -818,6 +902,10 @@ export class SheepdogOrchestrator {
     // 4a. Check owner commands strictly gated by I-007-3 surface rules!
     const parsedCmd = parseOwnerCommandText(body);
     if (parsedCmd !== null && senderParty === ownerPartyId) {
+      if (skeleton.channel.id.startsWith('slack:') && !skeleton.channel.id.startsWith('slack:D')) {
+        // Re-sync live verified ownerOnly Hub set from sd2d before trusting any non-DM Slack channel!
+        await this.syncVerifiedHubChannelsFromDaemon();
+      }
       const rootRef = skeleton.refs.thread ?? skeleton.refs.root ?? skeleton.refs.replyTo;
       const isStartCardThread =
         rootRef !== undefined && this.startCardRootIds.has(rootRef);
@@ -833,6 +921,19 @@ export class SheepdogOrchestrator {
       if (auth.authorized) {
         this.onCrashTestHook?.('after_command_before_apply');
         await this.executeOwnerCommand(skeleton, signalRev, parsedCmd, state);
+        if (skeleton.source === 'slack') {
+          try {
+            await this.client.noticeSubmit({
+              mode: 'reaction',
+              outboxId: `react:check:${skeleton.signalId}`,
+              signalId: skeleton.signalId,
+              action: 'add',
+              emoji: 'white_check_mark',
+            });
+          } catch {
+            // Non-fatal
+          }
+        }
         return;
       }
     }
@@ -986,18 +1087,21 @@ export class SheepdogOrchestrator {
       }
     }
 
-    // U-046: Add `:eyes:` reaction via xoxb- when an inbound Slack message is attached to an item
+    // U-046: Add `:eyes:` (or `:white_check_mark:` for owner replies) via xoxb- when an inbound Slack message is attached to an item
     if (
       skeleton.source === 'slack' &&
       (plan.kind === 'opened' || plan.kind === 'coalesced' || plan.kind === 'held' || plan.kind === 'delivered')
     ) {
+      const isOwnerReply = senderParty === ownerPartyId;
       try {
         await this.client.noticeSubmit({
           mode: 'reaction',
-          outboxId: `react:eyes:${skeleton.signalId}`,
+          outboxId: isOwnerReply
+            ? `react:check:${skeleton.signalId}`
+            : `react:eyes:${skeleton.signalId}`,
           signalId: skeleton.signalId,
           action: 'add',
-          emoji: 'eyes',
+          emoji: isOwnerReply ? 'white_check_mark' : 'eyes',
         });
       } catch {
         // Bot may not be in channel (documented U-046 partial degradation)
@@ -1155,7 +1259,7 @@ export class SheepdogOrchestrator {
           await this.submitSystemCommandIdempotent(
             `cmd_done_close:${skeleton.signalId}:${targetItemId}`,
             'item.close',
-            { itemId: targetItemId, resolution: 'completed' },
+            { itemId: targetItemId, reason: 'completed' },
           );
           await this.emitOwnerAlert(
             `cmd_done_ack:${skeleton.signalId}`,
@@ -1168,10 +1272,21 @@ export class SheepdogOrchestrator {
     } else if (cmd.kind === 'move_out_of_hub' || cmd.kind === 'move_into_hub') {
       const targetItemId = cmd.targetItemId ?? this.findMostRecentOpenItemForChannel(skeleton, state);
       if (targetItemId !== undefined) {
+        const excludedRaw = this.store.getMeta('hub_excluded_items');
+        const excluded = new Set<string>(
+          excludedRaw !== null && excludedRaw.length > 0 ? excludedRaw.split(',') : [],
+        );
+        if (cmd.kind === 'move_out_of_hub') {
+          excluded.add(targetItemId);
+        } else {
+          excluded.delete(targetItemId);
+        }
+        this.store.setMeta('hub_excluded_items', Array.from(excluded).join(','));
+        await this.upsertHubPinnedIndex(state);
         await this.emitOwnerAlert(
           `cmd_hub_move:${skeleton.signalId}`,
           cmd.kind === 'move_out_of_hub' ? `已移出聚合台 (${targetItemId})` : `已放入聚合台 (${targetItemId})`,
-          `已记录事项 ${targetItemId} 的展示归属变更（${cmd.kind}）。`,
+          `已更新事项 ${targetItemId} 的聚合台归属并同步置顶索引（${cmd.kind}）。`,
           { channelId: replyCh, itemId: targetItemId },
         );
       }
@@ -1431,7 +1546,7 @@ export class SheepdogOrchestrator {
           await this.submitSystemCommandIdempotent(
             `ctrl_close_inbox:${signalId}`,
             'item.close',
-            { itemId: 'triage:inbox', resolution: 'cleared' },
+            { itemId: 'triage:inbox', reason: 'cleared' },
           );
         }
         break;
@@ -1441,7 +1556,8 @@ export class SheepdogOrchestrator {
         const targetParty = getStrField(payload, 'targetParty');
         const origSigId = getStrField(payload, 'signalId');
         const note = getStrField(payload, 'note') ?? '';
-        const ownerVerified = payload.ownerVerified === true;
+        // Spec 007 I-007-2: Read authoritative sd2d-stamped top-level `envelope.ownerVerified`, NEVER untrusted `payload`!
+        const ownerVerified = Reflect.get(envelope, 'ownerVerified') === true;
         if (targetParty !== undefined && origSigId !== undefined) {
           const origBody = await this.fetchSignalBodySafe(origSigId);
           await this.ingestInternalSignal({
@@ -1563,8 +1679,14 @@ export class SheepdogOrchestrator {
         const lambId = getStrField(payload, 'lambId') ?? actorPartyId.replace(/^lamb_/, '');
         const summary = getStrField(payload, 'summary') ?? 'Lamb completed';
         const existing = this.store.getLambRun(lambId);
+        // Spec 007 P0-4: Read authoritative sd2d-stamped `envelope.parentPartyId` first (never untrusted payload!)
+        const envParentVal: unknown = Reflect.get(envelope, 'parentPartyId');
+        const envParentPartyId =
+          typeof envParentVal === 'string' && envParentVal.trim().length > 0
+            ? envParentVal.trim()
+            : undefined;
         const parentPartyId =
-          getStrField(payload, 'parentPartyId') ??
+          envParentPartyId ??
           existing?.parentPartyId ??
           this.profile.data.persona.triagePartyId;
         if (existing !== undefined) {
@@ -1594,6 +1716,40 @@ export class SheepdogOrchestrator {
       case 'loop_set_autonomy':
       case 'loop_item': {
         outcome = await this.handleLoopControl(kindVal, payload, now);
+        break;
+      }
+
+      case 'notice_retry': {
+        const outboxId = getStrField(payload, 'outboxId');
+        if (outboxId !== undefined) {
+          await this.client
+            .outboxResolveAmbiguous({
+              outboxId,
+              resolution: 'force_resend',
+              note: `control:${signalId}`,
+            })
+            .catch(() => undefined);
+        }
+        break;
+      }
+
+      case 'notice_ack': {
+        const outboxId = getStrField(payload, 'outboxId');
+        if (outboxId !== undefined) {
+          await this.client
+            .outboxResolveAmbiguous({
+              outboxId,
+              resolution: 'confirm_sent',
+              note: `control:${signalId}`,
+            })
+            .catch(() => undefined);
+        }
+        break;
+      }
+
+      case 'reload': {
+        this.loopEngine?.discover();
+        await this.syncVerifiedHubChannelsFromDaemon();
         break;
       }
 

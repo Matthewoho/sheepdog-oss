@@ -31,6 +31,7 @@ export const CliConfigSchema = z
     hubChannelId: z.string().min(1).optional(),
     observeFallbackWebhookUrl: z.string().url().optional(),
     extraOutboundGatesModule: z.string().min(1).optional(),
+    enableExternalInbound: z.boolean().optional(),
     web: z
       .object({
         enabled: z.boolean().default(true),

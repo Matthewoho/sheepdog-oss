@@ -412,6 +412,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
           'data-dir': { type: 'string' },
           profile: { type: 'string' },
           'loops-dir': { type: 'string' },
+          'extra-outbound-gates': { type: 'string' },
           shadow: { type: 'boolean' },
           'enable-external-inbound': { type: 'boolean' },
           'web-port': { type: 'string' },
@@ -437,8 +438,11 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         getStr(parsed.values, 'profile') ?? cfg.profilePath,
       );
       const loopsDir = getStr(parsed.values, 'loops-dir') ?? cfg.loopsDir;
+      const extraOutboundGatesModule =
+        getStr(parsed.values, 'extra-outbound-gates') ?? cfg.extraOutboundGatesModule;
       const shadowMode = getBool(parsed.values, 'shadow');
-      const enableExternalInbound = getBool(parsed.values, 'enable-external-inbound');
+      const enableExternalInbound =
+        getBool(parsed.values, 'enable-external-inbound') || cfg.enableExternalInbound === true;
       const webEnabled = !getBool(parsed.values, 'no-web') && cfg.web.enabled;
       const webPort = parsePortFlag(getStr(parsed.values, 'web-port'), cfg.web.port);
       const alertChannelIds = [
@@ -457,8 +461,8 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         ...(alertChannelIds.length > 0 ? { alertChannelIds } : {}),
         ...(loopsDir !== undefined ? { loopsDir } : {}),
         ...(cfg.lambDir !== undefined ? { lambDir: cfg.lambDir } : {}),
-        ...(cfg.extraOutboundGatesModule !== undefined
-          ? { extraOutboundGatesModule: cfg.extraOutboundGatesModule }
+        ...(extraOutboundGatesModule !== undefined
+          ? { extraOutboundGatesModule }
           : {}),
         ...(cfg.alertChannelId !== undefined ? { alertChannelId: cfg.alertChannelId } : {}),
         enableExternalInbound,
@@ -552,8 +556,8 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         let orchStore: OrchestratorStore | undefined;
         const loopsDir = getStr(parsed.values, 'loops-dir') ?? cfg.loopsDir;
         if (loopsDir !== undefined && existsSync(join(paths.dataDir, 'orchestrator.db'))) {
-          orchStore = new OrchestratorStore(paths.dataDir);
-          loopEngine = new LoopEngine({ loopsDir, db: orchStore.db });
+          orchStore = new OrchestratorStore(paths.dataDir, { readOnly: true });
+          loopEngine = new LoopEngine({ loopsDir, db: orchStore.db, readOnly: true });
         }
         try {
           const report = computeObserveReport({
@@ -737,7 +741,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         writeOut(`${JSON.stringify({ lambs: [] }, null, 2)}\n`);
         return 0;
       }
-      const orchStore = new OrchestratorStore(paths.dataDir);
+      const orchStore = new OrchestratorStore(paths.dataDir, { readOnly: true });
       try {
         writeOut(`${JSON.stringify({ lambs: orchStore.listLambRuns() }, null, 2)}\n`);
       } finally {
@@ -854,9 +858,13 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
           writeOut(`${JSON.stringify({ loops: [], note: 'loopsDir not configured' }, null, 2)}\n`);
           return 0;
         }
-        const orchStore = new OrchestratorStore(paths.dataDir);
+        if (!existsSync(join(paths.dataDir, 'orchestrator.db'))) {
+          writeOut(`${JSON.stringify({ loops: [], note: 'orchestrator.db not initialized yet' }, null, 2)}\n`);
+          return 0;
+        }
+        const orchStore = new OrchestratorStore(paths.dataDir, { readOnly: true });
         try {
-          const engine = new LoopEngine({ loopsDir, db: orchStore.db });
+          const engine = new LoopEngine({ loopsDir, db: orchStore.db, readOnly: true });
           if (sub === 'list') {
             writeOut(`${JSON.stringify({ loops: engine.listSummaries() }, null, 2)}\n`);
             return 0;
