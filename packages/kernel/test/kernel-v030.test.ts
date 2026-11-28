@@ -78,8 +78,8 @@ const HASH_A = 'a'.repeat(64);
 const HASH_B = 'b'.repeat(64);
 
 describe('Kernel 0.3.0 primitives (K1, K3, K4, K5, K6)', () => {
-  it('exports KERNEL_VERSION 0.4.0', () => {
-    expect(KERNEL_VERSION).toBe('0.4.0');
+  it('exports KERNEL_VERSION 0.5.0', () => {
+    expect(KERNEL_VERSION).toBe('0.5.0');
   });
 
   it('K3: updates party roles with rev tracking, forbids external roles, and guards the last owner', () => {

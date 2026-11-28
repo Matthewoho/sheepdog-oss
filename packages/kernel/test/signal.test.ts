@@ -96,15 +96,23 @@ describe('Signal commands and state (Spec 003 Section 1)', () => {
     expect(Object.keys(rec.events[0]?.payload ?? {})).toEqual(['skeleton']);
     expect(Object.keys(getSignal(state, 'v1ledger:om_test_0001') ?? {}).sort()).toEqual([
       'bodyHash',
+      'channel',
+      'contentType',
       'redacted',
       'rev',
+      'sender',
       'sentAt',
+      'source',
+      'sourceId',
     ]);
-    expect(getSignal(state, 'v1ledger:om_test_0001')).toEqual({
+    expect(getSignal(state, 'v1ledger:om_test_0001')).toMatchObject({
       rev: 1,
       redacted: false,
       sentAt: 1_700_000_000_000,
       bodyHash: HASH_A,
+      source: 'v1ledger',
+      sourceId: 'om_test_0001',
+      contentType: 'text',
     });
     expect(isSignalBodyAvailable(state, 'v1ledger:om_test_0001')).toBe(true);
     expect(listSignalIds(state)).toEqual(['v1ledger:om_test_0001']);
@@ -288,7 +296,7 @@ describe('Signal commands and state (Spec 003 Section 1)', () => {
       at: 103,
       payload: { signalId: 'sig-1', bodyHash: HASH_B, bodyBytes: 20 },
     }).state;
-    expect(getSignal(state, 'sig-1')).toEqual({
+    expect(getSignal(state, 'sig-1')).toMatchObject({
       rev: 2,
       redacted: false,
       sentAt: 1000,
@@ -304,7 +312,7 @@ describe('Signal commands and state (Spec 003 Section 1)', () => {
       at: 103,
       payload: { signalId: 'sig-1', bodyHash: HASH_A, bodyBytes: 42 },
     }).state;
-    expect(getSignal(state, 'sig-1')).toEqual({
+    expect(getSignal(state, 'sig-1')).toMatchObject({
       rev: 3,
       redacted: false,
       sentAt: 1000,

@@ -18,8 +18,11 @@ export interface ChannelCapabilities {
 
 export interface ChannelActionButton {
   readonly tokenId: string;
-  readonly actionKind: 'approve' | 'deny' | 'stop';
+  readonly actionKind: 'approve' | 'deny' | 'stop' | 'option' | 'loop_promote' | 'loop_pause' | 'done';
   readonly label: string;
+  readonly optionId?: string;
+  readonly targetKind?: 'pending_ask' | 'outbox_option' | 'loop' | 'item';
+  readonly targetRef?: string;
 }
 
 export interface OutboundMessage {

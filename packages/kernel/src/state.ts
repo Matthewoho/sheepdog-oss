@@ -25,6 +25,7 @@ import type {
   ObligationId,
   Party,
   PartyId,
+  SessionBinding,
   SignalId,
   SignalState,
   State,
@@ -71,6 +72,7 @@ export function initialState(): State {
     grants: emptyIdMap<Grant>(),
     signals: emptyIdMap<SignalState>(),
     deliveries: emptyIdMap<Delivery>(),
+    sessions: emptyIdMap<SessionBinding>(),
     bodiesExpiredBefore: null,
   };
 }
@@ -102,12 +104,29 @@ export function getDelivery(state: State, deliveryId: DeliveryId): Delivery | un
   return getById(state.deliveries, deliveryId);
 }
 
+export function getSession(state: State, hostSessionRef: string): SessionBinding | undefined {
+  return getById(state.sessions, hostSessionRef);
+}
+
 export function listSignalIds(state: State): SignalId[] {
   return keysOf(state.signals);
 }
 
+export function listSignals(state: State): Array<SignalState & { readonly id: SignalId }> {
+  return keysOf(state.signals)
+    .sort(compareIds)
+    .flatMap((id) => {
+      const sig = getById(state.signals, id);
+      return sig !== undefined ? [{ id, ...sig }] : [];
+    });
+}
+
 export function listDeliveries(state: State): Delivery[] {
   return valuesOf(state.deliveries);
+}
+
+export function listSessions(state: State): SessionBinding[] {
+  return valuesOf(state.sessions);
 }
 
 export function listParties(state: State): Party[] {
@@ -715,6 +734,7 @@ export function evolve(state: State, event: Event): State {
         rev: ob.rev + 1,
         status: 'claimed',
         claimedAt: event.at,
+        claimSource: event.payload.source,
         respondedAt: ob.respondedAt ?? event.at,
       };
       return {
@@ -726,7 +746,7 @@ export function evolve(state: State, event: Event): State {
 
     case 'obligation.disputed': {
       const ob = getRequiredObligation(state, event.payload.obligationId, event.type);
-      const { claimedAt: _removedClaimedAt, ...rest } = ob;
+      const { claimedAt: _removedClaimedAt, claimSource: _removedClaimSource, ...rest } = ob;
       const nextOb: Obligation = {
         ...rest,
         rev: ob.rev + 1,
@@ -883,6 +903,12 @@ export function evolve(state: State, event: Event): State {
           redacted: false,
           sentAt: s.sentAt,
           bodyHash: s.bodyHash,
+          source: s.source,
+          sourceId: s.sourceId,
+          channel: s.channel,
+          sender: s.sender,
+          contentType: s.contentType,
+          ...(s.attachments !== undefined ? { attachments: s.attachments } : {}),
         }),
       };
     }
@@ -1142,6 +1168,45 @@ export function evolve(state: State, event: Event): State {
 
     case 'intent.attested': {
       return state;
+    }
+
+    case 'session.bound': {
+      const p = event.payload;
+      const prev = getById(state.sessions, p.hostSessionRef);
+      const next: SessionBinding = {
+        hostSessionRef: p.hostSessionRef,
+        partyId: p.partyId,
+        hostKind: p.hostKind,
+        lifecycle: p.lifecycle,
+        status: 'open',
+        ...(p.model !== undefined ? { model: p.model } : {}),
+        ...(p.reminder !== undefined ? { reminder: p.reminder } : {}),
+        boundAt: prev?.boundAt ?? event.at,
+        rev: (prev?.rev ?? 0) + 1,
+      };
+      return {
+        ...state,
+        sessions: setById(state.sessions, p.hostSessionRef, next),
+      };
+    }
+
+    case 'session.closed': {
+      const p = event.payload;
+      const prev = getById(state.sessions, p.hostSessionRef);
+      if (prev === undefined) {
+        throw new Error(`Cannot evolve ${event.type}: missing session '${p.hostSessionRef}'`);
+      }
+      const next: SessionBinding = {
+        ...prev,
+        status: 'closed',
+        closedAt: event.at,
+        ...(p.reason !== undefined ? { closeReason: p.reason } : {}),
+        rev: prev.rev + 1,
+      };
+      return {
+        ...state,
+        sessions: setById(state.sessions, p.hostSessionRef, next),
+      };
     }
 
     default:

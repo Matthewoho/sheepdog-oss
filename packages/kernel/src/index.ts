@@ -1,4 +1,4 @@
-export const KERNEL_VERSION = '0.4.0';
+export const KERNEL_VERSION = '0.5.0';
 export const EVENT_FORMAT_VERSION = 1;
 
 export { decide } from './decide.js';
@@ -45,6 +45,7 @@ export {
   GrantSchema,
   GrantScopeSchema,
   HardDenyReasonSchema,
+  HostKindSchema,
   IntentBatchMetaSchema,
   IntentDenyReasonSchema,
   IntentIdSchema,
@@ -79,11 +80,15 @@ export {
   RejectionSchema,
   RiskTagSchema,
   RoleSchema,
+  SessionBindingSchema,
+  SessionLifecycleSchema,
   SessionRoleSchema,
   Sha256HexSchema,
+  SignalAttachmentSchema,
   SignalChannelKindSchema,
   SignalChannelSchema,
   SignalContentTypeSchema,
+  SignalDmPeerSchema,
   SignalIdSchema,
   SignalRedactReasonSchema,
   SignalRefsSchema,
@@ -124,6 +129,7 @@ export {
   type GrantId,
   type GrantScope,
   type HardDenyReason,
+  type HostKind,
   type Intent,
   type IntentBatchMeta,
   type IntentDenyReason,
@@ -152,10 +158,14 @@ export {
   type RejectionCode,
   type RiskTag,
   type Role,
+  type SessionBinding,
+  type SessionLifecycle,
   type SessionRole,
+  type SignalAttachment,
   type SignalChannel,
   type SignalChannelKind,
   type SignalContentType,
+  type SignalDmPeer,
   type SignalId,
   type SignalRedactReason,
   type SignalRefs,
@@ -178,6 +188,7 @@ export {
   getObligation,
   getObligationHolders,
   getParty,
+  getSession,
   getSignal,
   initialState,
   listDeliveries,
@@ -185,5 +196,7 @@ export {
   listItems,
   listObligations,
   listParties,
+  listSessions,
   listSignalIds,
+  listSignals,
 } from './state.js';

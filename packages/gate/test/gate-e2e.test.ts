@@ -104,7 +104,7 @@ function runHookCli(
 async function setupBootstrappedEnv(opts?: { snapshotTtlMs?: number; clock?: () => number }) {
   const dataDir = makeTempDir('sd2-gate-');
   writeProfileSnapshotForOffline(dataDir);
-  const sysTok = addToken(dataDir, 'system:runner').token;
+  const sysTok = addToken(dataDir, 'system:admin').token;
   const ownerTok = addToken(dataDir, 'party:owner').token;
   const workerTok = addToken(dataDir, 'party:worker-a').token;
   const workerTokFile = join(dataDir, 'worker-a.tok');
@@ -785,7 +785,7 @@ describe('Spec 005 Wave 1: Gate + Hooks + MCP real-process integration', () => {
   it('enforces E6 SIGSTOP daemon freeze -> hook MUST DENY (never fall back to offline snapshot, M4)', async () => {
     const dataDir = makeTempDir('sd2-sigstop-');
     writeProfileSnapshotForOffline(dataDir);
-    const sysTok = addToken(dataDir, 'system:runner').token;
+    const sysTok = addToken(dataDir, 'system:admin').token;
     const workerTok = addToken(dataDir, 'party:worker-a').token;
     const workerTokFile = join(dataDir, 'worker-a.tok');
     writeFileSync(workerTokFile, `${workerTok}\n`, { encoding: 'utf8', mode: 0o600 });

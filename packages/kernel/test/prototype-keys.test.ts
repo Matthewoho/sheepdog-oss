@@ -312,11 +312,14 @@ describe('Prototype-property ID safety (Spec 1.9)', () => {
         },
       },
     });
-    expect(getSignal(state, '__proto__')).toEqual({
+    expect(getSignal(state, '__proto__')).toMatchObject({
       rev: 1,
       redacted: false,
       sentAt: 100,
       bodyHash: 'a'.repeat(64),
+      source: 'constructor',
+      sourceId: 'toString',
+      contentType: 'text',
     });
     expect(isSignalBodyAvailable(state, '__proto__')).toBe(true);
 

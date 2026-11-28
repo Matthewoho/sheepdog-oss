@@ -4,6 +4,7 @@ import { NdjsonLineReader } from './ndjson.js';
 import {
   ActionExecuteResultSchema,
   AudienceUpsertResultSchema,
+  ControlSubmitResultSchema,
   EventsReadResultSchema,
   GateReceiptResultSchema,
   GateStopResultSchema,
@@ -11,6 +12,7 @@ import {
   HealthResultSchema,
   HelloResultSchema,
   IpcResponseSchema,
+  NoticeSubmitResultSchema,
   OutboxAckResultSchema,
   OutboxClaimResultSchema,
   OutboxFailResultSchema,
@@ -20,6 +22,7 @@ import {
   OutboxOpenEpochResultSchema,
   OutboxResolveAmbiguousResultSchema,
   QueryContextResultSchema,
+  QueryDutyResultSchema,
   QueryItemResultSchema,
   QueryObligationResultSchema,
   QuerySignalBodyResultSchema,
@@ -29,12 +32,18 @@ import {
   SignalGetResultSchema,
   SubmitResultSchema,
   SubmittedCommandEnvelopeSchema,
+  TokenMintEphemeralLambResultSchema,
+  WebIssueBootstrapLinkResultSchema,
+  WebRedeemBootstrapCodeResultSchema,
+  WebRegisterEndpointResultSchema,
   hasDuplicateJsonKeys,
   validateSocketPath,
   type ActionExecuteParams,
   type ActionExecuteResult,
   type AudienceUpsertParams,
   type AudienceUpsertResult,
+  type ControlSubmitParams,
+  type ControlSubmitResult,
   type EventsReadResult,
   type GateReceiptParams,
   type GateReceiptResult,
@@ -44,6 +53,8 @@ import {
   type GateToolCallResult,
   type HealthResult,
   type IpcErrorCode,
+  type NoticeSubmitParams,
+  type NoticeSubmitResult,
   type OutboxAckParams,
   type OutboxAckResult,
   type OutboxClaimParams,
@@ -61,6 +72,7 @@ import {
   type OutboxResolveAmbiguousResult,
   type QueryContextParams,
   type QueryContextResult,
+  type QueryDutyResult,
   type QueryItemResult,
   type QueryObligationResult,
   type QuerySignalBodyParams,
@@ -71,6 +83,14 @@ import {
   type SignalBodyResult,
   type SignalGetResult,
   type SubmitResult,
+  type TokenMintEphemeralLambParams,
+  type TokenMintEphemeralLambResult,
+  type WebIssueBootstrapLinkParams,
+  type WebIssueBootstrapLinkResult,
+  type WebRedeemBootstrapCodeParams,
+  type WebRedeemBootstrapCodeResult,
+  type WebRegisterEndpointParams,
+  type WebRegisterEndpointResult,
 } from './protocol.js';
 
 export interface SubmittedCommandInput {
@@ -471,6 +491,59 @@ export class SheepdogConnection {
   ): Promise<ActionExecuteResult> {
     const raw = await this.call('action.execute', { ...params }, timeoutMs);
     return ActionExecuteResultSchema.parse(raw);
+  }
+
+  async noticeSubmit(
+    params: NoticeSubmitParams,
+    timeoutMs?: number,
+  ): Promise<NoticeSubmitResult> {
+    const raw = await this.call('notice.submit', { ...params }, timeoutMs);
+    return NoticeSubmitResultSchema.parse(raw);
+  }
+
+  async controlSubmit(
+    params: ControlSubmitParams,
+    timeoutMs?: number,
+  ): Promise<ControlSubmitResult> {
+    const raw = await this.call('control.submit', { ...params }, timeoutMs);
+    return ControlSubmitResultSchema.parse(raw);
+  }
+
+  async queryDuty(timeoutMs?: number): Promise<QueryDutyResult> {
+    const raw = await this.call('query.duty', {}, timeoutMs);
+    return QueryDutyResultSchema.parse(raw);
+  }
+
+  async mintEphemeralLamb(
+    params: TokenMintEphemeralLambParams,
+    timeoutMs?: number,
+  ): Promise<TokenMintEphemeralLambResult> {
+    const raw = await this.call('token.mintEphemeralLamb', { ...params }, timeoutMs);
+    return TokenMintEphemeralLambResultSchema.parse(raw);
+  }
+
+  async webRegisterEndpoint(
+    params: WebRegisterEndpointParams,
+    timeoutMs?: number,
+  ): Promise<WebRegisterEndpointResult> {
+    const raw = await this.call('web.registerEndpoint', { ...params }, timeoutMs);
+    return WebRegisterEndpointResultSchema.parse(raw);
+  }
+
+  async webIssueBootstrapLink(
+    params: WebIssueBootstrapLinkParams = {},
+    timeoutMs?: number,
+  ): Promise<WebIssueBootstrapLinkResult> {
+    const raw = await this.call('web.issueBootstrapLink', { ...params }, timeoutMs);
+    return WebIssueBootstrapLinkResultSchema.parse(raw);
+  }
+
+  async webRedeemBootstrapCode(
+    params: WebRedeemBootstrapCodeParams,
+    timeoutMs?: number,
+  ): Promise<WebRedeemBootstrapCodeResult> {
+    const raw = await this.call('web.redeemBootstrapCode', { ...params }, timeoutMs);
+    return WebRedeemBootstrapCodeResultSchema.parse(raw);
   }
 
   async close(): Promise<void> {

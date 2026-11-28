@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import type { DaemonHandle } from '@sheepdog/daemon';
+import type { DaemonHandle, EphemeralTokenRegistration } from '@sheepdog/daemon';
 import { startGatedDaemon } from '@sheepdog/gate';
 import { loadConfiguredProfile } from './config.js';
 
@@ -7,7 +7,24 @@ interface DaemonWorkerBootstrap {
   readonly dataDir: string;
   readonly profilePath?: string;
   readonly approvalChannelIds?: readonly string[];
+  readonly alertChannelIds?: readonly string[];
+  readonly loopsDir?: string;
   readonly protectedLoopbackPorts?: readonly number[];
+  readonly ephemeralTokens?: readonly EphemeralTokenRegistration[];
+}
+
+function parseEphemeralTokens(raw: unknown): readonly EphemeralTokenRegistration[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: EphemeralTokenRegistration[] = [];
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object') continue;
+    const token: unknown = Reflect.get(item, 'token');
+    const principal: unknown = Reflect.get(item, 'principal');
+    if (typeof token === 'string' && token.length > 0 && typeof principal === 'string' && principal.length > 0) {
+      out.push({ token, principal });
+    }
+  }
+  return out;
 }
 
 function parseBootstrap(raw: string): DaemonWorkerBootstrap {
@@ -21,7 +38,10 @@ function parseBootstrap(raw: string): DaemonWorkerBootstrap {
   }
   const profilePath: unknown = Reflect.get(parsed, 'profilePath');
   const approvalChannelIds: unknown = Reflect.get(parsed, 'approvalChannelIds');
+  const alertChannelIds: unknown = Reflect.get(parsed, 'alertChannelIds');
+  const loopsDir: unknown = Reflect.get(parsed, 'loopsDir');
   const protectedLoopbackPorts: unknown = Reflect.get(parsed, 'protectedLoopbackPorts');
+  const ephemeralTokens = parseEphemeralTokens(Reflect.get(parsed, 'ephemeralTokens'));
   return {
     dataDir,
     ...(typeof profilePath === 'string' && profilePath.trim().length > 0
@@ -30,6 +50,12 @@ function parseBootstrap(raw: string): DaemonWorkerBootstrap {
     ...(Array.isArray(approvalChannelIds)
       ? { approvalChannelIds: approvalChannelIds.filter((s): s is string => typeof s === 'string') }
       : {}),
+    ...(Array.isArray(alertChannelIds)
+      ? { alertChannelIds: alertChannelIds.filter((s): s is string => typeof s === 'string') }
+      : {}),
+    ...(typeof loopsDir === 'string' && loopsDir.trim().length > 0
+      ? { loopsDir: loopsDir.trim() }
+      : {}),
     ...(Array.isArray(protectedLoopbackPorts)
       ? {
           protectedLoopbackPorts: protectedLoopbackPorts.filter(
@@ -37,6 +63,7 @@ function parseBootstrap(raw: string): DaemonWorkerBootstrap {
           ),
         }
       : {}),
+    ...(ephemeralTokens !== undefined ? { ephemeralTokens } : {}),
   };
 }
 
@@ -93,12 +120,17 @@ async function main(): Promise<void> {
           dataDir: cfg.dataDir,
           tickIntervalMs: 1000,
           queuePollIntervalMs: 250,
+          ...(cfg.ephemeralTokens !== undefined ? { ephemeralTokens: cfg.ephemeralTokens } : {}),
           gate: {
             profile,
             profileStateDir: cfg.dataDir,
             ...(cfg.approvalChannelIds !== undefined
               ? { approvalChannelIds: cfg.approvalChannelIds }
               : {}),
+            ...(cfg.alertChannelIds !== undefined
+              ? { alertChannelIds: cfg.alertChannelIds }
+              : {}),
+            ...(cfg.loopsDir !== undefined ? { loopsDir: cfg.loopsDir } : {}),
             ...(cfg.protectedLoopbackPorts !== undefined
               ? { protectedLoopbackPorts: cfg.protectedLoopbackPorts }
               : {}),

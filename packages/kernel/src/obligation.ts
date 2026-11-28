@@ -404,15 +404,42 @@ export function handleObligationDispute(
   if (ob === undefined) {
     return reject('not_found', `Obligation '${cmd.payload.obligationId}' does not exist`);
   }
-  if (cmd.actor !== ob.creditor && !hasRole(state, cmd.actor, 'owner')) {
-    return reject('forbidden', 'Only the creditor or an owner may dispute an obligation');
-  }
   const stale = checkExpectedRev(cmd.expectedRev, ob.rev, `Obligation '${ob.id}'`);
   if (stale !== null) {
     return { ok: false, rejection: stale };
   }
   if (ob.status !== 'claimed') {
     return reject('invalid_state', `Obligation '${ob.id}' is '${ob.status}', expected 'claimed'`);
+  }
+  if (cmd.actor === 'system') {
+    // Spec 007 P1-1: system may dispute ONLY inferred claims and MUST supply an existing owner evidenceSignalId
+    if (ob.claimSource !== 'inferred') {
+      return reject(
+        'forbidden',
+        "System may only dispute obligations with claimSource 'inferred'",
+      );
+    }
+    if (cmd.payload.evidenceSignalId === undefined) {
+      return reject(
+        'invalid_payload',
+        'System dispute of an inferred claim requires evidenceSignalId',
+      );
+    }
+    const evSig = getById(state.signals, cmd.payload.evidenceSignalId);
+    if (evSig === undefined) {
+      return reject(
+        'not_found',
+        `Evidence signal '${cmd.payload.evidenceSignalId}' does not exist`,
+      );
+    }
+    if (evSig.contentType !== 'text' && evSig.contentType !== 'rich') {
+      return reject(
+        'invalid_payload',
+        `Evidence signal '${cmd.payload.evidenceSignalId}' must be a text or rich signal, got '${evSig.contentType}'`,
+      );
+    }
+  } else if (cmd.actor !== ob.creditor && !hasRole(state, cmd.actor, 'owner')) {
+    return reject('forbidden', 'Only the creditor or an owner may dispute an obligation');
   }
 
   return ok([
@@ -425,6 +452,9 @@ export function handleObligationDispute(
       payload: {
         obligationId: ob.id,
         reason: cmd.payload.reason,
+        ...(cmd.payload.evidenceSignalId !== undefined
+          ? { evidenceSignalId: cmd.payload.evidenceSignalId }
+          : {}),
       },
     },
   ]);

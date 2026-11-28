@@ -47,6 +47,7 @@ import {
   handlePartySetRoles,
   handlePolicyApply,
 } from './party-policy.js';
+import { handleSessionBind, handleSessionClose } from './session.js';
 import {
   handleSignalExpireBodies,
   handleSignalRecord,
@@ -204,6 +205,12 @@ export function decide(state: State, command: Command): Decision {
 
     case 'intent.attest':
       return handleIntentAttest(state, policy, cmd);
+
+    case 'session.bind':
+      return handleSessionBind(state, cmd);
+
+    case 'session.close':
+      return handleSessionClose(state, cmd);
 
     default:
       return assertNever(cmd);

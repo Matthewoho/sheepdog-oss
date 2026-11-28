@@ -245,9 +245,10 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
 
       // Even if a compromised caller tries to execute the Web approve token via senderSource='slack', gate rejects!
       const webApproveBtn = webCard?.actionButtons?.find((b) => b.actionKind === 'approve');
-      expect(webApproveBtn).toBeDefined();
+      expect(webApproveBtn?.tokenId).toBeDefined();
+      const webApproveTokenId = webApproveBtn!.tokenId!;
       const spoofedExternal = await chClient.actionExecute({
-        tokenId: webApproveBtn!.tokenId,
+        tokenId: webApproveTokenId,
         senderSource: 'slack',
         senderRef: 'U_OWNER_1',
       });
@@ -255,7 +256,7 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
 
       // Clean Web approval succeeds!
       const webApproved = await chClient.actionExecute({
-        tokenId: webApproveBtn!.tokenId,
+        tokenId: webApproveTokenId,
         senderSource: 'web',
         senderRef: 'owner',
       });

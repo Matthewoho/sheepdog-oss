@@ -5,9 +5,12 @@ import { fileURLToPath } from 'node:url';
 import {
   ActionExecuteParamsSchema,
   AudienceUpsertParamsSchema,
+  CliControlKindSchema,
+  ControlSubmitParamsSchema,
   GateReceiptParamsSchema,
   GateStopParamsSchema,
   GateToolCallParamsSchema,
+  NoticeSubmitParamsSchema,
   OutboxAckParamsSchema,
   OutboxClaimParamsSchema,
   OutboxFailParamsSchema,
@@ -17,8 +20,13 @@ import {
   OutboxOpenEpochParamsSchema,
   OutboxResolveAmbiguousParamsSchema,
   QueryContextParamsSchema,
+  QueryDutyParamsSchema,
   QuerySignalBodyParamsSchema,
   SaySubmitParamsSchema,
+  SessionControlKindSchema,
+  WebIssueBootstrapLinkParamsSchema,
+  WebRedeemBootstrapCodeParamsSchema,
+  WebRegisterEndpointParamsSchema,
   parsePrincipal,
   type ActionExecuteResult,
   type OutboxActionButton,
@@ -28,10 +36,12 @@ import {
   type SaySubmitParams,
   type SaySubmitResult,
 } from '@sheepdog/client/protocol';
-import type {
-  DaemonExtensionContext,
-  DaemonExtensionRpcResponse,
-  DaemonRpcExtension,
+import {
+  isHostSystemPrincipal,
+  isLambPartyId,
+  type DaemonExtensionContext,
+  type DaemonExtensionRpcResponse,
+  type DaemonRpcExtension,
 } from '@sheepdog/daemon';
 import {
   DEFAULT_MAX_STOP_BLOCKS,
@@ -43,6 +53,7 @@ import {
   type SessionIndex,
 } from '@sheepdog/delivery';
 import {
+  EMPTY_BODY_SHA256,
   decide,
   getDelivery,
   getGrant,
@@ -50,7 +61,11 @@ import {
   getParty,
   getSignal,
   isSignalBodyAvailable,
+  listDeliveries,
+  listItems,
   listObligations,
+  listSessions,
+  listSignals,
   type Effect,
   type Event,
   type Intent,
@@ -108,6 +123,7 @@ export interface GateExtensionOptions {
   readonly snapshotDebounceMs?: number;
   readonly maxStopBlocks?: number;
   readonly defaultMcpServerName?: string;
+  readonly loopsDir?: string;
   readonly extraProtectedRoots?: readonly string[];
   readonly trustedWorkspaceRoots?: readonly string[];
   readonly extraOutboundGates?: readonly OutboundGate[];
@@ -119,6 +135,10 @@ export interface GateExtensionOptions {
   readonly resolveChannelAudience?: (channelId: string) => AuthoritativeChannelAudience | undefined;
   /** Verified owner-only approval channels (always includes `web:control`). */
   readonly approvalChannelIds?: readonly string[];
+  /** Configured alert channels allowed as targets for `notice.submit` (never allowed for `identity: 'user'`). */
+  readonly alertChannelIds?: readonly string[];
+  /** Configured auto-reply templates keyed by `ruleId` for `notice.submit(mode: 'auto_reply')`. */
+  readonly autoReplyTemplates?: Readonly<Record<string, string>>;
   /** Profile-level mass-reach threshold (caller cannot raise above this value). */
   readonly massReachThreshold?: number;
   /** Defense-in-depth loopback ports blocked for managed-agent http tool calls. */
@@ -254,6 +274,7 @@ function discoverSheepdogRuntimeRoots(thisPkgDir: string): readonly string[] {
 function buildProtectedRoots(
   dataDir: string,
   profileStateDir: string | undefined,
+  loopsDir: string | undefined,
   extraRoots: readonly string[],
 ): readonly string[] {
   const home = homedir();
@@ -264,6 +285,7 @@ function buildProtectedRoots(
     roots.add(resolveRealOrParent(abs));
   };
   add(dataDir);
+  add(join(dataDir, 'tokens'));
   add(join(dataDir, 'antigravity_env.json'));
   for (const pkgRoot of discoverSheepdogRuntimeRoots(RUNTIME_GATE_DIR)) {
     add(pkgRoot);
@@ -271,11 +293,30 @@ function buildProtectedRoots(
   if (profileStateDir !== undefined) {
     add(profileStateDir);
   }
+  if (loopsDir !== undefined && loopsDir.trim().length > 0) {
+    add(loopsDir);
+  }
   if (home.trim().length > 0) {
     add(join(home, '.gemini', 'config', 'hooks.json'));
     add(join(home, '.gemini', 'config', 'mcp_config.json'));
+    add(join(home, '.gemini', 'config', 'sidecars', 'sheepdog'));
+    add(join(home, '.gemini', 'config', 'sidecars', 'sheepdog', 'sidecar.json'));
     add(join(home, '.codex', 'hooks.json'));
     add(join(home, '.codex', 'config.toml'));
+    // Wildcard pattern matched by paths.ts for any sheepdog LaunchAgent plist (Spec 007 §0.1)
+    roots.add(join(home, 'Library', 'LaunchAgents', 'com.*.sheepdog*.plist'));
+    const launchAgentsDir = join(home, 'Library', 'LaunchAgents');
+    if (existsSync(launchAgentsDir)) {
+      try {
+        for (const entry of readdirSync(launchAgentsDir, { withFileTypes: true })) {
+          if (entry.name.toLowerCase().includes('sheepdog') && entry.name.endsWith('.plist')) {
+            add(join(launchAgentsDir, entry.name));
+          }
+        }
+      } catch {
+        // ignore unreadable LaunchAgents dir
+      }
+    }
   }
   for (const r of extraRoots) {
     if (r.trim().length > 0) {
@@ -380,6 +421,9 @@ export const GATE_RPC_METHODS: readonly string[] = [
   'say.submit',
   'query.context',
   'query.signalBody',
+  'query.duty',
+  'notice.submit',
+  'control.submit',
   'outbox.list',
   'outbox.openEpoch',
   'outbox.claim',
@@ -390,6 +434,9 @@ export const GATE_RPC_METHODS: readonly string[] = [
   'outbox.inspect',
   'audience.upsert',
   'action.execute',
+  'web.registerEndpoint',
+  'web.issueBootstrapLink',
+  'web.redeemBootstrapCode',
 ];
 
 const DEFAULT_ASK_TTL_MS = 15 * 60_000;
@@ -483,18 +530,20 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
   const profileMassReachThreshold = options.massReachThreshold ?? DEFAULT_MASS_REACH_THRESHOLD;
   const askTtlMs = options.askTtlMs ?? DEFAULT_ASK_TTL_MS;
   const outboxRetentionMs = options.outboxRetentionMs ?? DEFAULT_OUTBOX_RETENTION_MS;
-  const approvalChannelIds: readonly string[] = Array.from(
+  const configuredApprovalChannelIds: readonly string[] = Array.from(
     new Set(
       ['web:control', ...(options.approvalChannelIds ?? [])].filter((ch) => {
         if (ch === 'web:control') return true;
-        // Spec 006 §3.4: approval cards MUST target verified owner DM or web:control, NEVER public channels!
         if (!isValidCanonicalChannelId(ch)) return false;
-        if (ch.startsWith('slack:') && !ch.startsWith('slack:D')) return false;
         if (ch.startsWith('telegram:-')) return false;
         return true;
       }),
     ),
   );
+  const configuredAlertChannelIds: ReadonlySet<string> = new Set(
+    (options.alertChannelIds ?? []).filter((ch) => isValidCanonicalChannelId(ch)),
+  );
+  const autoReplyTemplates: Readonly<Record<string, string>> = options.autoReplyTemplates ?? {};
 
   let sessionIndex: SessionIndex = createEmptySessionIndex();
   let outboxStore: OutboxStore | null = null;
@@ -506,6 +555,132 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
   const callCache = new Map<string, ToolCallCacheEntry>();
   const fpCounters = new Map<string, number>();
   const stopBlockCounts = new Map<string, number>();
+  const latestHumanTextByChannel = new Map<
+    string,
+    { readonly seq: number; readonly signalId: string; readonly isOwner: boolean; readonly sentAt: number }
+  >();
+
+  const resolveEffectiveApprovalChannels = (now: number): readonly string[] => {
+    const out = new Set<string>(['web:control']);
+    const pinnedOwnerDm = outboxStore?.getOwnerBotDmChannelId();
+    if (pinnedOwnerDm !== undefined) {
+      out.add(pinnedOwnerDm);
+    }
+    const verifiedOwnerOnly = outboxStore?.listVerifiedOwnerOnlyChannels(now) ?? [];
+    for (const row of verifiedOwnerOnly) {
+      if (row.ownerOnly || row.isOwnerBotDm) {
+        out.add(row.channelId);
+      }
+    }
+    for (const ch of configuredApprovalChannelIds) {
+      if (ch === 'web:control') {
+        out.add(ch);
+        continue;
+      }
+      // Slack C/G channels (e.g. #sheepdog-hub) are ONLY eligible if audience_cache proves non-expired ownerOnly === true (I-007-4)!
+      if (ch.startsWith('slack:') && !ch.startsWith('slack:D')) {
+        const cached = outboxStore?.getAudienceCache(ch);
+        if (cached !== undefined && cached.ownerOnly && now - cached.observedAt <= cached.ttlMs) {
+          out.add(ch);
+        }
+        continue;
+      }
+      // Configured Slack D* or Lark DM channel: skip if cached audience explicitly reveals it is not private/DM
+      const cached = outboxStore?.getAudienceCache(ch);
+      if (cached !== undefined && cached.channelKind !== 'dm' && !cached.ownerOnly) {
+        continue;
+      }
+      out.add(ch);
+    }
+    return Array.from(out);
+  };
+
+  const isAllowedNoticeTargetChannel = (channelId: string, now: number): boolean => {
+    if (channelId === 'web:control') return true;
+    if (configuredAlertChannelIds.has(channelId)) return true;
+    return resolveEffectiveApprovalChannels(now).includes(channelId);
+  };
+
+  const isForbiddenUserIdentityChannel = (channelId: string, now: number): boolean => {
+    if (channelId === 'web:control') return true;
+    if (configuredAlertChannelIds.has(channelId)) return true;
+    const pinnedOwnerDm = outboxStore?.getOwnerBotDmChannelId();
+    if (pinnedOwnerDm !== undefined && channelId === pinnedOwnerDm) return true;
+    const cached = outboxStore?.getAudienceCache(channelId);
+    if (cached !== undefined && (cached.isOwnerBotDm || cached.ownerOnly)) return true;
+    if (resolveEffectiveApprovalChannels(now).includes(channelId)) return true;
+    return false;
+  };
+
+  const rebuildLatestHumanTextIndex = (state: State, currentSeq: number): void => {
+    latestHumanTextByChannel.clear();
+    const prof = activeProfile;
+    for (const sig of listSignals(state)) {
+      if (sig.redacted) continue;
+      if (sig.sender === undefined || sig.channel === undefined || sig.source === undefined) continue;
+      if (sig.sender.kind !== 'human') continue;
+      if (sig.contentType !== 'text' && sig.contentType !== 'rich') continue;
+      const existing = latestHumanTextByChannel.get(sig.channel.id);
+      if (existing === undefined || sig.sentAt >= existing.sentAt) {
+        const isOwner = resolveAuthorizedOwnerParty(prof, state, sig.source, sig.sender.ref).ok;
+        latestHumanTextByChannel.set(sig.channel.id, {
+          seq: currentSeq,
+          signalId: sig.id,
+          isOwner,
+          sentAt: sig.sentAt,
+        });
+      }
+    }
+  };
+
+  const emitClickSignal = async (
+    ctx: DaemonExtensionContext,
+    input: {
+      readonly tokenId: string;
+      readonly senderSource: string;
+      readonly senderRef: string;
+      readonly channelId: string;
+      readonly bodyObj: Readonly<Record<string, unknown>>;
+    },
+  ): Promise<string> => {
+    const signalId = `click:${input.tokenId}`;
+    const cmdId = `sig_click:${input.tokenId}`;
+    const body = JSON.stringify(input.bodyObj);
+    const channelKind: SignalChannelKind = input.channelId.startsWith('web:')
+      ? 'internal'
+      : input.channelId.startsWith('slack:D')
+        ? 'dm'
+        : 'group';
+    const pinnedOwnerDm = outboxStore?.getOwnerBotDmChannelId();
+    const dmPeer =
+      channelKind === 'dm'
+        ? pinnedOwnerDm !== undefined && input.channelId === pinnedOwnerDm
+          ? ('self_bot' as const)
+          : ('other' as const)
+        : undefined;
+    await ctx.ingestSignalInternal({
+      id: cmdId,
+      principal: 'system:gate',
+      skeleton: {
+        signalId,
+        source: input.senderSource,
+        sourceId: input.tokenId,
+        channel: {
+          id: input.channelId,
+          kind: channelKind,
+          ...(dmPeer !== undefined ? { dmPeer } : {}),
+        },
+        sender: { ref: input.senderRef, kind: 'human' },
+        sentAt: ctx.clock(),
+        refs: { mentions: [] },
+        contentType: 'click',
+        bodyHash: EMPTY_BODY_SHA256,
+        bodyBytes: 0,
+      },
+      body,
+    });
+    return signalId;
+  };
 
   const resolveLiveAudience = (
     channelId: string | undefined,
@@ -540,12 +715,15 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     };
   };
 
-  const formatOutboxEntry = (row: OutboxRow): OutboxClaimedEntry => {
-    const tokens = outboxStore?.listActionTokensForOutbox(row.outboxId) ?? [];
+  const formatOutboxEntry = (row: OutboxRow, redactTokens = false): OutboxClaimedEntry => {
+    const tokens = outboxStore?.listActionTokensForOutbox(row.outboxId, true) ?? [];
     const actionButtons: OutboxActionButton[] = tokens.map((t) => ({
-      tokenId: t.tokenId,
+      ...(redactTokens ? {} : { tokenId: t.tokenId }),
       actionKind: t.actionKind,
       label: t.label,
+      ...(t.optionId !== null ? { optionId: t.optionId } : {}),
+      targetKind: t.targetKind,
+      targetRef: t.targetRef,
     }));
     return {
       outboxId: row.outboxId,
@@ -567,6 +745,14 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
       externalMessageId: row.externalMessageId,
       externalThreadId: row.externalThreadId,
       lastError: row.lastError,
+      ...(row.upsertKey !== null ? { upsertKey: row.upsertKey } : {}),
+      ...(row.pinInChannel ? { pinInChannel: true } : {}),
+      ...(row.reactionOpJson !== null ? { reactionOpJson: row.reactionOpJson } : {}),
+      identityMode: row.identityMode,
+      ...(row.replyBroadcast ? { replyBroadcast: true } : {}),
+      ...(row.threadKey !== null ? { threadKey: row.threadKey } : {}),
+      ...(row.autoReplyRuleId !== null ? { autoReplyRuleId: row.autoReplyRuleId } : {}),
+      ...(row.startCard ? { startCard: true } : {}),
       ...(actionButtons.length > 0 ? { actionButtons } : {}),
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
@@ -574,16 +760,20 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     };
   };
 
-  const formatPendingAskSummary = (ask: PendingAskRow): PendingAskSummary => {
+  const formatPendingAskSummary = (ask: PendingAskRow, redactTokens = false): PendingAskSummary => {
     const tokens = outboxStore?.listActionTokensForAsk(ask.askRef) ?? [];
     // Deduplicate buttons preferring web:control tokens for Web workbench display
-    const byKind = new Map<'approve' | 'deny' | 'stop', OutboxActionButton>();
+    const byKind = new Map<string, OutboxActionButton>();
     for (const tok of tokens) {
+      if (tok.consumedAt !== null) continue;
       if (!byKind.has(tok.actionKind) || tok.expectedChannelId === 'web:control') {
         byKind.set(tok.actionKind, {
-          tokenId: tok.tokenId,
+          ...(redactTokens ? {} : { tokenId: tok.tokenId }),
           actionKind: tok.actionKind,
           label: tok.label,
+          ...(tok.optionId !== null ? { optionId: tok.optionId } : {}),
+          targetKind: tok.targetKind,
+          targetRef: tok.targetRef,
         });
       }
     }
@@ -644,7 +834,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
   ): void => {
     if (outboxStore === null) return;
     const tags = parseJsonStringArray(ask.allowedTagsJson);
-    for (const targetCh of approvalChannelIds) {
+    for (const targetCh of resolveEffectiveApprovalChannels(now)) {
       const isWeb = targetCh === 'web:control';
       // For Lark oc_* approval channels, verify cached audience is explicitly a DM (skip if known group!)
       if (!isWeb && targetCh.startsWith('lark:')) {
@@ -891,10 +1081,12 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
       protectedRoots = buildProtectedRoots(
         ctx.dataDir,
         options.profileStateDir,
+        options.loopsDir,
         options.extraProtectedRoots ?? [],
       );
       outboxStore = openOutboxStore(ctx.dataDir);
       sessionIndex = rebuildSessionIndexFromState(ctx.getState());
+      rebuildLatestHumanTextIndex(ctx.getState(), ctx.getSeq());
       reconcileStagedOutbox(ctx, true);
       reconcileExecutingAsks(ctx);
       outboxStore.scrubExpiredPayloads(ctx.clock(), outboxRetentionMs);
@@ -904,8 +1096,26 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     onCommittedEvents(events: readonly Event[], ctx: DaemonExtensionContext): void {
       lastCtx = ctx;
       let shouldFlushSync = false;
+      const curState = ctx.getState();
+      const curSeq = ctx.getSeq();
+      const prof = resolveActiveProfile(ctx);
       for (const ev of events) {
         sessionIndex = evolveSessionIndex(sessionIndex, ev);
+        if (ev.type === 'signal.recorded') {
+          const sk = ev.payload.skeleton;
+          if (
+            sk.sender.kind === 'human' &&
+            (sk.contentType === 'text' || sk.contentType === 'rich')
+          ) {
+            const isOwner = resolveAuthorizedOwnerParty(prof, curState, sk.source, sk.sender.ref).ok;
+            latestHumanTextByChannel.set(sk.channel.id, {
+              seq: curSeq,
+              signalId: sk.signalId,
+              isOwner,
+              sentAt: sk.sentAt,
+            });
+          }
+        }
         if (isTighteningEvent(ev)) {
           shouldFlushSync = true;
         }
@@ -971,37 +1181,6 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             };
           }
           const p = parsed.data;
-          let partyId: string;
-          if (parsedPrincipal.kind === 'party') {
-            if (p.partyId !== undefined && p.partyId !== parsedPrincipal.partyId) {
-              return {
-                ok: false,
-                code: 'forbidden_actor',
-                message: `Principal '${principal}' cannot call gate.toolCall for '${p.partyId}'`,
-              };
-            }
-            partyId = parsedPrincipal.partyId;
-          } else {
-            if (p.partyId === undefined) {
-              return {
-                ok: false,
-                code: 'bad_request',
-                message: "system:* callers must specify 'partyId' for gate.toolCall",
-              };
-            }
-            partyId = p.partyId;
-          }
-
-          const state: State = ctx.getState();
-          const seq = ctx.getSeq();
-          const resolved = resolveCallerSessionContext(
-            sessionIndex,
-            partyId,
-            p.sessionId,
-            p.deliveryId,
-          );
-          const effectiveRole: 'main' | 'lamb' =
-            resolved.sessionRole === 'main' ? 'main' : 'lamb';
           const toolCall: ToolCall =
             p.toolCall.tool === 'custom'
               ? {
@@ -1011,6 +1190,110 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                   args: p.toolCall.args,
                 }
               : p.toolCall;
+          const state: State = ctx.getState();
+          const seq = ctx.getSeq();
+
+          // Fable R3 / P1-6: Self-protection (tokens/, loops/, sidecar/plist, dataDir, sd2 CLI) runs UNCONDITIONALLY
+          // BEFORE checking whether `sessionId` is bound — even unbound personal windows or desktop native subagents
+          // can NEVER read `<dataDir>/tokens/*.token` or tamper with protected roots!
+          const preCheckProf = resolveActiveProfile(ctx);
+          const preCheckProtectedRoots =
+            p.cwd !== undefined && p.cwd.trim().length > 0
+              ? [
+                  ...protectedRoots,
+                  resolve(join(p.cwd, '.agents', 'hooks.json')),
+                  resolveRealOrParent(join(p.cwd, '.agents', 'hooks.json')),
+                  resolve(join(p.cwd, '.codex', 'hooks.json')),
+                  resolveRealOrParent(join(p.cwd, '.codex', 'hooks.json')),
+                  resolve(join(p.cwd, '.codex', 'config.toml')),
+                  resolveRealOrParent(join(p.cwd, '.codex', 'config.toml')),
+                  resolve(join(p.cwd, '.gemini', 'settings.json')),
+                  resolveRealOrParent(join(p.cwd, '.gemini', 'settings.json')),
+                ]
+              : protectedRoots;
+          if (preCheckProf !== null) {
+            const preSp = classifyToolCall(
+              toolCall,
+              {
+                intentIdPrefix: 'pre_sp',
+                actor: parsedPrincipal.kind === 'party' ? parsedPrincipal.partyId : (p.partyId ?? 'unbound'),
+                enforcement: 'pre_hook',
+                ...(p.cwd !== undefined ? { cwd: p.cwd } : {}),
+                ...(p.realPaths !== undefined ? { realPaths: p.realPaths } : {}),
+                selfProtection: {
+                  protectedRoots: preCheckProtectedRoots,
+                  homeDir: homedir(),
+                  caseInsensitive: true,
+                  ...(options.protectedLoopbackPorts !== undefined
+                    ? { protectedLoopbackPorts: options.protectedLoopbackPorts }
+                    : {}),
+                },
+              },
+              preCheckProf,
+            );
+            if (preSp.intents.some((i) => i.hardDeny === 'self_protection')) {
+              return {
+                ok: true,
+                result: {
+                  decision: 'deny',
+                  reason: 'self_protection: target path is inside a protected Sheepdog root',
+                  denyReason: 'self_protection',
+                  cached: false,
+                  seq,
+                },
+              };
+            }
+          }
+
+          let partyId: string;
+          let forcedLambPrincipal = false;
+          if (parsedPrincipal.kind === 'party') {
+            if (p.partyId !== undefined && p.partyId !== parsedPrincipal.partyId) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: `Principal '${principal}' cannot call gate.toolCall for '${p.partyId}'`,
+              };
+            }
+            partyId = parsedPrincipal.partyId;
+            forcedLambPrincipal = isLambPartyId(partyId);
+          } else if (isHostSystemPrincipal(principal)) {
+            const bound =
+              p.sessionId !== undefined ? sessionIndex.bySession.get(p.sessionId) : undefined;
+            if (bound === undefined || bound.closed === true) {
+              // Unmanaged personal window: self-protection already passed above; allow business tool call
+              return {
+                ok: true,
+                result: {
+                  decision: 'allow',
+                  reason: 'Unmanaged personal session allowed (self-protection passed)',
+                  cached: false,
+                  seq,
+                },
+              };
+            }
+            partyId = bound.ownerParty;
+            forcedLambPrincipal = isLambPartyId(bound.ownerParty);
+          } else {
+            if (p.partyId === undefined) {
+              return {
+                ok: false,
+                code: 'bad_request',
+                message: "system:* callers must specify 'partyId' for gate.toolCall",
+              };
+            }
+            partyId = p.partyId;
+            forcedLambPrincipal = isLambPartyId(partyId);
+          }
+
+          const resolved = resolveCallerSessionContext(
+            sessionIndex,
+            partyId,
+            p.sessionId,
+            p.deliveryId,
+          );
+          const effectiveRole: 'main' | 'lamb' =
+            forcedLambPrincipal ? 'lamb' : resolved.sessionRole === 'main' ? 'main' : 'lamb';
           const mcpServerName = p.mcpServerName ?? defaultMcpServerName;
           const normHash = sha256Hex(canonicalJson(toolCall));
           // P1-1: Content-bound approval ticket hash includes toolCall + cwd + sorted realPaths!
@@ -1791,13 +2074,6 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         }
 
         case 'gate.stop': {
-          if (parsedPrincipal.kind !== 'party') {
-            return {
-              ok: false,
-              code: 'forbidden_method',
-              message: "Method 'gate.stop' is restricted to party:* principals",
-            };
-          }
           const parsed = GateStopParamsSchema.safeParse(rawParams);
           if (!parsed.success) {
             return {
@@ -1807,9 +2083,33 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             };
           }
           const p = parsed.data;
+          let stopPartyId: string;
+          if (parsedPrincipal.kind === 'party') {
+            stopPartyId = parsedPrincipal.partyId;
+          } else if (isHostSystemPrincipal(principal)) {
+            const bound =
+              p.sessionId !== undefined ? sessionIndex.bySession.get(p.sessionId) : undefined;
+            if (bound === undefined || bound.closed === true) {
+              return {
+                ok: true,
+                result: {
+                  action: 'allow',
+                  reason: 'Unmanaged personal session allowed to stop',
+                  blockCount: 0,
+                },
+              };
+            }
+            stopPartyId = bound.ownerParty;
+          } else {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'gate.stop' is restricted to party:* or host principals",
+            };
+          }
           const resolved = resolveCallerSessionContext(
             sessionIndex,
-            parsedPrincipal.partyId,
+            stopPartyId,
             p.sessionId,
             p.deliveryId,
           );
@@ -1859,13 +2159,6 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         }
 
         case 'gate.receipt': {
-          if (parsedPrincipal.kind !== 'party') {
-            return {
-              ok: false,
-              code: 'forbidden_method',
-              message: "Method 'gate.receipt' is restricted to party:* principals",
-            };
-          }
           const parsed = GateReceiptParamsSchema.safeParse(rawParams);
           if (!parsed.success) {
             return {
@@ -1883,11 +2176,26 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               message: `Delivery '${p.deliveryId}' not found`,
             };
           }
-          if (delivery.targetParty !== parsedPrincipal.partyId) {
+          let receiptActorPartyId: string;
+          let receiptSubmitPrincipal: string;
+          if (parsedPrincipal.kind === 'party') {
+            if (delivery.targetParty !== parsedPrincipal.partyId) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: `Delivery '${p.deliveryId}' does not belong to '${parsedPrincipal.partyId}'`,
+              };
+            }
+            receiptActorPartyId = parsedPrincipal.partyId;
+            receiptSubmitPrincipal = principal;
+          } else if (isHostSystemPrincipal(principal)) {
+            receiptActorPartyId = delivery.targetParty;
+            receiptSubmitPrincipal = `party:${delivery.targetParty}`;
+          } else {
             return {
               ok: false,
-              code: 'forbidden_actor',
-              message: `Delivery '${p.deliveryId}' does not belong to '${parsedPrincipal.partyId}'`,
+              code: 'forbidden_method',
+              message: "Method 'gate.receipt' is restricted to party:* or host principals",
             };
           }
 
@@ -1898,9 +2206,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           const res = await ctx.submitInternal({
             id: cmdId,
             type: 'delivery.report',
-            actor: parsedPrincipal.partyId,
+            actor: receiptActorPartyId,
             expectedRev: delivery.rev,
-            principal,
+            principal: receiptSubmitPrincipal,
             payload: {
               deliveryId: delivery.id,
               outcome: p.outcome,
@@ -1928,13 +2236,6 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         }
 
         case 'say.submit': {
-          if (parsedPrincipal.kind !== 'party') {
-            return {
-              ok: false,
-              code: 'forbidden_method',
-              message: "Method 'say.submit' is restricted to party:* principals",
-            };
-          }
           const parsed = SaySubmitParamsSchema.safeParse(rawParams);
           if (!parsed.success) {
             return {
@@ -1944,7 +2245,43 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             };
           }
           const p = parsed.data;
-          const partyId = parsedPrincipal.partyId;
+          let partyId: string;
+          let isForcedLamb = false;
+          if (parsedPrincipal.kind === 'party') {
+            partyId = parsedPrincipal.partyId;
+            isForcedLamb = isLambPartyId(partyId);
+          } else if (isHostSystemPrincipal(principal)) {
+            const bound =
+              p.sessionId !== undefined ? sessionIndex.bySession.get(p.sessionId) : undefined;
+            if (bound === undefined || bound.closed === true) {
+              const resp: SaySubmitResult = {
+                status: 'denied',
+                accepted: false,
+                reason: 'session_unbound',
+                guidance: 'Host session is unbound; outbound messages are forbidden.',
+              };
+              return { ok: true, result: resp };
+            }
+            partyId = bound.ownerParty;
+            isForcedLamb = isLambPartyId(bound.ownerParty);
+          } else {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'say.submit' is restricted to party:* or bound host principals",
+            };
+          }
+
+          if (isForcedLamb) {
+            const resp: SaySubmitResult = {
+              status: 'denied',
+              accepted: false,
+              reason: 'lamb_forbidden',
+              guidance: 'Subagent (lamb) sessions cannot send outbound messages; return to parent.',
+            };
+            return { ok: true, result: resp };
+          }
+
           const resolved = resolveCallerSessionContext(
             sessionIndex,
             partyId,
@@ -1965,6 +2302,68 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           const commandId = `say:${sha256Hex(canonicalJson({ partyId, requestId: p.requestId })).slice(0, 40)}`;
           const outboxId = commandId;
           const now = ctx.clock();
+
+          // I-007-5: Hard `xoxp-` user-identity guardrails in sd2d!
+          const requestedIdentity = p.identity ?? 'auto';
+          if (requestedIdentity === 'user' && p.kind !== 'reply') {
+            const resp: SaySubmitResult = {
+              status: 'denied',
+              accepted: false,
+              reason: 'user_identity_reply_only',
+              guidance: "identity='user' is only permitted for kind='reply' messages.",
+            };
+            return { ok: true, result: resp };
+          }
+          if (
+            requestedIdentity === 'user' &&
+            p.audience.channelId !== undefined &&
+            isForbiddenUserIdentityChannel(p.audience.channelId, now)
+          ) {
+            const resp: SaySubmitResult = {
+              status: 'denied',
+              accepted: false,
+              reason: 'user_identity_forbidden_channel',
+              guidance:
+                "identity='user' is forbidden on owner DM, Hub, Alert, or control channels.",
+            };
+            return { ok: true, result: resp };
+          }
+
+          // U-052 / U-075: pre_send_glance check against latest human text signal in channel
+          if (
+            p.lastSeenSignalSeq !== undefined &&
+            p.acknowledgeLatestSeq !== true &&
+            p.audience.channelId !== undefined
+          ) {
+            const latestHuman = latestHumanTextByChannel.get(p.audience.channelId);
+            if (latestHuman !== undefined && latestHuman.seq > p.lastSeenSignalSeq) {
+              const resp: SaySubmitResult = {
+                status: 'rejected',
+                accepted: false,
+                staleChannelContext: {
+                  latestSeq: latestHuman.seq,
+                  latestSignalId: latestHuman.signalId,
+                  isOwner: latestHuman.isOwner,
+                  sentAt: latestHuman.sentAt,
+                },
+                findings: [
+                  {
+                    gateId: 'pre_send_glance',
+                    severity: 'reject',
+                    code: latestHuman.isOwner ? 'owner_spoke_recently' : 'channel_has_newer_human_message',
+                    message: latestHuman.isOwner
+                      ? `Owner sent a newer message (${latestHuman.signalId}, seq=${String(latestHuman.seq)}) after lastSeenSignalSeq=${String(p.lastSeenSignalSeq)}.`
+                      : `A newer human message (${latestHuman.signalId}, seq=${String(latestHuman.seq)}) arrived after lastSeenSignalSeq=${String(p.lastSeenSignalSeq)}.`,
+                    fixHint:
+                      'Inspect the latest message first, then adjust or re-submit with acknowledgeLatestSeq: true.',
+                  },
+                ],
+                guidance:
+                  'New human message arrived in target channel; review before sending (or re-submit with acknowledgeLatestSeq: true).',
+              };
+              return { ok: true, result: resp };
+            }
+          }
 
           // Deterministic idempotency replay for MCP internal retries (Fable R2 §3 + Spec 006 P0 fix: NEVER delete approved outbox rows!)
           const existingRec = ctx.getCommandRecord(commandId);
@@ -2149,6 +2548,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             summary: p.summary,
             body: p.body,
             audience: p.audience,
+            identity: requestedIdentity,
+            startCard: p.startCard === true,
+            threadKey: p.threadKey,
             options: p.options,
             risk: p.risk,
             rollback: p.rollback,
@@ -2172,6 +2574,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             idempotencyKey: outboxId,
             idempotencyWindowMs: getDefaultIdempotencyWindowMs(p.audience.channelId ?? null),
             audienceSnapshotJson,
+            identityMode: requestedIdentity,
+            threadKey: p.threadKey ?? null,
+            startCard: p.startCard === true,
             createdAt: now,
           });
 
@@ -2205,7 +2610,40 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
 
           const judged = extractJudgedOutcomeFromEvents(submitRes.events);
           if (judged.decision === 'allow' || judged.decision === 'allow_report') {
-            outboxStore?.promoteOutbox(outboxId, ctx.clock());
+            const promoNow = ctx.clock();
+            outboxStore?.promoteOutbox(outboxId, promoNow);
+            // Spec 007 §0.3.6: Mint option action tokens for ask options and stop token for startCard!
+            if (outboxStore !== null) {
+              const targetCh = p.audience.channelId ?? 'web:control';
+              const optTtl = Math.max(askTtlMs, 24 * 60 * 60_000);
+              if (p.kind === 'ask' && p.options !== undefined && p.options.length > 0) {
+                for (const opt of p.options) {
+                  outboxStore.createActionToken({
+                    outboxId,
+                    targetKind: 'outbox_option',
+                    targetRef: outboxId,
+                    optionId: opt.id,
+                    actionKind: 'option',
+                    label: opt.label,
+                    expectedChannelId: targetCh,
+                    expiresAt: promoNow + optTtl,
+                    createdAt: promoNow,
+                  });
+                }
+              }
+              if (p.startCard === true && resolved.itemId !== undefined) {
+                outboxStore.createActionToken({
+                  outboxId,
+                  targetKind: 'item',
+                  targetRef: resolved.itemId,
+                  actionKind: 'stop',
+                  label: 'Stop',
+                  expectedChannelId: targetCh,
+                  expiresAt: promoNow + optTtl,
+                  createdAt: promoNow,
+                });
+              }
+            }
             const resp: SaySubmitResult = {
               status: judged.decision === 'allow_report' ? 'queued_and_reported' : 'queued',
               accepted: true,
@@ -2276,13 +2714,6 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         }
 
         case 'query.context': {
-          if (parsedPrincipal.kind !== 'party') {
-            return {
-              ok: false,
-              code: 'forbidden_method',
-              message: "Method 'query.context' is restricted to party:* principals",
-            };
-          }
           const parsed = QueryContextParamsSchema.safeParse(rawParams);
           if (!parsed.success) {
             return {
@@ -2291,7 +2722,39 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               message: parsed.error.issues[0]?.message ?? 'Invalid params for query.context',
             };
           }
-          const partyId = parsedPrincipal.partyId;
+          let partyId: string;
+          if (parsedPrincipal.kind === 'party') {
+            partyId = parsedPrincipal.partyId;
+          } else if (isHostSystemPrincipal(principal)) {
+            const bound =
+              parsed.data.sessionId !== undefined
+                ? sessionIndex.bySession.get(parsed.data.sessionId)
+                : undefined;
+            if (bound === undefined || bound.closed === true) {
+              return {
+                ok: true,
+                result: {
+                  partyId: 'unbound',
+                  sessionRole: 'unbound' as const,
+                  policyVersion: ctx.getState().policy?.version ?? null,
+                  delivery: null,
+                  item: null,
+                  obligations: [],
+                  signalIds: [],
+                  rulesAcked: false,
+                  stopped: false,
+                  seq: ctx.getSeq(),
+                },
+              };
+            }
+            partyId = bound.ownerParty;
+          } else {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'query.context' is restricted to party:* or host principals",
+            };
+          }
           const state = ctx.getState();
           const resolved = resolveCallerSessionContext(
             sessionIndex,
@@ -2338,11 +2801,11 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         }
 
         case 'query.signalBody': {
-          if (parsedPrincipal.kind !== 'party') {
+          if (parsedPrincipal.kind !== 'party' && !isHostSystemPrincipal(principal)) {
             return {
               ok: false,
               code: 'forbidden_method',
-              message: "Method 'query.signalBody' is restricted to party:* principals",
+              message: "Method 'query.signalBody' is restricted to party:* or host principals",
             };
           }
           const parsed = QuerySignalBodyParamsSchema.safeParse(rawParams);
@@ -2363,12 +2826,22 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               message: `Delivery '${p.deliveryId}' not found`,
             };
           }
-          if (delivery.targetParty !== parsedPrincipal.partyId) {
+          if (parsedPrincipal.kind === 'party' && !isLambPartyId(parsedPrincipal.partyId) && delivery.targetParty !== parsedPrincipal.partyId) {
             return {
               ok: false,
               code: 'forbidden_actor',
               message: `Delivery '${p.deliveryId}' does not belong to '${parsedPrincipal.partyId}'`,
             };
+          }
+          if (parsedPrincipal.kind === 'party' && isLambPartyId(parsedPrincipal.partyId)) {
+            const lambMeta = ctx.getEphemeralPrincipalMeta(principal);
+            if (lambMeta?.parentPartyId !== undefined && delivery.targetParty !== lambMeta.parentPartyId && delivery.targetParty !== parsedPrincipal.partyId) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: `Delivery '${p.deliveryId}' is not visible to lamb '${parsedPrincipal.partyId}'`,
+              };
+            }
           }
           const item = delivery.itemId !== undefined ? getItem(state, delivery.itemId) : undefined;
           const visible =
@@ -2565,7 +3038,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           return {
             ok: true,
             result: {
-              entries: claimRes.claimed.map(formatOutboxEntry),
+              entries: claimRes.claimed.map((row) => formatOutboxEntry(row)),
               needsAudienceRefresh: [...claimRes.needsAudienceRefresh],
               seq: ctx.getSeq(),
             },
@@ -2787,11 +3260,13 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           const rows = outboxStore.listOutbox(parsed.data.statuses, limit);
           const asks = outboxStore.listPendingAsks(limit);
           const counts = outboxStore.countByStatus();
+          // Spec 007 §0.1: `system:cli` receives redacted outbox.inspect with NO action tokenIds!
+          const redactTokens = principal === 'system:cli';
           return {
             ok: true,
             result: {
-              entries: rows.map(formatOutboxEntry),
-              pendingAsks: asks.map(formatPendingAskSummary),
+              entries: rows.map((row) => formatOutboxEntry(row, redactTokens)),
+              pendingAsks: asks.map((ask) => formatPendingAskSummary(ask, redactTokens)),
               counts,
               seq: ctx.getSeq(),
             },
@@ -2837,6 +3312,20 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               message: `DM channel '${p.channelId}' cannot declare memberCount > 2`,
             };
           }
+          if (p.isOwnerBotDm === true && (p.channelKind !== 'dm' || p.hasExternalOrg || p.memberCount > 2)) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: `Channel '${p.channelId}' cannot be pinned as isOwnerBotDm unless kind='dm', !hasExternalOrg, memberCount<=2`,
+            };
+          }
+          if (p.ownerOnly === true && (p.hasExternalOrg || p.memberCount > 2)) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: `Channel '${p.channelId}' cannot declare ownerOnly=true when hasExternalOrg or memberCount>2`,
+            };
+          }
           if (outboxStore === null) {
             return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
           }
@@ -2850,6 +3339,11 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             memberCount: p.memberCount,
             observedAt: clampedObservedAt,
             ttlMs: clampedTtlMs,
+            ...(p.ownerOnly !== undefined ? { ownerOnly: p.ownerOnly } : {}),
+            ...(p.isOwnerBotDm !== undefined ? { isOwnerBotDm: p.isOwnerBotDm } : {}),
+            ...(p.checkedWithTokenKind !== undefined
+              ? { checkedWithTokenKind: p.checkedWithTokenKind }
+              : {}),
           });
           return {
             ok: true,
@@ -2896,17 +3390,6 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             return { ok: true, result: resp };
           }
 
-          const ask = outboxStore.getPendingAsk(token.askRef);
-          if (ask === undefined) {
-            const resp: ActionExecuteResult = {
-              ok: true,
-              outcome: 'not_found',
-              summary: 'Approval request no longer exists',
-              seq: ctx.getSeq(),
-            };
-            return { ok: true, result: resp };
-          }
-
           // Verify channel & message binding for external callbacks (handles click-before-ack race!)
           if (p.senderSource !== 'web') {
             if (
@@ -2916,7 +3399,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               const resp: ActionExecuteResult = {
                 ok: true,
                 outcome: 'channel_mismatch',
-                askRef: ask.askRef,
+                ...(token.askRef !== null ? { askRef: token.askRef } : {}),
                 summary:
                   'External action callbacks must supply both externalChannelId and externalMessageId',
                 seq: ctx.getSeq(),
@@ -2928,7 +3411,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               const resp: ActionExecuteResult = {
                 ok: true,
                 outcome: 'channel_mismatch',
-                askRef: ask.askRef,
+                ...(token.askRef !== null ? { askRef: token.askRef } : {}),
                 summary: 'Action callback channel does not match token expectedChannelId',
                 seq: ctx.getSeq(),
               };
@@ -2940,9 +3423,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 const resp: ActionExecuteResult = {
                   ok: true,
                   outcome: 'retry_later',
-                  askRef: ask.askRef,
+                  ...(token.askRef !== null ? { askRef: token.askRef } : {}),
                   outboxId: token.outboxId,
-                  summary: 'Approval card delivery is still finalizing; please retry in a moment.',
+                  summary: 'Card delivery is still finalizing; please retry in a moment.',
                   seq: ctx.getSeq(),
                 };
                 return { ok: true, result: resp };
@@ -2954,8 +3437,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 const resp: ActionExecuteResult = {
                   ok: true,
                   outcome: 'channel_mismatch',
-                  askRef: ask.askRef,
-                  summary: 'Action callback channel does not match the issued approval card',
+                  ...(token.askRef !== null ? { askRef: token.askRef } : {}),
+                  summary: 'Action callback channel does not match the issued card',
                   seq: ctx.getSeq(),
                 };
                 return { ok: true, result: resp };
@@ -2967,8 +3450,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 const resp: ActionExecuteResult = {
                   ok: true,
                   outcome: 'channel_mismatch',
-                  askRef: ask.askRef,
-                  summary: 'Action callback message ID does not match the issued approval card',
+                  ...(token.askRef !== null ? { askRef: token.askRef } : {}),
+                  summary: 'Action callback message ID does not match the issued card',
                   seq: ctx.getSeq(),
                 };
                 return { ok: true, result: resp };
@@ -2988,13 +3471,147 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             const resp: ActionExecuteResult = {
               ok: true,
               outcome: 'forbidden_actor',
-              askRef: ask.askRef,
-              summary: `Only the owner can act on this approval (${ownerCheck.reason})`,
+              ...(token.askRef !== null ? { askRef: token.askRef } : {}),
+              summary: `Only the owner can act on this card (${ownerCheck.reason})`,
               seq: ctx.getSeq(),
             };
             return { ok: true, result: resp };
           }
           const ownerPartyId = ownerCheck.partyId;
+
+          // --- Spec 007 P1-2: Non-ask interactive cards (outbox_option / loop / item) with whole-card atomic CAS ---
+          if (token.targetKind !== 'pending_ask') {
+            const consumed = outboxStore.consumeCardActionToken(p.tokenId, ownerPartyId, now);
+            if (!consumed.ok) {
+              const resp: ActionExecuteResult = {
+                ok: true,
+                outcome:
+                  consumed.reason === 'expired'
+                    ? 'expired'
+                    : consumed.reason === 'not_found'
+                      ? 'not_found'
+                      : 'already_resolved',
+                outboxId: token.outboxId,
+                summary:
+                  consumed.reason === 'expired'
+                    ? 'Card action has expired'
+                    : 'Card action was already resolved',
+                seq: ctx.getSeq(),
+              };
+              return { ok: true, result: resp };
+            }
+
+            const cardRow = outboxStore.getOutbox(token.outboxId);
+            const clickSignalId = await emitClickSignal(ctx, {
+              tokenId: token.tokenId,
+              senderSource: p.senderSource,
+              senderRef: p.senderRef,
+              channelId: token.expectedChannelId,
+              bodyObj: {
+                tokenId: token.tokenId,
+                outboxId: token.outboxId,
+                itemId: cardRow?.itemId ?? (token.targetKind === 'item' ? token.targetRef : null),
+                targetKind: token.targetKind,
+                targetRef: token.targetRef,
+                actionKind: token.actionKind,
+                optionId: token.optionId,
+                label: token.label,
+                ownerPartyId,
+              },
+            });
+
+            if (token.actionKind === 'stop') {
+              const stopItemId = token.targetKind === 'item' ? token.targetRef : cardRow?.itemId ?? null;
+              if (stopItemId !== null && getItem(ctx.getState(), stopItemId) !== undefined) {
+                await ctx.submitInternal({
+                  id: `stop_card:${token.tokenId}`,
+                  type: 'item.stop',
+                  actor: 'system',
+                  principal: 'system:gate',
+                  payload: {
+                    itemId: stopItemId,
+                    reasonCode: 'owner_stop',
+                    causeSignalId: clickSignalId,
+                  },
+                });
+              }
+              const resp: ActionExecuteResult = {
+                ok: true,
+                outcome: 'stopped',
+                outboxId: token.outboxId,
+                clickSignalId,
+                summary: `Stopped by ${ownerPartyId}`,
+                cardStatusLabel: `Stopped by ${ownerPartyId}`,
+                seq: ctx.getSeq(),
+              };
+              return { ok: true, result: resp };
+            }
+
+            if (token.actionKind === 'option') {
+              // U-082: Claim matching open decision obligation as `inferred` so owner typing within 10m can dispute!
+              const cardItemId = cardRow?.itemId ?? null;
+              if (cardItemId !== null) {
+                const openDecisionOb = listObligations(ctx.getState()).find(
+                  (ob) =>
+                    ob.itemId === cardItemId &&
+                    ob.status === 'open' &&
+                    ob.debtor === ownerPartyId,
+                );
+                if (openDecisionOb !== undefined) {
+                  await ctx.submitInternal({
+                    id: `claim_click:${token.tokenId}:${openDecisionOb.id}`,
+                    type: 'obligation.claim',
+                    actor: 'system',
+                    principal: 'system:gate',
+                    payload: {
+                      obligationId: openDecisionOb.id,
+                      source: 'inferred',
+                      note: `Selected option ${token.optionId ?? token.label} (${clickSignalId})`,
+                    },
+                  });
+                }
+              }
+              const resp: ActionExecuteResult = {
+                ok: true,
+                outcome: 'option_selected',
+                outboxId: token.outboxId,
+                clickSignalId,
+                ...(token.optionId !== null ? { optionId: token.optionId } : {}),
+                summary: `Selected '${token.label}' by ${ownerPartyId}`,
+                cardStatusLabel: `Selected: ${token.label}`,
+                seq: ctx.getSeq(),
+              };
+              return { ok: true, result: resp };
+            }
+
+            const outcomeMap =
+              token.actionKind === 'loop_promote'
+                ? ('loop_promoted' as const)
+                : token.actionKind === 'loop_pause'
+                  ? ('loop_paused' as const)
+                  : ('done' as const);
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: outcomeMap,
+              outboxId: token.outboxId,
+              clickSignalId,
+              summary: `${token.label} (${ownerPartyId})`,
+              cardStatusLabel: `${token.label} by ${ownerPartyId}`,
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
+          const ask = token.askRef !== null ? outboxStore.getPendingAsk(token.askRef) : undefined;
+          if (ask === undefined) {
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'not_found',
+              summary: 'Approval request no longer exists',
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
 
           // P1-2: Truncated external cards cannot be approved from external platforms (Web only!)
           if (
@@ -3052,6 +3669,20 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               };
               return { ok: true, result: resp };
             }
+            const clickSignalId = await emitClickSignal(ctx, {
+              tokenId: token.tokenId,
+              senderSource: p.senderSource,
+              senderRef: p.senderRef,
+              channelId: token.expectedChannelId,
+              bodyObj: {
+                tokenId: token.tokenId,
+                askRef: ask.askRef,
+                outboxId: token.outboxId,
+                itemId: ask.itemId,
+                actionKind: 'deny',
+                ownerPartyId,
+              },
+            });
             emitWebAuditNotice(
               `notice:deny:${ask.askRef}`,
               ownerPartyId,
@@ -3065,6 +3696,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               outcome: 'denied',
               askRef: ask.askRef,
               outboxId: token.outboxId,
+              clickSignalId,
               summary: `Denied by ${ownerPartyId}`,
               cardStatusLabel: `Denied by ${ownerPartyId}`,
               seq: ctx.getSeq(),
@@ -3102,6 +3734,20 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               };
               return { ok: true, result: resp };
             }
+            const clickSignalId = await emitClickSignal(ctx, {
+              tokenId: token.tokenId,
+              senderSource: p.senderSource,
+              senderRef: p.senderRef,
+              channelId: token.expectedChannelId,
+              bodyObj: {
+                tokenId: token.tokenId,
+                askRef: ask.askRef,
+                outboxId: token.outboxId,
+                itemId: ask.itemId,
+                actionKind: 'stop',
+                ownerPartyId,
+              },
+            });
             await ctx.submitInternal({
               id: `stop:${ask.askRef}`,
               type: 'item.stop',
@@ -3110,6 +3756,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               payload: {
                 itemId: ask.itemId,
                 reasonCode: 'owner_stop',
+                causeSignalId: clickSignalId,
               },
             });
             emitWebAuditNotice(
@@ -3125,6 +3772,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               outcome: 'stopped',
               askRef: ask.askRef,
               outboxId: token.outboxId,
+              clickSignalId,
               summary: `Stopped item ${ask.itemId}`,
               cardStatusLabel: `Stopped by ${ownerPartyId}`,
               seq: ctx.getSeq(),
@@ -3181,6 +3829,21 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               };
               return { ok: true, result: resp };
             }
+            const clickSignalId = await emitClickSignal(ctx, {
+              tokenId: token.tokenId,
+              senderSource: p.senderSource,
+              senderRef: p.senderRef,
+              channelId: token.expectedChannelId,
+              bodyObj: {
+                tokenId: token.tokenId,
+                askRef: ask.askRef,
+                outboxId: token.outboxId,
+                itemId: ask.itemId,
+                actionKind: 'approve',
+                askKind: 'tool_call',
+                ownerPartyId,
+              },
+            });
             emitWebAuditNotice(
               `notice:appr:${ask.askRef}`,
               ownerPartyId,
@@ -3194,6 +3857,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               outcome: 'approved_ticket',
               askRef: ask.askRef,
               outboxId: token.outboxId,
+              clickSignalId,
               summary: `Approved once by ${ownerPartyId}; retry exact tool call to execute`,
               cardStatusLabel: `Approved by ${ownerPartyId} (awaiting retry)`,
               seq: ctx.getSeq(),
@@ -3316,6 +3980,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             summary: frozenSayParams.summary,
             body: frozenSayParams.body,
             audience: frozenSayParams.audience,
+            identity: frozenSayParams.identity ?? 'auto',
+            startCard: frozenSayParams.startCard === true,
+            threadKey: frozenSayParams.threadKey,
             options: frozenSayParams.options,
             risk: frozenSayParams.risk,
             rollback: frozenSayParams.rollback,
@@ -3339,6 +4006,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               frozenSayParams.audience.channelId ?? null,
             ),
             audienceSnapshotJson: ask.audienceSnapshotJson,
+            identityMode: frozenSayParams.identity ?? 'auto',
+            threadKey: frozenSayParams.threadKey ?? null,
+            startCard: frozenSayParams.startCard === true,
             createdAt: now,
           });
 
@@ -3427,13 +4097,63 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             return { ok: true, result: resp };
           }
 
-          outboxStore.promoteOutbox(newOutboxId, ctx.clock());
+          const promoNow = ctx.clock();
+          outboxStore.promoteOutbox(newOutboxId, promoNow);
+          const approvedTargetCh = frozenSayParams.audience.channelId ?? 'web:control';
+          const optTtl = Math.max(askTtlMs, 24 * 60 * 60_000);
+          if (
+            frozenSayParams.kind === 'ask' &&
+            frozenSayParams.options !== undefined &&
+            frozenSayParams.options.length > 0
+          ) {
+            for (const opt of frozenSayParams.options) {
+              outboxStore.createActionToken({
+                outboxId: newOutboxId,
+                targetKind: 'outbox_option',
+                targetRef: newOutboxId,
+                optionId: opt.id,
+                actionKind: 'option',
+                label: opt.label,
+                expectedChannelId: approvedTargetCh,
+                expiresAt: promoNow + optTtl,
+                createdAt: promoNow,
+              });
+            }
+          }
+          if (frozenSayParams.startCard === true && ask.itemId !== null) {
+            outboxStore.createActionToken({
+              outboxId: newOutboxId,
+              targetKind: 'item',
+              targetRef: ask.itemId,
+              actionKind: 'stop',
+              label: 'Stop',
+              expectedChannelId: approvedTargetCh,
+              expiresAt: promoNow + optTtl,
+              createdAt: promoNow,
+            });
+          }
           outboxStore.updatePendingAskState({
             askRef: ask.askRef,
             status: 'approved_completed',
             resolutionSummary: `Approved by ${ownerPartyId} via ${p.senderSource}; queued as ${newOutboxId}`,
             newOutboxId,
-            now: ctx.clock(),
+            now: promoNow,
+          });
+          const clickSignalId = await emitClickSignal(ctx, {
+            tokenId: token.tokenId,
+            senderSource: p.senderSource,
+            senderRef: p.senderRef,
+            channelId: token.expectedChannelId,
+            bodyObj: {
+              tokenId: token.tokenId,
+              askRef: ask.askRef,
+              outboxId: token.outboxId,
+              newOutboxId,
+              itemId: ask.itemId,
+              actionKind: 'approve',
+              askKind: 'say_submit',
+              ownerPartyId,
+            },
           });
           emitWebAuditNotice(
             `notice:appr:${ask.askRef}`,
@@ -3449,11 +4169,619 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             askRef: ask.askRef,
             outboxId: token.outboxId,
             newOutboxId,
+            clickSignalId,
             summary: `Approved by ${ownerPartyId} and queued for delivery`,
             cardStatusLabel: `Approved by ${ownerPartyId}`,
             seq: ctx.getSeq(),
           };
           return { ok: true, result: resp };
+        }
+
+        case 'notice.submit': {
+          if (principal !== 'system:orchestrator' && principal !== 'system:admin') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'notice.submit' is restricted to system:orchestrator or system:admin",
+            };
+          }
+          const parsed = NoticeSubmitParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for notice.submit',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          const p = parsed.data;
+          const now = ctx.clock();
+
+          if (p.mode === 'reaction') {
+            const sig = getSignal(ctx.getState(), p.signalId);
+            if (sig === undefined || sig.channel === undefined || sig.sourceId === undefined) {
+              return {
+                ok: false,
+                code: 'not_found',
+                message: `Signal '${p.signalId}' not found or missing channel metadata for reaction notice`,
+              };
+            }
+            const reactionOutboxId =
+              p.outboxId ??
+              `react:${sha256Hex(canonicalJson({ signalId: p.signalId, action: p.action, emoji: p.emoji })).slice(0, 32)}`;
+            if (outboxStore.getOutbox(reactionOutboxId) === undefined) {
+              outboxStore.stageOutbox({
+                outboxId: reactionOutboxId,
+                origin: 'system_notice',
+                intentId: reactionOutboxId,
+                commandId: reactionOutboxId,
+                partyId: 'system',
+                kind: 'notice',
+                channelId: sig.channel.id,
+                payloadJson: JSON.stringify({
+                  kind: 'reaction',
+                  signalId: p.signalId,
+                  sourceId: sig.sourceId,
+                  action: p.action,
+                  emoji: p.emoji,
+                }),
+                reactionOpJson: JSON.stringify({
+                  signalId: p.signalId,
+                  sourceId: sig.sourceId,
+                  action: p.action,
+                  emoji: p.emoji,
+                }),
+                identityMode: 'bot',
+                idempotencyKey: reactionOutboxId,
+                idempotencyWindowMs: getDefaultIdempotencyWindowMs(sig.channel.id),
+                initialStatus: 'pending',
+                createdAt: now,
+              });
+            }
+            return {
+              ok: true,
+              result: {
+                ok: true as const,
+                outboxId: reactionOutboxId,
+                updated: false,
+                seq: ctx.getSeq(),
+              },
+            };
+          }
+
+          if (p.mode === 'auto_reply') {
+            const state = ctx.getState();
+            const sig = getSignal(state, p.signalId);
+            if (
+              sig === undefined ||
+              sig.channel === undefined ||
+              sig.sender === undefined ||
+              sig.source === undefined ||
+              sig.sourceId === undefined
+            ) {
+              return {
+                ok: false,
+                code: 'not_found',
+                message: `Signal '${p.signalId}' not found or missing metadata for auto_reply`,
+              };
+            }
+            // I-007-3: U-131 auto_reply is STRICTLY restricted to non-owner DM with the bot itself!
+            if (sig.channel.kind !== 'dm' || sig.channel.dmPeer !== 'self_bot') {
+              return {
+                ok: false,
+                code: 'bad_request',
+                message:
+                  "auto_reply is only permitted for dm signals with dmPeer === 'self_bot'",
+              };
+            }
+            const prof = resolveActiveProfile(ctx);
+            if (resolveAuthorizedOwnerParty(prof, state, sig.source, sig.sender.ref).ok) {
+              return {
+                ok: false,
+                code: 'bad_request',
+                message: 'auto_reply is forbidden for signals sent by the owner',
+              };
+            }
+            const templateBody = autoReplyTemplates[p.ruleId];
+            if (templateBody === undefined || templateBody.trim().length === 0) {
+              return {
+                ok: false,
+                code: 'not_found',
+                message: `No compiled auto-reply template configured for ruleId '${p.ruleId}'`,
+              };
+            }
+            const replyOutboxId =
+              p.outboxId ??
+              `autoreply:${sha256Hex(canonicalJson({ signalId: p.signalId, ruleId: p.ruleId })).slice(0, 32)}`;
+            if (outboxStore.getOutbox(replyOutboxId) === undefined) {
+              outboxStore.stageOutbox({
+                outboxId: replyOutboxId,
+                origin: 'system_notice',
+                intentId: replyOutboxId,
+                commandId: replyOutboxId,
+                partyId: 'system',
+                kind: 'notice',
+                channelId: sig.channel.id,
+                payloadJson: JSON.stringify({
+                  kind: 'auto_reply',
+                  ruleId: p.ruleId,
+                  replyToSourceId: sig.sourceId,
+                  body: templateBody,
+                }),
+                identityMode: 'bot',
+                autoReplyRuleId: p.ruleId,
+                idempotencyKey: replyOutboxId,
+                idempotencyWindowMs: getDefaultIdempotencyWindowMs(sig.channel.id),
+                initialStatus: 'pending',
+                createdAt: now,
+              });
+            }
+            return {
+              ok: true,
+              result: {
+                ok: true as const,
+                outboxId: replyOutboxId,
+                updated: false,
+                seq: ctx.getSeq(),
+              },
+            };
+          }
+
+          // Mode A: notice / card / Hub / pin (STRICT target channel whitelist!)
+          if (!isValidCanonicalChannelId(p.channelId)) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: `Invalid canonical channelId '${p.channelId}'`,
+            };
+          }
+          if (!isAllowedNoticeTargetChannel(p.channelId, now)) {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: `Target channel '${p.channelId}' is not an authorized notice/approval/hub/alert channel`,
+            };
+          }
+
+          const noticePayloadJson = JSON.stringify({
+            kind: 'notice',
+            ...(p.title !== undefined ? { title: p.title } : {}),
+            body: p.body,
+            ...(p.cardTone !== undefined ? { cardTone: p.cardTone } : {}),
+            ...(p.statusFootnote !== undefined ? { statusFootnote: p.statusFootnote } : {}),
+          });
+          const noticeOutboxId =
+            p.outboxId ??
+            (p.upsertKey !== undefined
+              ? `notice_up:${sha256Hex(canonicalJson({ upsertKey: p.upsertKey, channelId: p.channelId })).slice(0, 32)}`
+              : `notice:${sha256Hex(canonicalJson({ channelId: p.channelId, partyId: p.partyId, body: p.body, now })).slice(0, 32)}`);
+
+          let targetOutboxId = noticeOutboxId;
+          let updated = false;
+          let queuedWhileSending = false;
+
+          if (p.upsertKey !== undefined) {
+            const up = outboxStore.upsertNoticeOutbox({
+              outboxId: noticeOutboxId,
+              partyId: p.partyId,
+              itemId: p.itemId ?? null,
+              channelId: p.channelId,
+              upsertKey: p.upsertKey,
+              payloadJson: noticePayloadJson,
+              ...(p.statusFootnote !== undefined ? { statusFootnote: p.statusFootnote } : {}),
+              ...(p.footnoteOnly !== undefined ? { footnoteOnly: p.footnoteOnly } : {}),
+              ...(p.clearActions !== undefined ? { clearActions: p.clearActions } : {}),
+              ...(p.pinInChannel !== undefined ? { pinInChannel: p.pinInChannel } : {}),
+              ...(p.replyBroadcast !== undefined ? { replyBroadcast: p.replyBroadcast } : {}),
+              threadKey: p.threadKey ?? null,
+              idempotencyWindowMs: getDefaultIdempotencyWindowMs(p.channelId),
+              now,
+              expiresAt: p.expiresInMs !== undefined ? now + p.expiresInMs : null,
+            });
+            if (!up.ok) {
+              return {
+                ok: false,
+                code: 'forbidden_method',
+                message: up.reason,
+              };
+            }
+            targetOutboxId = up.outboxId;
+            updated = up.updated;
+            queuedWhileSending = up.queuedWhileSending;
+          } else if (outboxStore.getOutbox(noticeOutboxId) === undefined) {
+            outboxStore.stageOutbox({
+              outboxId: noticeOutboxId,
+              origin: 'system_notice',
+              intentId: noticeOutboxId,
+              commandId: noticeOutboxId,
+              partyId: p.partyId,
+              ...(p.itemId !== undefined ? { itemId: p.itemId } : {}),
+              kind: 'notice',
+              channelId: p.channelId,
+              payloadJson: noticePayloadJson,
+              pinInChannel: p.pinInChannel === true,
+              identityMode: 'bot',
+              replyBroadcast: p.replyBroadcast === true,
+              threadKey: p.threadKey ?? null,
+              idempotencyKey: noticeOutboxId,
+              idempotencyWindowMs: getDefaultIdempotencyWindowMs(p.channelId),
+              initialStatus: 'pending',
+              createdAt: now,
+              expiresAt: p.expiresInMs !== undefined ? now + p.expiresInMs : null,
+            });
+          }
+
+          if (p.actions !== undefined && p.actions.length > 0 && !queuedWhileSending) {
+            const actionTtl = p.expiresInMs ?? Math.max(askTtlMs, 24 * 60 * 60_000);
+            for (const act of p.actions) {
+              outboxStore.createActionToken({
+                outboxId: targetOutboxId,
+                targetKind: act.targetKind,
+                targetRef: act.targetRef,
+                optionId: act.optionId ?? null,
+                actionKind: act.actionKind,
+                label: act.label,
+                expectedChannelId: p.channelId,
+                expiresAt: now + actionTtl,
+                createdAt: now,
+              });
+            }
+          }
+
+          return {
+            ok: true,
+            result: {
+              ok: true as const,
+              outboxId: targetOutboxId,
+              updated,
+              ...(queuedWhileSending ? { queuedWhileSending: true } : {}),
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'control.submit': {
+          const parsed = ControlSubmitParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for control.submit',
+            };
+          }
+          const p = parsed.data;
+          let actorPartyId: string;
+          let parentPartyId: string | undefined;
+
+          if (principal === 'system:cli' || principal === 'system:admin') {
+            if (principal === 'system:cli' && !CliControlKindSchema.safeParse(p.kind).success) {
+              return {
+                ok: false,
+                code: 'forbidden_method',
+                message: `Principal 'system:cli' is not permitted to submit control kind '${p.kind}'`,
+              };
+            }
+            actorPartyId = 'system';
+          } else if (isHostSystemPrincipal(principal)) {
+            if (!SessionControlKindSchema.safeParse(p.kind).success || p.kind === 'lamb_report') {
+              return {
+                ok: false,
+                code: 'forbidden_method',
+                message: `Host principal '${principal}' is not permitted to submit control kind '${p.kind}'`,
+              };
+            }
+            const bound =
+              p.sessionId !== undefined ? sessionIndex.bySession.get(p.sessionId) : undefined;
+            if (bound === undefined || bound.closed === true) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: 'Unbound host session cannot invoke control.submit',
+              };
+            }
+            if (isLambPartyId(bound.ownerParty)) {
+              return {
+                ok: false,
+                code: 'forbidden_actor',
+                message: 'Lamb session cannot invoke non-lamb control commands via host principal',
+              };
+            }
+            actorPartyId = bound.ownerParty;
+          } else if (parsedPrincipal.kind === 'party') {
+            if (isLambPartyId(parsedPrincipal.partyId)) {
+              if (p.kind !== 'lamb_report') {
+                return {
+                  ok: false,
+                  code: 'forbidden_method',
+                  message: `Lamb principal '${principal}' may only submit control kind 'lamb_report'`,
+                };
+              }
+              const lambMeta = ctx.getEphemeralPrincipalMeta(principal);
+              if (lambMeta?.parentPartyId === undefined) {
+                return {
+                  ok: false,
+                  code: 'forbidden_actor',
+                  message: `Lamb principal '${principal}' has no bound parentPartyId`,
+                };
+              }
+              actorPartyId = parsedPrincipal.partyId;
+              parentPartyId = lambMeta.parentPartyId;
+            } else {
+              if (!SessionControlKindSchema.safeParse(p.kind).success || p.kind === 'lamb_report') {
+                return {
+                  ok: false,
+                  code: 'forbidden_method',
+                  message: `Party principal '${principal}' is not permitted to submit control kind '${p.kind}'`,
+                };
+              }
+              actorPartyId = parsedPrincipal.partyId;
+            }
+          } else {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: `Principal '${principal}' cannot invoke control.submit`,
+            };
+          }
+
+          // Spec 007 I-007-2: `forward` derives authoritative `ownerVerified` from ledger signal, NEVER trusts caller!
+          const sanitizedPayload: Record<string, unknown> = { ...p.payload };
+          let ownerVerified: boolean | undefined;
+          if (p.kind === 'forward') {
+            delete sanitizedPayload.ownerVerified;
+            const fwdSigId = sanitizedPayload.signalId;
+            if (typeof fwdSigId !== 'string' || fwdSigId.trim().length === 0) {
+              return {
+                ok: false,
+                code: 'bad_request',
+                message: "control.submit(kind='forward') requires payload.signalId",
+              };
+            }
+            const targetSig = getSignal(ctx.getState(), fwdSigId);
+            if (targetSig === undefined || targetSig.source === undefined || targetSig.sender === undefined) {
+              return {
+                ok: false,
+                code: 'not_found',
+                message: `Signal '${fwdSigId}' not found or missing sender metadata for forward`,
+              };
+            }
+            const prof = resolveActiveProfile(ctx);
+            ownerVerified = resolveAuthorizedOwnerParty(
+              prof,
+              ctx.getState(),
+              targetSig.source,
+              targetSig.sender.ref,
+            ).ok;
+          }
+
+          const principalHash = sha256Hex(principal).slice(0, 12);
+          const signalId = `ctrl:${principalHash}:${p.requestId}`;
+          const cmdId = `sig_ctrl:${principalHash}:${p.requestId}`;
+          const alreadyExists = getSignal(ctx.getState(), signalId) !== undefined;
+
+          if (!alreadyExists) {
+            const controlBody = JSON.stringify({
+              kind: p.kind,
+              actorPartyId,
+              principal,
+              ...(p.sessionId !== undefined ? { sessionId: p.sessionId } : {}),
+              ...(parentPartyId !== undefined ? { parentPartyId } : {}),
+              ...(ownerVerified !== undefined ? { ownerVerified } : {}),
+              payload: sanitizedPayload,
+            });
+            await ctx.ingestSignalInternal({
+              id: cmdId,
+              principal: 'system:gate',
+              skeleton: {
+                signalId,
+                source: 'internal:control',
+                sourceId: `${principalHash}:${p.requestId}`,
+                channel: { id: 'internal:control', kind: 'internal' },
+                sender: { ref: actorPartyId, kind: 'app' },
+                sentAt: ctx.clock(),
+                refs: { mentions: [] },
+                contentType: 'text',
+                bodyHash: EMPTY_BODY_SHA256,
+                bodyBytes: 0,
+              },
+              body: controlBody,
+            });
+          }
+
+          return {
+            ok: true,
+            result: {
+              ok: true as const,
+              signalId,
+              replayed: alreadyExists,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'query.duty': {
+          const parsed = QueryDutyParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for query.duty',
+            };
+          }
+          const state = ctx.getState();
+          const allDeliveries = listDeliveries(state);
+          const pendingDeliveries = allDeliveries.filter(
+            (d) => d.status === 'queued' || d.status === 'dispatched' || d.status === 'started',
+          );
+          const sessions = listSessions(state).map((s) => {
+            const active = pendingDeliveries.find((d) => d.hostSessionRef === s.hostSessionRef);
+            const queuedCount = pendingDeliveries.filter(
+              (d) => d.targetParty === s.partyId && d.status === 'queued',
+            ).length;
+            const role: 'main' | 'lamb' = isLambPartyId(s.partyId) ? 'lamb' : 'main';
+            return {
+              sessionId: s.hostSessionRef,
+              partyId: s.partyId,
+              hostKind: s.hostKind,
+              sessionRole: role,
+              lifecycle: s.lifecycle,
+              status: s.status,
+              activeDeliveryId: active?.id ?? null,
+              activeDeliveryStatus: active?.status ?? null,
+              activeItemId: active?.itemId ?? null,
+              queuedDeliveries: queuedCount,
+              updatedAt: s.closedAt ?? s.boundAt,
+            };
+          });
+          const activeItems = listItems(state)
+            .filter((it) => it.status === 'open')
+            .map((it) => ({
+              itemId: it.id,
+              title: it.title,
+              responsible: it.responsible,
+              stopped: it.stop !== undefined,
+              lastActivityAt: it.lastActivityAt,
+              signalCount: it.signals.length,
+            }));
+          const openObligations = listObligations(state)
+            .filter((ob) => ob.status !== 'closed')
+            .map((ob) => ({
+              obligationId: ob.id,
+              itemId: ob.itemId,
+              debtor: ob.debtor,
+              creditor: ob.creditor,
+              owes: ob.owes,
+              status: ob.status,
+              claimSource: ob.claimSource ?? null,
+              createdAt: ob.createdAt,
+            }));
+          const openAsksCount =
+            outboxStore?.listPendingAsks(200).filter((a) => a.status === 'open').length ?? 0;
+          const outboxCounts = outboxStore?.countByStatus() ?? {
+            staged: 0,
+            pending: 0,
+            sending: 0,
+            sent: 0,
+            shadow_suppressed: 0,
+            ambiguous: 0,
+            failed_permanent: 0,
+            quarantined_legacy: 0,
+            audience_drifted: 0,
+          };
+          return {
+            ok: true,
+            result: {
+              sessions,
+              activeItems,
+              pendingDeliveries: pendingDeliveries.map((d) => ({
+                deliveryId: d.id,
+                targetParty: d.targetParty,
+                itemId: d.itemId ?? null,
+                status: d.status,
+                priority: d.priority,
+                attempt: d.attempt,
+                createdAt: d.createdAt,
+              })),
+              openObligations,
+              openAsksCount,
+              outboxCounts,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'web.registerEndpoint': {
+          if (principal !== 'system:channel' && principal !== 'system:admin') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'web.registerEndpoint' is restricted to system:channel or system:admin",
+            };
+          }
+          const parsed = WebRegisterEndpointParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for web.registerEndpoint',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          outboxStore.setWebEndpoint(parsed.data.webUrl, ctx.clock());
+          return { ok: true, result: { ok: true as const } };
+        }
+
+        case 'web.issueBootstrapLink': {
+          if (principal !== 'system:cli' && principal !== 'system:admin') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'web.issueBootstrapLink' is restricted to system:cli or system:admin",
+            };
+          }
+          const parsed = WebIssueBootstrapLinkParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message:
+                parsed.error.issues[0]?.message ?? 'Invalid params for web.issueBootstrapLink',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          const issued = outboxStore.issueWebBootstrapCode(
+            parsed.data.ttlMs ?? 5 * 60_000,
+            ctx.clock(),
+          );
+          if (issued === null) {
+            return {
+              ok: false,
+              code: 'not_found',
+              message: 'Web workbench endpoint is not currently registered (is sd2 up running?)',
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              ok: true as const,
+              url: issued.url,
+              expiresAt: issued.expiresAt,
+            },
+          };
+        }
+
+        case 'web.redeemBootstrapCode': {
+          if (principal !== 'system:channel' && principal !== 'system:admin') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message:
+                "Method 'web.redeemBootstrapCode' is restricted to system:channel or system:admin",
+            };
+          }
+          const parsed = WebRedeemBootstrapCodeParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message:
+                parsed.error.issues[0]?.message ?? 'Invalid params for web.redeemBootstrapCode',
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          const redeemed = outboxStore.redeemWebBootstrapCode(parsed.data.code, ctx.clock());
+          return {
+            ok: true,
+            result: redeemed,
+          };
         }
 
         default:

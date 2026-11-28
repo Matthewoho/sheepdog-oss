@@ -144,6 +144,9 @@ importers:
       '@sheepdog/kernel':
         specifier: workspace:*
         version: link:../kernel
+      '@sheepdog/process-utils':
+        specifier: workspace:*
+        version: link:../process-utils
       '@sheepdog/profile':
         specifier: workspace:*
         version: link:../profile
@@ -276,6 +279,8 @@ importers:
       '@sheepdog/shell':
         specifier: workspace:*
         version: link:../shell
+
+  packages/process-utils: {}
 
   packages/profile:
     dependencies:

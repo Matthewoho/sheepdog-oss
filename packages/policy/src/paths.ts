@@ -390,6 +390,9 @@ export function matchesSelfProtectionRoot(
       if (pc === rc || pc.startsWith(`${rc}/`)) {
         return true;
       }
+      if (rc.includes('*') && matchPathPattern(rc, pc)) {
+        return true;
+      }
     }
   }
   return false;

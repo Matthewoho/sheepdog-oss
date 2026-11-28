@@ -36,6 +36,10 @@ function hasSessionOwnerConflict(
   hostSessionRef: string,
   targetParty: string,
 ): boolean {
+  const boundSession = getById(state.sessions, hostSessionRef);
+  if (boundSession !== undefined && boundSession.partyId !== targetParty) {
+    return true;
+  }
   for (const d of valuesOf(state.deliveries)) {
     if (d.hostSessionRef === hostSessionRef && d.targetParty !== targetParty) {
       return true;

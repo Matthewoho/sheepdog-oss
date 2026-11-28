@@ -45,7 +45,19 @@ export function parsePrincipal(principal: string): ParsedPrincipal {
   return { kind: 'system', name: checked.slice('system:'.length) };
 }
 
-export const TokenEntrySchema = z
+export const TokenHashSchema = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/, 'tokenHash must be 64 lowercase hex characters');
+
+export const HashedTokenEntrySchema = z
+  .object({
+    tokenHash: TokenHashSchema,
+    principal: PrincipalSchema,
+    capabilities: z.array(NonEmptyStringSchema).optional(),
+  })
+  .strict();
+
+export const LegacyTokenEntrySchema = z
   .object({
     token: NonEmptyStringSchema,
     principal: PrincipalSchema,
@@ -53,11 +65,20 @@ export const TokenEntrySchema = z
   })
   .strict();
 
+export const TokenEntrySchema = z.union([HashedTokenEntrySchema, LegacyTokenEntrySchema]);
+
+export type HashedTokenEntry = z.infer<typeof HashedTokenEntrySchema>;
+export type LegacyTokenEntry = z.infer<typeof LegacyTokenEntrySchema>;
 export type TokenEntry = z.infer<typeof TokenEntrySchema>;
 
 export const TokensFileSchema = z.array(TokenEntrySchema);
 
 export type TokensFile = z.infer<typeof TokensFileSchema>;
+
+/** Computes the canonical SHA-256 hex digest of a bearer token (used in hashed `tokens.json`). */
+export function hashToken(token: string): string {
+  return createHash('sha256').update(Buffer.from(token, 'utf8')).digest('hex');
+}
 
 /** Compares two credentials in constant time without leaking token length or prefix matches. */
 export function constantTimeTokenEquals(candidate: string, expected: string): boolean {
@@ -70,6 +91,20 @@ export function constantTimeTokenEquals(candidate: string, expected: string): bo
   return digestsEqual && lengthsEqual;
 }
 
+/** Constant-time check matching a candidate bearer token against either a hashed or legacy TokenEntry. */
+export function constantTimeTokenMatchesEntry(candidateToken: string, entry: TokenEntry): boolean {
+  if ('tokenHash' in entry) {
+    const candidateHex = hashToken(candidateToken);
+    const candidateBuf = Buffer.from(candidateHex, 'utf8');
+    const expectedBuf = Buffer.from(entry.tokenHash, 'utf8');
+    return (
+      candidateBuf.byteLength === expectedBuf.byteLength &&
+      timingSafeEqual(candidateBuf, expectedBuf)
+    );
+  }
+  return constantTimeTokenEquals(candidateToken, entry.token);
+}
+
 /** Looks up the full token entry for a bearer token across all entries without short-circuiting. */
 export function findTokenEntryForToken(
   tokens: readonly TokenEntry[],
@@ -77,7 +112,7 @@ export function findTokenEntryForToken(
 ): TokenEntry | null {
   let matched: TokenEntry | null = null;
   for (const entry of tokens) {
-    if (constantTimeTokenEquals(candidateToken, entry.token) && matched === null) {
+    if (constantTimeTokenMatchesEntry(candidateToken, entry) && matched === null) {
       matched = entry;
     }
   }
@@ -500,6 +535,9 @@ export const SaySubmitAudienceSchema = z
   })
   .strict();
 
+export const SayIdentityModeSchema = z.enum(['auto', 'bot', 'user']);
+export type SayIdentityMode = z.infer<typeof SayIdentityModeSchema>;
+
 export const SaySubmitParamsSchema = z
   .object({
     requestId: NonEmptyStringSchema,
@@ -509,6 +547,11 @@ export const SaySubmitParamsSchema = z
     summary: z.string().optional(),
     body: NonEmptyStringSchema,
     audience: SaySubmitAudienceSchema,
+    identity: SayIdentityModeSchema.optional(),
+    startCard: z.boolean().optional(),
+    threadKey: NonEmptyStringSchema.optional(),
+    lastSeenSignalSeq: NonNegIntSchema.optional(),
+    acknowledgeLatestSeq: z.boolean().optional(),
     commitsForOwner: z.boolean().optional(),
     options: z.array(SaySubmitOptionSchema).optional(),
     risk: z.string().optional(),
@@ -529,6 +572,16 @@ export const OutboundFindingProtocolSchema = z
   })
   .strict();
 
+export const StaleChannelContextSchema = z
+  .object({
+    latestSeq: NonNegIntSchema,
+    latestSignalId: NonEmptyStringSchema,
+    isOwner: z.boolean(),
+    sentAt: NonNegIntSchema,
+  })
+  .strict();
+export type StaleChannelContext = z.infer<typeof StaleChannelContextSchema>;
+
 export const SaySubmitResultSchema = z
   .object({
     status: z.enum(['queued', 'queued_and_reported', 'pending_approval', 'rejected', 'denied']),
@@ -536,6 +589,7 @@ export const SaySubmitResultSchema = z
     outboxId: NonEmptyStringSchema.optional(),
     askRef: NonEmptyStringSchema.optional(),
     findings: z.array(OutboundFindingProtocolSchema).optional(),
+    staleChannelContext: StaleChannelContextSchema.optional(),
     reason: z.string().optional(),
     guidance: z.string(),
   })
@@ -654,11 +708,33 @@ export const OutboxStatusSchema = z.enum([
 ]);
 export type OutboxStatus = z.infer<typeof OutboxStatusSchema>;
 
+export const ActionTokenTargetKindSchema = z.enum([
+  'pending_ask',
+  'outbox_option',
+  'loop',
+  'item',
+]);
+export type ActionTokenTargetKind = z.infer<typeof ActionTokenTargetKindSchema>;
+
+export const ActionTokenKindSchema = z.enum([
+  'approve',
+  'deny',
+  'stop',
+  'option',
+  'loop_promote',
+  'loop_pause',
+  'done',
+]);
+export type ActionTokenKind = z.infer<typeof ActionTokenKindSchema>;
+
 export const OutboxActionButtonSchema = z
   .object({
-    tokenId: NonEmptyStringSchema,
-    actionKind: z.enum(['approve', 'deny', 'stop']),
+    tokenId: NonEmptyStringSchema.optional(),
+    actionKind: ActionTokenKindSchema,
     label: NonEmptyStringSchema,
+    optionId: NonEmptyStringSchema.optional(),
+    targetKind: ActionTokenTargetKindSchema.optional(),
+    targetRef: NonEmptyStringSchema.optional(),
   })
   .strict();
 export type OutboxActionButton = z.infer<typeof OutboxActionButtonSchema>;
@@ -684,6 +760,14 @@ export const OutboxClaimedEntrySchema = z
     externalMessageId: NonEmptyStringSchema.nullable(),
     externalThreadId: NonEmptyStringSchema.nullable(),
     lastError: z.string().nullable(),
+    upsertKey: NonEmptyStringSchema.nullable().optional(),
+    pinInChannel: z.boolean().optional(),
+    reactionOpJson: z.string().nullable().optional(),
+    identityMode: SayIdentityModeSchema.optional(),
+    replyBroadcast: z.boolean().optional(),
+    threadKey: NonEmptyStringSchema.nullable().optional(),
+    autoReplyRuleId: NonEmptyStringSchema.nullable().optional(),
+    startCard: z.boolean().optional(),
     actionButtons: z.array(OutboxActionButtonSchema).optional(),
     createdAt: NonNegIntSchema,
     updatedAt: NonNegIntSchema,
@@ -890,6 +974,9 @@ export const AudienceUpsertParamsSchema = z
     memberCount: NonNegIntSchema,
     observedAt: NonNegIntSchema,
     ttlMs: PosIntSchema,
+    ownerOnly: z.boolean().optional(),
+    isOwnerBotDm: z.boolean().optional(),
+    checkedWithTokenKind: z.enum(['bot', 'user']).optional(),
   })
   .strict();
 export type AudienceUpsertParams = z.infer<typeof AudienceUpsertParamsSchema>;
@@ -920,6 +1007,10 @@ export const ActionExecuteOutcomeSchema = z.enum([
   'approved_but_blocked',
   'denied',
   'stopped',
+  'option_selected',
+  'loop_promoted',
+  'loop_paused',
+  'done',
   'forbidden_actor',
   'already_resolved',
   'expired',
@@ -937,12 +1028,316 @@ export const ActionExecuteResultSchema = z
     askRef: NonEmptyStringSchema.optional(),
     outboxId: NonEmptyStringSchema.optional(),
     newOutboxId: NonEmptyStringSchema.optional(),
+    clickSignalId: NonEmptyStringSchema.optional(),
+    optionId: NonEmptyStringSchema.optional(),
     summary: z.string(),
     cardStatusLabel: z.string().optional(),
     seq: NonNegIntSchema,
   })
   .strict();
 export type ActionExecuteResult = z.infer<typeof ActionExecuteResultSchema>;
+
+// --- Spec 007 Notice / Control / Duty / Ephemeral Lamb / Web Bootstrap RPC schemas ---
+
+export const NoticeActionButtonSpecSchema = z
+  .object({
+    actionKind: z.enum(['option', 'stop', 'loop_promote', 'loop_pause', 'done']),
+    targetKind: z.enum(['outbox_option', 'loop', 'item']),
+    targetRef: NonEmptyStringSchema,
+    optionId: NonEmptyStringSchema.optional(),
+    label: NonEmptyStringSchema,
+  })
+  .strict();
+export type NoticeActionButtonSpec = z.infer<typeof NoticeActionButtonSpecSchema>;
+
+export const NoticeReactionEmojiSchema = z.enum([
+  'eyes',
+  'white_check_mark',
+  'ok_hand',
+  'hourglass_flowing_sand',
+]);
+export type NoticeReactionEmoji = z.infer<typeof NoticeReactionEmojiSchema>;
+
+export const NoticeSubmitParamsSchema = z.discriminatedUnion('mode', [
+  z
+    .object({
+      mode: z.literal('notice'),
+      outboxId: NonEmptyStringSchema.optional(),
+      channelId: NonEmptyStringSchema,
+      partyId: NonEmptyStringSchema,
+      itemId: NonEmptyStringSchema.optional(),
+      title: z.string().optional(),
+      body: NonEmptyStringSchema,
+      cardTone: z.enum(['orange', 'blue', 'neutral']).optional(),
+      upsertKey: NonEmptyStringSchema.optional(),
+      footnoteOnly: z.boolean().optional(),
+      statusFootnote: z.string().optional(),
+      clearActions: z.boolean().optional(),
+      pinInChannel: z.boolean().optional(),
+      replyBroadcast: z.boolean().optional(),
+      threadKey: NonEmptyStringSchema.optional(),
+      actions: z.array(NoticeActionButtonSpecSchema).max(12).optional(),
+      expiresInMs: PosIntSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      mode: z.literal('reaction'),
+      outboxId: NonEmptyStringSchema.optional(),
+      signalId: NonEmptyStringSchema,
+      action: z.enum(['add', 'remove']),
+      emoji: NoticeReactionEmojiSchema,
+    })
+    .strict(),
+  z
+    .object({
+      mode: z.literal('auto_reply'),
+      outboxId: NonEmptyStringSchema.optional(),
+      signalId: NonEmptyStringSchema,
+      ruleId: NonEmptyStringSchema,
+    })
+    .strict(),
+]);
+export type NoticeSubmitParams = z.infer<typeof NoticeSubmitParamsSchema>;
+
+export const NoticeSubmitResultSchema = z
+  .object({
+    ok: z.literal(true),
+    outboxId: NonEmptyStringSchema,
+    updated: z.boolean(),
+    queuedWhileSending: z.boolean().optional(),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type NoticeSubmitResult = z.infer<typeof NoticeSubmitResultSchema>;
+
+export const CliControlKindSchema = z.enum([
+  'item_stop',
+  'redeliver',
+  'session_reset',
+  'close_session',
+  'reload',
+  'inbox_clear',
+  'retire',
+  'notice_retry',
+  'notice_ack',
+  'loop_run',
+  'loop_item',
+  'loop_set_autonomy',
+  'loop_pause',
+  'loop_resume',
+  'loop_approve',
+  'loop_clear',
+  'observe_alert',
+]);
+export type CliControlKind = z.infer<typeof CliControlKindSchema>;
+
+export const SessionControlKindSchema = z.enum([
+  'forward',
+  'tell',
+  'lamb_prepare',
+  'lamb_spawn',
+  'lamb_cancel',
+  'lamb_report',
+  'loop_item',
+  'work_set',
+  'new_session',
+]);
+export type SessionControlKind = z.infer<typeof SessionControlKindSchema>;
+
+export const ControlKindSchema = z.union([CliControlKindSchema, SessionControlKindSchema]);
+export type ControlKind = z.infer<typeof ControlKindSchema>;
+
+const FORBIDDEN_PLAIN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export const PlainObjectPayloadSchema = z.unknown().transform((val, ctx): Record<string, unknown> => {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Expected a plain JSON object',
+    });
+    return z.NEVER;
+  }
+  const proto: unknown = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Expected a plain JSON object',
+    });
+    return z.NEVER;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (FORBIDDEN_PLAIN_OBJECT_KEYS.has(k)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Forbidden payload key: ${k}`,
+        path: [k],
+      });
+      return z.NEVER;
+    }
+    Object.defineProperty(out, k, {
+      value: v,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+});
+
+export const ControlSubmitParamsSchema = z
+  .object({
+    requestId: NonEmptyStringSchema,
+    kind: ControlKindSchema,
+    sessionId: NonEmptyStringSchema.optional(),
+    payload: PlainObjectPayloadSchema,
+  })
+  .strict();
+export type ControlSubmitParams = z.infer<typeof ControlSubmitParamsSchema>;
+
+export const ControlSubmitResultSchema = z
+  .object({
+    ok: z.literal(true),
+    signalId: NonEmptyStringSchema,
+    replayed: z.boolean(),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type ControlSubmitResult = z.infer<typeof ControlSubmitResultSchema>;
+
+export const QueryDutyParamsSchema = z.object({}).strict();
+export type QueryDutyParams = z.infer<typeof QueryDutyParamsSchema>;
+
+export const DutySessionSummarySchema = z
+  .object({
+    sessionId: NonEmptyStringSchema,
+    partyId: NonEmptyStringSchema,
+    hostKind: z.enum(['antigravity-desktop', 'antigravity-cli', 'codex-desktop', 'codex-cli']),
+    sessionRole: z.enum(['main', 'lamb']),
+    lifecycle: z.enum(['standing', 'oneshot']),
+    status: z.enum(['open', 'closed']),
+    activeDeliveryId: NonEmptyStringSchema.nullable(),
+    activeDeliveryStatus: NonEmptyStringSchema.nullable(),
+    activeItemId: NonEmptyStringSchema.nullable(),
+    queuedDeliveries: NonNegIntSchema,
+    updatedAt: NonNegIntSchema,
+  })
+  .strict();
+export type DutySessionSummary = z.infer<typeof DutySessionSummarySchema>;
+
+export const QueryDutyResultSchema = z
+  .object({
+    sessions: z.array(DutySessionSummarySchema),
+    activeItems: z.array(
+      z
+        .object({
+          itemId: NonEmptyStringSchema,
+          title: z.string(),
+          responsible: NonEmptyStringSchema,
+          stopped: z.boolean(),
+          lastActivityAt: NonNegIntSchema,
+          signalCount: NonNegIntSchema,
+        })
+        .strict(),
+    ),
+    pendingDeliveries: z.array(
+      z
+        .object({
+          deliveryId: NonEmptyStringSchema,
+          targetParty: NonEmptyStringSchema,
+          itemId: NonEmptyStringSchema.nullable(),
+          status: NonEmptyStringSchema,
+          priority: z.enum(['normal', 'owner_urgent']),
+          attempt: NonNegIntSchema,
+          createdAt: NonNegIntSchema,
+        })
+        .strict(),
+    ),
+    openObligations: z.array(
+      z
+        .object({
+          obligationId: NonEmptyStringSchema,
+          itemId: NonEmptyStringSchema,
+          debtor: NonEmptyStringSchema,
+          creditor: NonEmptyStringSchema,
+          owes: NonEmptyStringSchema,
+          status: NonEmptyStringSchema,
+          claimSource: z.enum(['debtor', 'inferred']).nullable(),
+          createdAt: NonNegIntSchema,
+        })
+        .strict(),
+    ),
+    openAsksCount: NonNegIntSchema,
+    outboxCounts: OutboxCountsSchema,
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type QueryDutyResult = z.infer<typeof QueryDutyResultSchema>;
+
+export const TokenMintEphemeralLambParamsSchema = z
+  .object({
+    parentPartyId: NonEmptyStringSchema,
+    ttlMs: PosIntSchema.optional(),
+  })
+  .strict();
+export type TokenMintEphemeralLambParams = z.infer<typeof TokenMintEphemeralLambParamsSchema>;
+
+export const TokenMintEphemeralLambResultSchema = z
+  .object({
+    token: NonEmptyStringSchema,
+    partyId: NonEmptyStringSchema,
+    principal: PrincipalSchema,
+    parentPartyId: NonEmptyStringSchema,
+    expiresAt: NonNegIntSchema,
+  })
+  .strict();
+export type TokenMintEphemeralLambResult = z.infer<typeof TokenMintEphemeralLambResultSchema>;
+
+export const WebRegisterEndpointParamsSchema = z
+  .object({
+    webUrl: NonEmptyStringSchema,
+  })
+  .strict();
+export type WebRegisterEndpointParams = z.infer<typeof WebRegisterEndpointParamsSchema>;
+
+export const WebRegisterEndpointResultSchema = z
+  .object({
+    ok: z.literal(true),
+  })
+  .strict();
+export type WebRegisterEndpointResult = z.infer<typeof WebRegisterEndpointResultSchema>;
+
+export const WebIssueBootstrapLinkParamsSchema = z
+  .object({
+    ttlMs: PosIntSchema.optional(),
+  })
+  .strict();
+export type WebIssueBootstrapLinkParams = z.infer<typeof WebIssueBootstrapLinkParamsSchema>;
+
+export const WebIssueBootstrapLinkResultSchema = z
+  .object({
+    ok: z.literal(true),
+    url: NonEmptyStringSchema,
+    expiresAt: NonNegIntSchema,
+  })
+  .strict();
+export type WebIssueBootstrapLinkResult = z.infer<typeof WebIssueBootstrapLinkResultSchema>;
+
+export const WebRedeemBootstrapCodeParamsSchema = z
+  .object({
+    code: NonEmptyStringSchema,
+  })
+  .strict();
+export type WebRedeemBootstrapCodeParams = z.infer<typeof WebRedeemBootstrapCodeParamsSchema>;
+
+export const WebRedeemBootstrapCodeResultSchema = z
+  .object({
+    ok: z.boolean(),
+    reason: z.string().optional(),
+  })
+  .strict();
+export type WebRedeemBootstrapCodeResult = z.infer<typeof WebRedeemBootstrapCodeResultSchema>;
 
 export const IpcResponseSchema = z.discriminatedUnion('ok', [
   z.object({ id: NonEmptyStringSchema, ok: z.literal(true), result: z.unknown() }).strict(),
@@ -959,12 +1354,16 @@ export const QueueFileSchema = z
     command: NonEmptyStringSchema,
     queuedAt: NonNegIntSchema,
     hmac: z.string().regex(/^[0-9a-f]{64}$/, 'HMAC must be 64 lowercase hex characters'),
+    hmacHashed: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/, 'hmacHashed must be 64 lowercase hex characters')
+      .optional(),
   })
   .strict();
 
 export type QueueFile = z.infer<typeof QueueFileSchema>;
 
-/** Computes HMAC-SHA256(token, uint64BE(queuedAt) || rawCommandBytes) as lowercase hex. */
+/** Computes HMAC-SHA256(key, uint64BE(queuedAt) || rawCommandBytes) as lowercase hex. */
 export function computeQueueHmac(
   token: string,
   rawCommandBytes: Uint8Array,
@@ -978,23 +1377,36 @@ export function computeQueueHmac(
     .digest('hex');
 }
 
-/** Verifies a queue file's HMAC against all known tokens without short-circuiting and returns the full TokenEntry. */
+/** Verifies a queue file's HMAC against all known tokens (hashed or legacy) without short-circuiting. */
 export function verifyQueueHmacEntryWithTokens(
   queueFile: QueueFile,
   tokens: readonly TokenEntry[],
 ): TokenEntry | null {
   const rawBytes = Buffer.from(queueFile.command, 'utf8');
-  const expectedBuf = Buffer.from(queueFile.hmac, 'utf8');
+  const expectedLegacyBuf = Buffer.from(queueFile.hmac, 'utf8');
+  const expectedHashedBuf = Buffer.from(queueFile.hmacHashed ?? queueFile.hmac, 'utf8');
   let matchedEntry: TokenEntry | null = null;
   for (const entry of tokens) {
-    const computedHex = computeQueueHmac(entry.token, rawBytes, queueFile.queuedAt);
-    const computedBuf = Buffer.from(computedHex, 'utf8');
-    if (
-      computedBuf.byteLength === expectedBuf.byteLength &&
-      timingSafeEqual(computedBuf, expectedBuf) &&
-      matchedEntry === null
-    ) {
-      matchedEntry = entry;
+    if ('tokenHash' in entry) {
+      const computedHex = computeQueueHmac(entry.tokenHash, rawBytes, queueFile.queuedAt);
+      const computedBuf = Buffer.from(computedHex, 'utf8');
+      if (
+        computedBuf.byteLength === expectedHashedBuf.byteLength &&
+        timingSafeEqual(computedBuf, expectedHashedBuf) &&
+        matchedEntry === null
+      ) {
+        matchedEntry = entry;
+      }
+    } else {
+      const computedHex = computeQueueHmac(entry.token, rawBytes, queueFile.queuedAt);
+      const computedBuf = Buffer.from(computedHex, 'utf8');
+      if (
+        computedBuf.byteLength === expectedLegacyBuf.byteLength &&
+        timingSafeEqual(computedBuf, expectedLegacyBuf) &&
+        matchedEntry === null
+      ) {
+        matchedEntry = entry;
+      }
     }
   }
   return matchedEntry;

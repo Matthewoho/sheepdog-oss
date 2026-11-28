@@ -1,17 +1,20 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SignalChannelKind } from '@sheepdog/kernel';
 import type {
+  ActionTokenKind,
+  ActionTokenTargetKind,
   OutboxCounts,
   OutboxFailErrorKind,
   OutboxKind,
   OutboxOrigin,
   OutboxStatus,
+  SayIdentityMode,
 } from '@sheepdog/client/protocol';
 
-export const OUTBOX_SCHEMA_VERSION = 2;
+export const OUTBOX_SCHEMA_VERSION = 3;
 const DEFAULT_MAX_ATTEMPTS = 5;
 
 export interface OutboxRow {
@@ -37,6 +40,16 @@ export interface OutboxRow {
   readonly externalMessageId: string | null;
   readonly externalThreadId: string | null;
   readonly lastError: string | null;
+  readonly upsertKey: string | null;
+  readonly pinInChannel: boolean;
+  readonly reactionOpJson: string | null;
+  readonly identityMode: SayIdentityMode;
+  readonly replyBroadcast: boolean;
+  readonly threadKey: string | null;
+  readonly autoReplyRuleId: string | null;
+  readonly startCard: boolean;
+  readonly pendingUpsertPayloadJson: string | null;
+  readonly pendingUpsertClearActions: boolean;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly sentAt: number | null;
@@ -58,9 +71,44 @@ export interface StageOutboxInput {
   readonly idempotencyWindowMs?: number;
   readonly audienceSnapshotJson?: string | null;
   readonly initialStatus?: 'staged' | 'pending';
+  readonly upsertKey?: string | null;
+  readonly pinInChannel?: boolean;
+  readonly reactionOpJson?: string | null;
+  readonly identityMode?: SayIdentityMode;
+  readonly replyBroadcast?: boolean;
+  readonly threadKey?: string | null;
+  readonly autoReplyRuleId?: string | null;
+  readonly startCard?: boolean;
   readonly createdAt: number;
   readonly expiresAt?: number | null;
 }
+
+export interface UpsertNoticeOutboxInput {
+  readonly outboxId: string;
+  readonly partyId: string;
+  readonly itemId?: string | null;
+  readonly channelId: string;
+  readonly upsertKey: string;
+  readonly payloadJson: string;
+  readonly statusFootnote?: string;
+  readonly footnoteOnly?: boolean;
+  readonly clearActions?: boolean;
+  readonly pinInChannel?: boolean;
+  readonly replyBroadcast?: boolean;
+  readonly threadKey?: string | null;
+  readonly idempotencyWindowMs: number;
+  readonly now: number;
+  readonly expiresAt?: number | null;
+}
+
+export type UpsertNoticeOutboxResult =
+  | {
+      readonly ok: true;
+      readonly outboxId: string;
+      readonly updated: boolean;
+      readonly queuedWhileSending: boolean;
+    }
+  | { readonly ok: false; readonly reason: string };
 
 export type PendingAskStatus =
   | 'open'
@@ -123,14 +171,36 @@ export interface CreatePendingAskInput {
 
 export interface ActionTokenRow {
   readonly tokenId: string;
-  readonly askRef: string;
+  readonly askRef: string | null;
   readonly outboxId: string;
-  readonly actionKind: 'approve' | 'deny' | 'stop';
+  readonly targetKind: ActionTokenTargetKind;
+  readonly targetRef: string;
+  readonly optionId: string | null;
+  readonly actionKind: ActionTokenKind;
+  readonly label: string;
+  readonly expectedChannelId: string;
+  readonly consumedAt: number | null;
+  readonly consumedBy: string | null;
+  readonly expiresAt: number;
+  readonly createdAt: number;
+}
+
+export interface CreateActionTokenInput {
+  readonly askRef?: string | null;
+  readonly outboxId: string;
+  readonly targetKind?: ActionTokenTargetKind;
+  readonly targetRef?: string;
+  readonly optionId?: string | null;
+  readonly actionKind: ActionTokenKind;
   readonly label: string;
   readonly expectedChannelId: string;
   readonly expiresAt: number;
   readonly createdAt: number;
 }
+
+export type ConsumeCardActionTokenResult =
+  | { readonly ok: true; readonly token: ActionTokenRow }
+  | { readonly ok: false; readonly reason: 'not_found' | 'already_consumed' | 'expired' };
 
 export interface AudienceCacheRow {
   readonly channelId: string;
@@ -139,6 +209,9 @@ export interface AudienceCacheRow {
   readonly memberCount: number;
   readonly observedAt: number;
   readonly ttlMs: number;
+  readonly ownerOnly: boolean;
+  readonly isOwnerBotDm: boolean;
+  readonly checkedWithTokenKind: 'bot' | 'user';
 }
 
 export type ClaimAudienceCheckResult =
@@ -161,10 +234,16 @@ export interface OutboxStore {
     readonly transitionedAmbiguous: number;
   };
   stageOutbox(input: StageOutboxInput): void;
+  upsertNoticeOutbox(input: UpsertNoticeOutboxInput): UpsertNoticeOutboxResult;
   promoteOutbox(outboxId: string, now?: number): void;
   deleteOutbox(outboxId: string): void;
   getOutbox(outboxId: string): OutboxRow | undefined;
   getOutboxByCommandId(commandId: string): OutboxRow | undefined;
+  findOutboxByUpsertKey(upsertKey: string, channelId: string): OutboxRow | undefined;
+  findStartCardByExternalMessage(
+    externalChannelId: string,
+    externalMessageId: string,
+  ): OutboxRow | undefined;
   listStagedOutbox(origin?: OutboxOrigin): readonly OutboxRow[];
   listPendingOutbox(limit?: number): readonly OutboxRow[];
   listOutbox(statuses?: readonly OutboxStatus[], limit?: number): readonly OutboxRow[];
@@ -187,7 +266,9 @@ export interface OutboxStore {
     readonly externalMessageId: string;
     readonly externalThreadId?: string;
     readonly now: number;
-  }): { readonly ok: true; readonly staleEpochAccepted: boolean } | { readonly ok: false; readonly reason: string };
+  }):
+    | { readonly ok: true; readonly staleEpochAccepted: boolean; readonly reQueuedUpdate: boolean }
+    | { readonly ok: false; readonly reason: string };
   failOutbox(input: {
     readonly outboxId: string;
     readonly epoch: number;
@@ -216,7 +297,12 @@ export interface OutboxStore {
   createPendingAsk(input: CreatePendingAskInput): void;
   getPendingAsk(askRef: string): PendingAskRow | undefined;
   getLatestPendingAskByCallKey(callKey: string): PendingAskRow | undefined;
-  findOpenApprovedTicket(partyId: string, itemId: string, contentHash: string, now: number): PendingAskRow | undefined;
+  findOpenApprovedTicket(
+    partyId: string,
+    itemId: string,
+    contentHash: string,
+    now: number,
+  ): PendingAskRow | undefined;
   listPendingAsks(limit?: number): readonly PendingAskRow[];
   listExecutingPendingAsks(): readonly PendingAskRow[];
   casPendingAskStatus(input: {
@@ -237,20 +323,36 @@ export interface OutboxStore {
     readonly newOutboxId?: string | null;
     readonly now: number;
   }): void;
-  createActionToken(input: {
-    readonly askRef: string;
-    readonly outboxId: string;
-    readonly actionKind: 'approve' | 'deny' | 'stop';
-    readonly label: string;
-    readonly expectedChannelId: string;
-    readonly expiresAt: number;
-    readonly createdAt: number;
-  }): ActionTokenRow;
+  createActionToken(input: CreateActionTokenInput): ActionTokenRow;
   getActionToken(tokenId: string): ActionTokenRow | undefined;
+  consumeCardActionToken(
+    tokenId: string,
+    consumedBy: string,
+    now: number,
+  ): ConsumeCardActionTokenResult;
+  clearActionTokensForOutbox(outboxId: string, consumedBy: string, now: number): number;
   listActionTokensForAsk(askRef: string): readonly ActionTokenRow[];
-  listActionTokensForOutbox(outboxId: string): readonly ActionTokenRow[];
-  upsertAudienceCache(entry: AudienceCacheRow): void;
+  listActionTokensForOutbox(outboxId: string, onlyUnconsumed?: boolean): readonly ActionTokenRow[];
+  upsertAudienceCache(
+    entry: Omit<AudienceCacheRow, 'ownerOnly' | 'isOwnerBotDm' | 'checkedWithTokenKind'> & {
+      readonly ownerOnly?: boolean;
+      readonly isOwnerBotDm?: boolean;
+      readonly checkedWithTokenKind?: 'bot' | 'user';
+    },
+  ): void;
   getAudienceCache(channelId: string): AudienceCacheRow | undefined;
+  getOwnerBotDmChannelId(): string | undefined;
+  listVerifiedOwnerOnlyChannels(now: number): readonly AudienceCacheRow[];
+  setWebEndpoint(webUrl: string, now: number): void;
+  getWebEndpoint(): string | undefined;
+  issueWebBootstrapCode(
+    ttlMs: number,
+    now: number,
+  ): { readonly code: string; readonly url: string; readonly expiresAt: number } | null;
+  redeemWebBootstrapCode(
+    code: string,
+    now: number,
+  ): { readonly ok: boolean; readonly reason?: string };
   scrubExpiredPayloads(now: number, retentionMs: number): number;
   putReceiptNote(deliveryId: string, noteHash: string, noteText: string, storedAt: number): void;
   getReceiptNote(deliveryId: string, noteHash: string): string | undefined;
@@ -330,6 +432,12 @@ function parseOutboxStatus(raw: string): OutboxStatus {
   throw new Error(`Invalid outbox status '${raw}'`);
 }
 
+function parseIdentityMode(raw: string | null): SayIdentityMode {
+  if (raw === null || raw === 'auto') return 'auto';
+  if (raw === 'bot' || raw === 'user') return raw;
+  throw new Error(`Invalid identity_mode '${raw}'`);
+}
+
 function parsePendingAskStatus(raw: string): PendingAskStatus {
   if (
     raw === 'open' ||
@@ -356,6 +464,33 @@ function parseChannelKind(raw: string): SignalChannelKind {
     return raw;
   }
   throw new Error(`Invalid channelKind '${raw}'`);
+}
+
+function parseActionTokenKind(raw: string): ActionTokenKind {
+  if (
+    raw === 'approve' ||
+    raw === 'deny' ||
+    raw === 'stop' ||
+    raw === 'option' ||
+    raw === 'loop_promote' ||
+    raw === 'loop_pause' ||
+    raw === 'done'
+  ) {
+    return raw;
+  }
+  throw new Error(`Invalid action_kind '${raw}'`);
+}
+
+function parseActionTokenTargetKind(raw: string): ActionTokenTargetKind {
+  if (
+    raw === 'pending_ask' ||
+    raw === 'outbox_option' ||
+    raw === 'loop' ||
+    raw === 'item'
+  ) {
+    return raw;
+  }
+  throw new Error(`Invalid target_kind '${raw}'`);
 }
 
 function parseOutboxRow(raw: unknown): OutboxRow {
@@ -385,6 +520,16 @@ function parseOutboxRow(raw: unknown): OutboxRow {
     externalMessageId: readNullableStr(raw, 'external_message_id'),
     externalThreadId: readNullableStr(raw, 'external_thread_id'),
     lastError: readNullableStr(raw, 'last_error'),
+    upsertKey: readNullableStr(raw, 'upsert_key'),
+    pinInChannel: (readNullableNum(raw, 'pin_in_channel') ?? 0) === 1,
+    reactionOpJson: readNullableStr(raw, 'reaction_op_json'),
+    identityMode: parseIdentityMode(readNullableStr(raw, 'identity_mode')),
+    replyBroadcast: (readNullableNum(raw, 'reply_broadcast') ?? 0) === 1,
+    threadKey: readNullableStr(raw, 'thread_key'),
+    autoReplyRuleId: readNullableStr(raw, 'auto_reply_rule_id'),
+    startCard: (readNullableNum(raw, 'start_card') ?? 0) === 1,
+    pendingUpsertPayloadJson: readNullableStr(raw, 'pending_upsert_payload_json'),
+    pendingUpsertClearActions: (readNullableNum(raw, 'pending_upsert_clear_actions') ?? 0) === 1,
     createdAt: readNum(raw, 'created_at'),
     updatedAt: readNum(raw, 'updated_at'),
     sentAt: readNullableNum(raw, 'sent_at'),
@@ -433,17 +578,18 @@ function parseActionTokenRow(raw: unknown): ActionTokenRow {
   if (raw === null || typeof raw !== 'object') {
     throw new Error('Unexpected non-object SQLite row in action_tokens');
   }
-  const kindRaw = readStr(raw, 'action_kind');
-  if (kindRaw !== 'approve' && kindRaw !== 'deny' && kindRaw !== 'stop') {
-    throw new Error(`Invalid action_kind '${kindRaw}'`);
-  }
   return {
     tokenId: readStr(raw, 'token_id'),
-    askRef: readStr(raw, 'ask_ref'),
+    askRef: readNullableStr(raw, 'ask_ref'),
     outboxId: readStr(raw, 'outbox_id'),
-    actionKind: kindRaw,
+    targetKind: parseActionTokenTargetKind(readStr(raw, 'target_kind')),
+    targetRef: readStr(raw, 'target_ref'),
+    optionId: readNullableStr(raw, 'option_id'),
+    actionKind: parseActionTokenKind(readStr(raw, 'action_kind')),
     label: readStr(raw, 'label'),
     expectedChannelId: readStr(raw, 'expected_channel_id'),
+    consumedAt: readNullableNum(raw, 'consumed_at'),
+    consumedBy: readNullableStr(raw, 'consumed_by'),
     expiresAt: readNum(raw, 'expires_at'),
     createdAt: readNum(raw, 'created_at'),
   };
@@ -453,6 +599,8 @@ function parseAudienceCacheRow(raw: unknown): AudienceCacheRow {
   if (raw === null || typeof raw !== 'object') {
     throw new Error('Unexpected non-object SQLite row in audience_cache');
   }
+  const tokenKindRaw = readNullableStr(raw, 'checked_with_token_kind');
+  const checkedWithTokenKind: 'bot' | 'user' = tokenKindRaw === 'user' ? 'user' : 'bot';
   return {
     channelId: readStr(raw, 'channel_id'),
     channelKind: parseChannelKind(readStr(raw, 'channel_kind')),
@@ -460,10 +608,13 @@ function parseAudienceCacheRow(raw: unknown): AudienceCacheRow {
     memberCount: readNum(raw, 'member_count'),
     observedAt: readNum(raw, 'observed_at'),
     ttlMs: readNum(raw, 'ttl_ms'),
+    ownerOnly: (readNullableNum(raw, 'owner_only') ?? 0) === 1,
+    isOwnerBotDm: (readNullableNum(raw, 'is_owner_bot_dm') ?? 0) === 1,
+    checkedWithTokenKind,
   };
 }
 
-const CREATE_V2_TABLES_SQL = `
+const CREATE_V3_TABLES_SQL = `
   CREATE TABLE IF NOT EXISTS outbox (
     outbox_id TEXT PRIMARY KEY,
     origin TEXT NOT NULL CHECK(origin IN ('judged', 'system_notice')),
@@ -497,13 +648,30 @@ const CREATE_V2_TABLES_SQL = `
     external_message_id TEXT,
     external_thread_id TEXT,
     last_error TEXT,
+    upsert_key TEXT,
+    pin_in_channel INTEGER NOT NULL DEFAULT 0 CHECK(pin_in_channel IN (0, 1)),
+    reaction_op_json TEXT,
+    identity_mode TEXT NOT NULL DEFAULT 'auto' CHECK(identity_mode IN ('auto', 'bot', 'user')),
+    reply_broadcast INTEGER NOT NULL DEFAULT 0 CHECK(reply_broadcast IN (0, 1)),
+    thread_key TEXT,
+    auto_reply_rule_id TEXT,
+    start_card INTEGER NOT NULL DEFAULT 0 CHECK(start_card IN (0, 1)),
+    pending_upsert_payload_json TEXT,
+    pending_upsert_clear_actions INTEGER NOT NULL DEFAULT 0 CHECK(pending_upsert_clear_actions IN (0, 1)),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     sent_at INTEGER,
-    expires_at INTEGER
+    expires_at INTEGER,
+    CHECK(identity_mode != 'user' OR kind = 'reply')
   );
   CREATE INDEX IF NOT EXISTS idx_outbox_status_created ON outbox(status, created_at, outbox_id);
   CREATE INDEX IF NOT EXISTS idx_outbox_channel_status ON outbox(channel_id, status, created_at, outbox_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_upsert_channel
+    ON outbox(upsert_key, channel_id)
+    WHERE upsert_key IS NOT NULL AND channel_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_outbox_ext_msg
+    ON outbox(external_channel_id, external_message_id)
+    WHERE external_message_id IS NOT NULL;
 
   CREATE TABLE IF NOT EXISTS pending_asks (
     ask_ref TEXT PRIMARY KEY,
@@ -545,11 +713,16 @@ const CREATE_V2_TABLES_SQL = `
 
   CREATE TABLE IF NOT EXISTS action_tokens (
     token_id TEXT PRIMARY KEY,
-    ask_ref TEXT NOT NULL,
+    ask_ref TEXT,
     outbox_id TEXT NOT NULL,
-    action_kind TEXT NOT NULL CHECK(action_kind IN ('approve', 'deny', 'stop')),
+    target_kind TEXT NOT NULL DEFAULT 'pending_ask' CHECK(target_kind IN ('pending_ask', 'outbox_option', 'loop', 'item')),
+    target_ref TEXT NOT NULL DEFAULT '',
+    option_id TEXT,
+    action_kind TEXT NOT NULL CHECK(action_kind IN ('approve', 'deny', 'stop', 'option', 'loop_promote', 'loop_pause', 'done')),
     label TEXT NOT NULL,
     expected_channel_id TEXT NOT NULL,
+    consumed_at INTEGER,
+    consumed_by TEXT,
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL
   );
@@ -562,7 +735,17 @@ const CREATE_V2_TABLES_SQL = `
     has_external_org INTEGER NOT NULL CHECK(has_external_org IN (0, 1)),
     member_count INTEGER NOT NULL,
     observed_at INTEGER NOT NULL,
-    ttl_ms INTEGER NOT NULL
+    ttl_ms INTEGER NOT NULL,
+    owner_only INTEGER NOT NULL DEFAULT 0 CHECK(owner_only IN (0, 1)),
+    is_owner_bot_dm INTEGER NOT NULL DEFAULT 0 CHECK(is_owner_bot_dm IN (0, 1)),
+    checked_with_token_kind TEXT NOT NULL DEFAULT 'bot' CHECK(checked_with_token_kind IN ('bot', 'user'))
+  );
+
+  CREATE TABLE IF NOT EXISTS web_bootstrap_codes (
+    code_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER,
+    created_at INTEGER NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS meta (
@@ -585,7 +768,12 @@ function escapeSqlLiteral(val: string): string {
 
 function readUserVersion(db: DatabaseSync): number {
   const row = db.prepare('PRAGMA user_version').get();
-  if (row !== undefined && typeof row === 'object' && row !== null && Object.hasOwn(row, 'user_version')) {
+  if (
+    row !== undefined &&
+    typeof row === 'object' &&
+    row !== null &&
+    Object.hasOwn(row, 'user_version')
+  ) {
     const v: unknown = Reflect.get(row, 'user_version');
     if (typeof v === 'number') {
       return v;
@@ -617,10 +805,31 @@ function runTxn<T>(db: DatabaseSync, fn: () => T): T {
   }
 }
 
+function sha256Code(code: string): string {
+  return createHash('sha256').update(Buffer.from(code, 'utf8')).digest('hex');
+}
+
+function appendStatusFootnoteToPayload(payloadJson: string, footnote: string): string {
+  try {
+    const parsed: unknown = JSON.parse(payloadJson);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const copy: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        copy[k] = v;
+      }
+      copy.statusFootnote = footnote;
+      return JSON.stringify(copy);
+    }
+  } catch {
+    // fallback below
+  }
+  return payloadJson;
+}
+
 /**
- * Sidecar SQLite store (`<dataDir>/outbox.db`, mode 0600, WAL, `user_version = 2`).
- * Performs a WAL-safe `VACUUM INTO` backup before one-way migration from Spec 005 (`user_version = 0`)
- * and quarantines pre-Spec-006 `pending` rows into `quarantined_legacy` so they never auto-send.
+ * Sidecar SQLite store (`<dataDir>/outbox.db`, mode 0600, WAL, `user_version = 3`).
+ * Supports WAL-safe `VACUUM INTO` backups and one-way migration from Spec 005 (`user_version = 0`)
+ * and Spec 006 (`user_version = 2`) to Spec 007 (`user_version = 3`).
  */
 export function openOutboxStore(dataDir: string): OutboxStore {
   const resolved = resolve(dataDir);
@@ -646,7 +855,7 @@ export function openOutboxStore(dataDir: string): OutboxStore {
     );
   }
 
-  if (currentVersion < OUTBOX_SCHEMA_VERSION) {
+  if (currentVersion < 2) {
     const hadLegacyOutbox = tableExists(db, 'outbox');
     if (hadLegacyOutbox) {
       migratedFromLegacy = true;
@@ -654,7 +863,6 @@ export function openOutboxStore(dataDir: string): OutboxStore {
       if (existsSync(bakPath)) {
         unlinkSync(bakPath);
       }
-      // WAL-safe snapshot backup capturing all committed WAL frames (Spec 006 §3.4)
       db.exec(`VACUUM INTO ${escapeSqlLiteral(bakPath)}`);
       if (existsSync(bakPath)) {
         chmodSync(bakPath, 0o600);
@@ -666,7 +874,7 @@ export function openOutboxStore(dataDir: string): OutboxStore {
         db.exec(`ALTER TABLE outbox RENAME TO _outbox_legacy_v1`);
         db.exec(`DROP INDEX IF EXISTS idx_outbox_status_created`);
       }
-      db.exec(CREATE_V2_TABLES_SQL);
+      db.exec(CREATE_V3_TABLES_SQL);
       if (hadLegacyOutbox) {
         db.exec(`
           INSERT INTO outbox (
@@ -709,8 +917,71 @@ export function openOutboxStore(dataDir: string): OutboxStore {
       }
       db.exec(`PRAGMA user_version = ${String(OUTBOX_SCHEMA_VERSION)}`);
     });
+  } else if (currentVersion === 2) {
+    const bakPath = join(resolved, 'outbox.db.v2.bak');
+    if (existsSync(bakPath)) {
+      unlinkSync(bakPath);
+    }
+    db.exec(`VACUUM INTO ${escapeSqlLiteral(bakPath)}`);
+    if (existsSync(bakPath)) {
+      chmodSync(bakPath, 0o600);
+    }
+
+    runTxn(db, () => {
+      db.exec(`ALTER TABLE outbox RENAME TO _outbox_v2`);
+      db.exec(`ALTER TABLE action_tokens RENAME TO _action_tokens_v2`);
+      db.exec(`ALTER TABLE audience_cache RENAME TO _audience_cache_v2`);
+      db.exec(`DROP INDEX IF EXISTS idx_outbox_status_created`);
+      db.exec(`DROP INDEX IF EXISTS idx_outbox_channel_status`);
+      db.exec(`DROP INDEX IF EXISTS idx_action_tokens_ask`);
+      db.exec(`DROP INDEX IF EXISTS idx_action_tokens_outbox`);
+      db.exec(CREATE_V3_TABLES_SQL);
+
+      db.exec(`
+        INSERT INTO outbox (
+          outbox_id, origin, intent_id, command_id, party_id, delivery_id, item_id,
+          kind, channel_id, payload_json, idempotency_key, idempotency_window_ms,
+          audience_snapshot_json, status, attempt, fencing_epoch, first_attempt_at,
+          next_retry_at, external_channel_id, external_message_id, external_thread_id,
+          last_error, created_at, updated_at, sent_at, expires_at
+        )
+        SELECT
+          outbox_id, origin, intent_id, command_id, party_id, delivery_id, item_id,
+          kind, channel_id, payload_json, idempotency_key, idempotency_window_ms,
+          audience_snapshot_json, status, attempt, fencing_epoch, first_attempt_at,
+          next_retry_at, external_channel_id, external_message_id, external_thread_id,
+          last_error, created_at, updated_at, sent_at, expires_at
+        FROM _outbox_v2
+      `);
+      db.exec(`
+        INSERT INTO action_tokens (
+          token_id, ask_ref, outbox_id, target_kind, target_ref, option_id,
+          action_kind, label, expected_channel_id, consumed_at, consumed_by,
+          expires_at, created_at
+        )
+        SELECT
+          token_id, ask_ref, outbox_id, 'pending_ask', ask_ref, NULL,
+          action_kind, label, expected_channel_id, NULL, NULL,
+          expires_at, created_at
+        FROM _action_tokens_v2
+      `);
+      db.exec(`
+        INSERT INTO audience_cache (
+          channel_id, channel_kind, has_external_org, member_count, observed_at, ttl_ms,
+          owner_only, is_owner_bot_dm, checked_with_token_kind
+        )
+        SELECT
+          channel_id, channel_kind, has_external_org, member_count, observed_at, ttl_ms,
+          0, 0, 'bot'
+        FROM _audience_cache_v2
+      `);
+      db.exec(`DROP TABLE _outbox_v2`);
+      db.exec(`DROP TABLE _action_tokens_v2`);
+      db.exec(`DROP TABLE _audience_cache_v2`);
+      db.exec(`PRAGMA user_version = ${String(OUTBOX_SCHEMA_VERSION)}`);
+    });
   } else {
-    db.exec(CREATE_V2_TABLES_SQL);
+    db.exec(CREATE_V3_TABLES_SQL);
   }
 
   chmodSync(dbPath, 0o600);
@@ -724,8 +995,14 @@ export function openOutboxStore(dataDir: string): OutboxStore {
       kind, channel_id, payload_json, idempotency_key, idempotency_window_ms,
       audience_snapshot_json, status, attempt, fencing_epoch, first_attempt_at,
       next_retry_at, external_channel_id, external_message_id, external_thread_id,
-      last_error, created_at, updated_at, sent_at, expires_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL, ?)
+      last_error, upsert_key, pin_in_channel, reaction_op_json, identity_mode,
+      reply_broadcast, thread_key, auto_reply_rule_id, start_card,
+      pending_upsert_payload_json, pending_upsert_clear_actions,
+      created_at, updated_at, sent_at, expires_at
+    ) VALUES (
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+      ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, NULL, ?
+    )
   `);
   const stmtPromote = db.prepare(
     `UPDATE outbox SET status = 'pending', updated_at = ? WHERE outbox_id = ? AND status = 'staged'`,
@@ -733,6 +1010,12 @@ export function openOutboxStore(dataDir: string): OutboxStore {
   const stmtDelete = db.prepare(`DELETE FROM outbox WHERE outbox_id = ?`);
   const stmtGetOutbox = db.prepare(`SELECT * FROM outbox WHERE outbox_id = ?`);
   const stmtGetByCmd = db.prepare(`SELECT * FROM outbox WHERE command_id = ?`);
+  const stmtGetByUpsertKey = db.prepare(
+    `SELECT * FROM outbox WHERE upsert_key = ? AND channel_id = ? LIMIT 1`,
+  );
+  const stmtFindStartCard = db.prepare(
+    `SELECT * FROM outbox WHERE start_card = 1 AND external_channel_id = ? AND external_message_id = ? LIMIT 1`,
+  );
   const stmtListStagedAll = db.prepare(
     `SELECT * FROM outbox WHERE status = 'staged' ORDER BY created_at ASC, outbox_id ASC`,
   );
@@ -760,13 +1043,18 @@ export function openOutboxStore(dataDir: string): OutboxStore {
     `SELECT note_text FROM receipt_notes WHERE delivery_id = ? AND note_hash = ?`,
   );
 
-  const readMetaInt = (key: string, fallback = 0): number => {
+  const readMetaStr = (key: string): string | undefined => {
     const row = stmtGetMeta.get(key);
-    if (row === undefined || typeof row !== 'object' || row === null || !Object.hasOwn(row, 'value')) {
-      return fallback;
+    if (row !== undefined && typeof row === 'object' && row !== null && Object.hasOwn(row, 'value')) {
+      const raw: unknown = Reflect.get(row, 'value');
+      if (typeof raw === 'string') return raw;
     }
-    const raw: unknown = Reflect.get(row, 'value');
-    if (typeof raw !== 'string') return fallback;
+    return undefined;
+  };
+
+  const readMetaInt = (key: string, fallback = 0): number => {
+    const raw = readMetaStr(key);
+    if (raw === undefined) return fallback;
     const n = Number.parseInt(raw, 10);
     return Number.isSafeInteger(n) ? n : fallback;
   };
@@ -858,10 +1146,136 @@ export function openOutboxStore(dataDir: string): OutboxStore {
         input.idempotencyWindowMs ?? 0,
         input.audienceSnapshotJson ?? null,
         input.initialStatus ?? 'staged',
+        input.upsertKey ?? null,
+        input.pinInChannel ? 1 : 0,
+        input.reactionOpJson ?? null,
+        input.identityMode ?? 'auto',
+        input.replyBroadcast ? 1 : 0,
+        input.threadKey ?? null,
+        input.autoReplyRuleId ?? null,
+        input.startCard ? 1 : 0,
         input.createdAt,
         input.createdAt,
         input.expiresAt ?? null,
       );
+    },
+
+    upsertNoticeOutbox(input: UpsertNoticeOutboxInput): UpsertNoticeOutboxResult {
+      return runTxn(db, () => {
+        const rawExisting = stmtGetByUpsertKey.get(input.upsertKey, input.channelId);
+        if (rawExisting === undefined) {
+          stmtInsertOutbox.run(
+            input.outboxId,
+            'system_notice',
+            input.outboxId,
+            input.outboxId,
+            input.partyId,
+            null,
+            input.itemId ?? null,
+            'notice',
+            input.channelId,
+            input.payloadJson,
+            input.outboxId,
+            input.idempotencyWindowMs,
+            null,
+            'pending',
+            input.upsertKey,
+            input.pinInChannel ? 1 : 0,
+            null,
+            'bot',
+            input.replyBroadcast ? 1 : 0,
+            input.threadKey ?? null,
+            null,
+            0,
+            input.now,
+            input.now,
+            input.expiresAt ?? null,
+          );
+          return {
+            ok: true,
+            outboxId: input.outboxId,
+            updated: false,
+            queuedWhileSending: false,
+          };
+        }
+
+        const existing = parseOutboxRow(rawExisting);
+        // Spec 007 §0.3: notice.submit MUST NEVER rewrite body of a judged session card; only status footnote + button removal!
+        let nextPayloadJson = input.payloadJson;
+        if (existing.origin === 'judged') {
+          if (!input.footnoteOnly || input.statusFootnote === undefined) {
+            return { ok: false, reason: 'cannot_rewrite_judged_body' };
+          }
+          nextPayloadJson = appendStatusFootnoteToPayload(
+            existing.payloadJson,
+            input.statusFootnote,
+          );
+        } else if (input.footnoteOnly && input.statusFootnote !== undefined) {
+          nextPayloadJson = appendStatusFootnoteToPayload(
+            existing.payloadJson,
+            input.statusFootnote,
+          );
+        }
+
+        // If initial send is currently in-flight (`sending` with unknown externalMessageId), queue update instead of sending a duplicate!
+        if (existing.status === 'sending' && existing.externalMessageId === null) {
+          db.prepare(`
+            UPDATE outbox
+            SET pending_upsert_payload_json = ?,
+                pending_upsert_clear_actions = CASE WHEN ? = 1 THEN 1 ELSE pending_upsert_clear_actions END,
+                pin_in_channel = CASE WHEN ? = 1 THEN 1 ELSE pin_in_channel END,
+                updated_at = ?
+            WHERE outbox_id = ?
+          `).run(
+            nextPayloadJson,
+            input.clearActions ? 1 : 0,
+            input.pinInChannel ? 1 : 0,
+            input.now,
+            existing.outboxId,
+          );
+          return {
+            ok: true,
+            outboxId: existing.outboxId,
+            updated: true,
+            queuedWhileSending: true,
+          };
+        }
+
+        if (input.clearActions) {
+          db.prepare(`
+            UPDATE action_tokens
+            SET consumed_at = COALESCE(consumed_at, ?),
+                consumed_by = COALESCE(consumed_by, 'system:notice_upsert')
+            WHERE outbox_id = ? AND consumed_at IS NULL
+          `).run(input.now, existing.outboxId);
+        }
+
+        db.prepare(`
+          UPDATE outbox
+          SET payload_json = ?,
+              status = 'pending',
+              fencing_epoch = NULL,
+              next_retry_at = ?,
+              pin_in_channel = CASE WHEN ? = 1 THEN 1 ELSE pin_in_channel END,
+              pending_upsert_payload_json = NULL,
+              pending_upsert_clear_actions = 0,
+              updated_at = ?
+          WHERE outbox_id = ?
+        `).run(
+          nextPayloadJson,
+          input.now,
+          input.pinInChannel ? 1 : 0,
+          input.now,
+          existing.outboxId,
+        );
+
+        return {
+          ok: true,
+          outboxId: existing.outboxId,
+          updated: true,
+          queuedWhileSending: false,
+        };
+      });
     },
 
     promoteOutbox(outboxId: string, now?: number): void {
@@ -879,6 +1293,19 @@ export function openOutboxStore(dataDir: string): OutboxStore {
 
     getOutboxByCommandId(commandId: string): OutboxRow | undefined {
       const row = stmtGetByCmd.get(commandId);
+      return row === undefined ? undefined : parseOutboxRow(row);
+    },
+
+    findOutboxByUpsertKey(upsertKey: string, channelId: string): OutboxRow | undefined {
+      const row = stmtGetByUpsertKey.get(upsertKey, channelId);
+      return row === undefined ? undefined : parseOutboxRow(row);
+    },
+
+    findStartCardByExternalMessage(
+      externalChannelId: string,
+      externalMessageId: string,
+    ): OutboxRow | undefined {
+      const row = stmtFindStartCard.get(externalChannelId, externalMessageId);
       return row === undefined ? undefined : parseOutboxRow(row);
     },
 
@@ -936,8 +1363,6 @@ export function openOutboxStore(dataDir: string): OutboxStore {
         }
 
         const activeRows = stmtListChannelPendingOrSending.all().map(parseOutboxRow);
-        // Per-channel FIFO: only `sending` and earlier `pending` rows block a channel.
-        // `ambiguous` rows deliberately do NOT block subsequent messages (Spec 006 P1-5).
         const blockedChannels = new Set<string>();
         const claimed: OutboxRow[] = [];
         const needsRefreshSet = new Set<string>();
@@ -974,7 +1399,6 @@ export function openOutboxStore(dataDir: string): OutboxStore {
             }
           }
           if (row.nextRetryAt !== null && row.nextRetryAt > opts.now) {
-            // Earlier pending retryable row holds FIFO order for this channel
             blockedChannels.add(chKey);
             continue;
           }
@@ -1024,14 +1448,13 @@ export function openOutboxStore(dataDir: string): OutboxStore {
         }
         const row = parseOutboxRow(raw);
         if (row.status === 'sent') {
-          return { ok: true, staleEpochAccepted: false };
+          return { ok: true, staleEpochAccepted: false, reQueuedUpdate: false };
         }
         const currentEpoch = readMetaInt('fencing_epoch', 0);
         const isCurrentEpoch =
           row.status === 'sending' &&
           row.fencingEpoch === input.epoch &&
           input.epoch === currentEpoch;
-        // Stale-epoch ack is accepted as factual delivery evidence (ambiguous -> sent, Spec 006 P1-5)
         const isStaleEvidence =
           (row.status === 'ambiguous' || row.status === 'sending') &&
           input.epoch < currentEpoch;
@@ -1043,12 +1466,49 @@ export function openOutboxStore(dataDir: string): OutboxStore {
           };
         }
 
+        // If an upsert arrived while this initial send was in-flight, promote it directly to a pending in-place update!
+        if (row.pendingUpsertPayloadJson !== null) {
+          if (row.pendingUpsertClearActions) {
+            db.prepare(`
+              UPDATE action_tokens
+              SET consumed_at = COALESCE(consumed_at, ?),
+                  consumed_by = COALESCE(consumed_by, 'system:notice_upsert')
+              WHERE outbox_id = ? AND consumed_at IS NULL
+            `).run(input.now, input.outboxId);
+          }
+          db.prepare(`
+            UPDATE outbox
+            SET status = 'pending',
+                payload_json = pending_upsert_payload_json,
+                pending_upsert_payload_json = NULL,
+                pending_upsert_clear_actions = 0,
+                fencing_epoch = NULL,
+                next_retry_at = ?,
+                external_channel_id = ?,
+                external_message_id = ?,
+                external_thread_id = COALESCE(?, external_thread_id),
+                last_error = NULL,
+                sent_at = ?,
+                updated_at = ?
+            WHERE outbox_id = ?
+          `).run(
+            input.now,
+            input.externalChannelId,
+            input.externalMessageId,
+            input.externalThreadId ?? null,
+            input.now,
+            input.now,
+            input.outboxId,
+          );
+          return { ok: true, staleEpochAccepted: isStaleEvidence, reQueuedUpdate: true };
+        }
+
         db.prepare(`
           UPDATE outbox
           SET status = 'sent',
               external_channel_id = ?,
               external_message_id = ?,
-              external_thread_id = ?,
+              external_thread_id = COALESCE(?, external_thread_id),
               last_error = NULL,
               sent_at = ?,
               updated_at = ?
@@ -1062,7 +1522,7 @@ export function openOutboxStore(dataDir: string): OutboxStore {
           input.outboxId,
         );
 
-        return { ok: true, staleEpochAccepted: isStaleEvidence };
+        return { ok: true, staleEpochAccepted: isStaleEvidence, reQueuedUpdate: false };
       });
     },
 
@@ -1092,7 +1552,6 @@ export function openOutboxStore(dataDir: string): OutboxStore {
 
         switch (input.errorKind) {
           case 'rate_limited': {
-            // 429 deferral must NOT burn attempt budget (Spec 006 §3.4)
             nextStatus = 'pending';
             nextAttempt = Math.max(0, row.attempt - 1);
             nextRetryAt = input.now + (input.retryAfterMs ?? 5_000);
@@ -1239,7 +1698,13 @@ export function openOutboxStore(dataDir: string): OutboxStore {
               last_error = ?,
               updated_at = ?
           WHERE outbox_id = ?
-        `).run(newIdemKey, input.now, input.note ?? 'force_resend_by_owner', input.now, input.outboxId);
+        `).run(
+          newIdemKey,
+          input.now,
+          input.note ?? 'force_resend_by_owner',
+          input.now,
+          input.outboxId,
+        );
         return { ok: true, status: 'pending' };
       });
     },
@@ -1390,16 +1855,25 @@ export function openOutboxStore(dataDir: string): OutboxStore {
       );
     },
 
-    createActionToken(input): ActionTokenRow {
+    createActionToken(input: CreateActionTokenInput): ActionTokenRow {
       const tokenId = `act_${randomBytes(16).toString('hex')}`;
+      const askRef = input.askRef ?? null;
+      const targetKind: ActionTokenTargetKind = input.targetKind ?? 'pending_ask';
+      const targetRef = input.targetRef ?? askRef ?? input.outboxId;
+      const optionId = input.optionId ?? null;
       db.prepare(`
         INSERT INTO action_tokens (
-          token_id, ask_ref, outbox_id, action_kind, label, expected_channel_id, expires_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          token_id, ask_ref, outbox_id, target_kind, target_ref, option_id,
+          action_kind, label, expected_channel_id, consumed_at, consumed_by,
+          expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
       `).run(
         tokenId,
-        input.askRef,
+        askRef,
         input.outboxId,
+        targetKind,
+        targetRef,
+        optionId,
         input.actionKind,
         input.label,
         input.expectedChannelId,
@@ -1408,11 +1882,16 @@ export function openOutboxStore(dataDir: string): OutboxStore {
       );
       return {
         tokenId,
-        askRef: input.askRef,
+        askRef,
         outboxId: input.outboxId,
+        targetKind,
+        targetRef,
+        optionId,
         actionKind: input.actionKind,
         label: input.label,
         expectedChannelId: input.expectedChannelId,
+        consumedAt: null,
+        consumedBy: null,
         expiresAt: input.expiresAt,
         createdAt: input.createdAt,
       };
@@ -1423,6 +1902,55 @@ export function openOutboxStore(dataDir: string): OutboxStore {
       return row === undefined ? undefined : parseActionTokenRow(row);
     },
 
+    consumeCardActionToken(
+      tokenId: string,
+      consumedBy: string,
+      now: number,
+    ): ConsumeCardActionTokenResult {
+      return runTxn(db, () => {
+        const raw = db.prepare(`SELECT * FROM action_tokens WHERE token_id = ?`).get(tokenId);
+        if (raw === undefined) {
+          return { ok: false, reason: 'not_found' };
+        }
+        const tok = parseActionTokenRow(raw);
+        if (tok.consumedAt !== null) {
+          return { ok: false, reason: 'already_consumed' };
+        }
+        if (tok.expiresAt <= now) {
+          return { ok: false, reason: 'expired' };
+        }
+        // Whole-card atomic CAS: invalidate ALL buttons on the same outbox card simultaneously (Spec 007 P1-2)!
+        const res = db
+          .prepare(`
+            UPDATE action_tokens
+            SET consumed_at = ?, consumed_by = ?
+            WHERE outbox_id = ? AND consumed_at IS NULL
+          `)
+          .run(now, consumedBy, tok.outboxId);
+        if (Number(res.changes) < 1) {
+          return { ok: false, reason: 'already_consumed' };
+        }
+        const updatedRaw = db
+          .prepare(`SELECT * FROM action_tokens WHERE token_id = ?`)
+          .get(tokenId);
+        if (updatedRaw === undefined) {
+          return { ok: false, reason: 'not_found' };
+        }
+        return { ok: true, token: parseActionTokenRow(updatedRaw) };
+      });
+    },
+
+    clearActionTokensForOutbox(outboxId: string, consumedBy: string, now: number): number {
+      const res = db
+        .prepare(`
+          UPDATE action_tokens
+          SET consumed_at = ?, consumed_by = ?
+          WHERE outbox_id = ? AND consumed_at IS NULL
+        `)
+        .run(now, consumedBy, outboxId);
+      return Number(res.changes);
+    },
+
     listActionTokensForAsk(askRef: string): readonly ActionTokenRow[] {
       return db
         .prepare(`SELECT * FROM action_tokens WHERE ask_ref = ? ORDER BY created_at ASC, token_id ASC`)
@@ -1430,26 +1958,44 @@ export function openOutboxStore(dataDir: string): OutboxStore {
         .map(parseActionTokenRow);
     },
 
-    listActionTokensForOutbox(outboxId: string): readonly ActionTokenRow[] {
-      return db
-        .prepare(`SELECT * FROM action_tokens WHERE outbox_id = ? ORDER BY created_at ASC, token_id ASC`)
-        .all(outboxId)
-        .map(parseActionTokenRow);
+    listActionTokensForOutbox(
+      outboxId: string,
+      onlyUnconsumed = false,
+    ): readonly ActionTokenRow[] {
+      const sql = onlyUnconsumed
+        ? `SELECT * FROM action_tokens WHERE outbox_id = ? AND consumed_at IS NULL ORDER BY created_at ASC, token_id ASC`
+        : `SELECT * FROM action_tokens WHERE outbox_id = ? ORDER BY created_at ASC, token_id ASC`;
+      return db.prepare(sql).all(outboxId).map(parseActionTokenRow);
     },
 
-    upsertAudienceCache(entry: AudienceCacheRow): void {
-      db.prepare(`
-        INSERT OR REPLACE INTO audience_cache (
-          channel_id, channel_kind, has_external_org, member_count, observed_at, ttl_ms
-        ) VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        entry.channelId,
-        entry.channelKind,
-        entry.hasExternalOrg ? 1 : 0,
-        entry.memberCount,
-        entry.observedAt,
-        entry.ttlMs,
-      );
+    upsertAudienceCache(entry): void {
+      runTxn(db, () => {
+        if (entry.isOwnerBotDm) {
+          // Ensure at most one pinned ownerBotDmChannelId per platform prefix
+          const prefix = entry.channelId.includes(':')
+            ? `${entry.channelId.slice(0, entry.channelId.indexOf(':') + 1)}%`
+            : entry.channelId;
+          db.prepare(
+            `UPDATE audience_cache SET is_owner_bot_dm = 0 WHERE channel_id LIKE ? AND channel_id != ?`,
+          ).run(prefix, entry.channelId);
+        }
+        db.prepare(`
+          INSERT OR REPLACE INTO audience_cache (
+            channel_id, channel_kind, has_external_org, member_count, observed_at, ttl_ms,
+            owner_only, is_owner_bot_dm, checked_with_token_kind
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          entry.channelId,
+          entry.channelKind,
+          entry.hasExternalOrg ? 1 : 0,
+          entry.memberCount,
+          entry.observedAt,
+          entry.ttlMs,
+          entry.ownerOnly ? 1 : 0,
+          entry.isOwnerBotDm ? 1 : 0,
+          entry.checkedWithTokenKind ?? 'bot',
+        );
+      });
     },
 
     getAudienceCache(channelId: string): AudienceCacheRow | undefined {
@@ -1457,6 +2003,87 @@ export function openOutboxStore(dataDir: string): OutboxStore {
         .prepare(`SELECT * FROM audience_cache WHERE channel_id = ?`)
         .get(channelId);
       return row === undefined ? undefined : parseAudienceCacheRow(row);
+    },
+
+    getOwnerBotDmChannelId(): string | undefined {
+      const row = db
+        .prepare(
+          `SELECT channel_id FROM audience_cache WHERE is_owner_bot_dm = 1 ORDER BY observed_at DESC LIMIT 1`,
+        )
+        .get();
+      if (row === undefined || typeof row !== 'object' || row === null) return undefined;
+      return readNullableStr(row, 'channel_id') ?? undefined;
+    },
+
+    listVerifiedOwnerOnlyChannels(now: number): readonly AudienceCacheRow[] {
+      const rows = db
+        .prepare(`SELECT * FROM audience_cache WHERE owner_only = 1 OR is_owner_bot_dm = 1`)
+        .all()
+        .map(parseAudienceCacheRow);
+      return rows.filter((r) => r.isOwnerBotDm || now - r.observedAt <= r.ttlMs);
+    },
+
+    setWebEndpoint(webUrl: string, now: number): void {
+      runTxn(db, () => {
+        stmtSetMeta.run('web_endpoint_url', webUrl);
+        stmtSetMeta.run('web_endpoint_updated_at', String(now));
+      });
+    },
+
+    getWebEndpoint(): string | undefined {
+      return readMetaStr('web_endpoint_url');
+    },
+
+    issueWebBootstrapCode(ttlMs: number, now: number) {
+      const webUrl = readMetaStr('web_endpoint_url');
+      if (webUrl === undefined || webUrl.trim().length === 0) {
+        return null;
+      }
+      const code = randomBytes(24).toString('hex');
+      const codeHash = sha256Code(code);
+      const clampedTtl = Math.min(Math.max(10_000, ttlMs), 15 * 60_000);
+      const expiresAt = now + clampedTtl;
+      runTxn(db, () => {
+        db.prepare(`DELETE FROM web_bootstrap_codes WHERE expires_at <= ? OR consumed_at IS NOT NULL`).run(now);
+        db.prepare(`
+          INSERT INTO web_bootstrap_codes (code_hash, expires_at, consumed_at, created_at)
+          VALUES (?, ?, NULL, ?)
+        `).run(codeHash, expiresAt, now);
+      });
+      return {
+        code,
+        url: `${webUrl.replace(/\/$/, '')}/#code=${code}`,
+        expiresAt,
+      };
+    },
+
+    redeemWebBootstrapCode(code: string, now: number) {
+      const codeHash = sha256Code(code);
+      return runTxn(db, () => {
+        const raw = db
+          .prepare(`SELECT code_hash, expires_at, consumed_at FROM web_bootstrap_codes WHERE code_hash = ?`)
+          .get(codeHash);
+        if (raw === undefined || typeof raw !== 'object' || raw === null) {
+          return { ok: false, reason: 'invalid_code' };
+        }
+        const consumedAt = readNullableNum(raw, 'consumed_at');
+        const expiresAt = readNum(raw, 'expires_at');
+        if (consumedAt !== null) {
+          return { ok: false, reason: 'already_used' };
+        }
+        if (expiresAt <= now) {
+          return { ok: false, reason: 'expired' };
+        }
+        const res = db
+          .prepare(
+            `UPDATE web_bootstrap_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?`,
+          )
+          .run(now, codeHash, now);
+        if (Number(res.changes) !== 1) {
+          return { ok: false, reason: 'already_used' };
+        }
+        return { ok: true };
+      });
     },
 
     scrubExpiredPayloads(now: number, retentionMs: number): number {
@@ -1492,7 +2119,12 @@ export function openOutboxStore(dataDir: string): OutboxStore {
 
     getReceiptNote(deliveryId, noteHash) {
       const row = stmtGetNote.get(deliveryId, noteHash);
-      if (row !== undefined && typeof row === 'object' && row !== null && Object.hasOwn(row, 'note_text')) {
+      if (
+        row !== undefined &&
+        typeof row === 'object' &&
+        row !== null &&
+        Object.hasOwn(row, 'note_text')
+      ) {
         const val: unknown = Reflect.get(row, 'note_text');
         return typeof val === 'string' ? val : undefined;
       }

@@ -60,7 +60,7 @@ function seedRealisticLedger(dataDir: string, spec: SeedLedgerSpec): number {
       id,
       bodyBytes,
       bodyHash: sha256Hex(bodyBytes),
-      principal: actor === 'system' ? 'system:seed' : `party:${actor}`,
+      principal: actor === 'system' ? 'system:admin' : `party:${actor}`,
       at,
       events: events.map(toEnvelope),
     });
@@ -201,7 +201,7 @@ const PERF_REPEAT_RUNS = 5;
 describe('@sheepdog/daemon performance baselines (Section 7)', () => {
   it('1. processes 1000 sequential accepted commands on one socket connection within 10s (min of 5 runs)', async () => {
     const dataDir = makeTempDataDir();
-    const sysTok = await addTokenViaCli(dataDir, 'system:perf');
+    const sysTok = await addTokenViaCli(dataDir, 'system:admin');
     const aliceTok = await addTokenViaCli(dataDir, 'party:alice');
 
     const daemon = await spawnSd2dRun(dataDir);
@@ -291,7 +291,7 @@ describe('@sheepdog/daemon performance baselines (Section 7)', () => {
 
   it('3. replays 100k events across 60k distinct items without snapshot within 60s and scales roughly linearly (min of 5 runs)', async () => {
     const tpl20k = makeTempDataDir();
-    await addTokenViaCli(tpl20k, 'system:perf');
+    await addTokenViaCli(tpl20k, 'system:admin');
     const seq20 = seedRealisticLedger(tpl20k, {
       distinctItems: 12_000,
       obligationCount: 5_000,
@@ -312,7 +312,7 @@ describe('@sheepdog/daemon performance baselines (Section 7)', () => {
     const minMs20k = Math.min(...ms20kRuns);
 
     const tpl100k = makeTempDataDir();
-    const sysTok = await addTokenViaCli(tpl100k, 'system:perf');
+    const sysTok = await addTokenViaCli(tpl100k, 'system:admin');
     const seq100 = seedRealisticLedger(tpl100k, {
       distinctItems: 60_000,
       obligationCount: 25_000,
@@ -461,7 +461,7 @@ describe('@sheepdog/daemon performance baselines (Section 7)', () => {
           id: cmdId,
           bodyBytes: cmdBodyBuf,
           bodyHash: sha256Hex(cmdBodyBuf),
-          principal: 'system:seed',
+          principal: 'system:admin',
           at: baseAt,
           events: events.map(toEnvelope),
         });
@@ -494,7 +494,7 @@ describe('@sheepdog/daemon performance baselines (Section 7)', () => {
 
     // Part A: 200k signal replay without snapshot (min of 5 runs)
     const tplReplayDir = makeTempDataDir();
-    const replayTok = await addTokenViaCli(tplReplayDir, 'system:perf');
+    const replayTok = await addTokenViaCli(tplReplayDir, 'system:admin');
     expect(seedSignalLedger(tplReplayDir, 200_000)).toBe(200_000);
 
     const replayTimingsMs: number[] = [];
@@ -519,7 +519,7 @@ describe('@sheepdog/daemon performance baselines (Section 7)', () => {
 
     // Part B: 200k signals snapshot pause <= 1s (min of 5 runs)
     const tplSnapDir = makeTempDataDir();
-    const snapTok = await addTokenViaCli(tplSnapDir, 'system:perf');
+    const snapTok = await addTokenViaCli(tplSnapDir, 'system:admin');
     expect(seedSignalLedger(tplSnapDir, 200_000, 190_050)).toBe(200_000);
 
     const newBody = 'SNAPSHOT_BODY_SECRET_MUST_NOT_APPEAR';

@@ -384,7 +384,23 @@ async function main(): Promise<void> {
               ownerPartyId: cfg.ownerPartyId,
               daemonHealthy: healthRes !== null,
               items: extractItemsFromKernelState(stateRes.state),
-              pendingAsks: inspectRes.pendingAsks,
+              pendingAsks: inspectRes.pendingAsks.map((ask) => ({
+                ...ask,
+                actionButtons: ask.actionButtons.flatMap((btn) =>
+                  btn.tokenId !== undefined
+                    ? [
+                        {
+                          tokenId: btn.tokenId,
+                          actionKind: btn.actionKind,
+                          label: btn.label,
+                          ...(btn.optionId !== undefined ? { optionId: btn.optionId } : {}),
+                          ...(btn.targetKind !== undefined ? { targetKind: btn.targetKind } : {}),
+                          ...(btn.targetRef !== undefined ? { targetRef: btn.targetRef } : {}),
+                        },
+                      ]
+                    : [],
+                ),
+              })),
               outboxEntries,
               outboxCounts: inspectRes.counts,
             };
@@ -418,8 +434,10 @@ async function main(): Promise<void> {
             const matchingAsk = inspectRes.pendingAsks.find(
               (a) => a.itemId === itemId && a.status === 'open',
             );
-            const stopBtn = matchingAsk?.actionButtons.find((b) => b.actionKind === 'stop');
-            if (stopBtn === undefined) {
+            const stopBtn = matchingAsk?.actionButtons.find(
+              (b) => b.actionKind === 'stop' && b.tokenId !== undefined,
+            );
+            if (stopBtn === undefined || stopBtn.tokenId === undefined) {
               return {
                 ok: false,
                 summary: `No open approval card with stop token for '${itemId}'; run 'sd2 stop ${itemId}' from CLI.`,

@@ -14,7 +14,11 @@ function cloneSkeleton(s: SignalSkeleton): SignalSkeleton {
     signalId: s.signalId,
     source: s.source,
     sourceId: s.sourceId,
-    channel: { id: s.channel.id, kind: s.channel.kind },
+    channel: {
+      id: s.channel.id,
+      kind: s.channel.kind,
+      ...(s.channel.dmPeer !== undefined ? { dmPeer: s.channel.dmPeer } : {}),
+    },
     sender: {
       ref: s.sender.ref,
       kind: s.sender.kind,
@@ -30,6 +34,17 @@ function cloneSkeleton(s: SignalSkeleton): SignalSkeleton {
     contentType: s.contentType,
     bodyHash: s.bodyHash,
     bodyBytes: s.bodyBytes,
+    ...(s.attachments !== undefined
+      ? {
+          attachments: s.attachments.map((att) => ({
+            id: att.id,
+            mimeType: att.mimeType,
+            bytes: att.bytes,
+            ...(att.localPath !== undefined ? { localPath: att.localPath } : {}),
+            ...(att.name !== undefined ? { name: att.name } : {}),
+          })),
+        }
+      : {}),
   };
 }
 

@@ -138,8 +138,8 @@ function makeBaseState(): State {
 }
 
 describe('Kernel 0.4.0 primitives (Item stop lock, Delivery lifecycle, Rules ack, Hard-deny, Intent attest)', () => {
-  it('exports KERNEL_VERSION 0.4.0 and preserves strict JSON roundtrip equality', () => {
-    expect(KERNEL_VERSION).toBe('0.4.0');
+  it('exports KERNEL_VERSION 0.5.0 and preserves strict JSON roundtrip equality', () => {
+    expect(KERNEL_VERSION).toBe('0.5.0');
     const s = makeBaseState();
     const jsonRoundtrip = StateSchema.parse(JSON.parse(JSON.stringify(s)));
     expect(jsonRoundtrip).toStrictEqual(s);

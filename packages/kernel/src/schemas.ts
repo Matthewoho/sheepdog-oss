@@ -61,6 +61,14 @@ export const DeliveryCancelReasonSchema = z.enum([
   'runner_abort',
 ]);
 export const SessionRoleSchema = z.enum(['main', 'lamb']);
+export const HostKindSchema = z.enum([
+  'antigravity-desktop',
+  'antigravity-cli',
+  'codex-desktop',
+  'codex-cli',
+]);
+export const SessionLifecycleSchema = z.enum(['standing', 'oneshot']);
+export const SignalDmPeerSchema = z.enum(['self_bot', 'other']);
 export const HardDenyReasonSchema = z.enum(['self_protection']);
 export const IntentDenyReasonSchema = z.enum([
   'self_protection',
@@ -363,6 +371,17 @@ export const SignalChannelSchema = z
   .object({
     id: NonEmptyStringSchema,
     kind: SignalChannelKindSchema,
+    dmPeer: SignalDmPeerSchema.optional(),
+  })
+  .strict();
+
+export const SignalAttachmentSchema = z
+  .object({
+    id: BoundedStringSchema,
+    mimeType: BoundedStringSchema,
+    bytes: NonNegIntSchema,
+    localPath: NonEmptyStringSchema.optional(),
+    name: BoundedStringSchema.optional(),
   })
   .strict();
 
@@ -417,6 +436,7 @@ export const SignalSkeletonSchema = z
     contentType: SignalContentTypeSchema,
     bodyHash: Sha256HexSchema,
     bodyBytes: NonNegIntSchema,
+    attachments: z.array(SignalAttachmentSchema).max(16).optional(),
   })
   .strict()
   .superRefine((skeleton, ctx) => {
@@ -598,6 +618,7 @@ const BaseCommandSchema = z.discriminatedUnion('type', [
       .object({
         obligationId: ObligationIdSchema,
         reason: NonEmptyStringSchema,
+        evidenceSignalId: SignalIdSchema.optional(),
       })
       .strict(),
   ),
@@ -784,6 +805,28 @@ const BaseCommandSchema = z.discriminatedUnion('type', [
       })
       .strict(),
   ),
+  cmdEnvelope(
+    'session.bind',
+    z
+      .object({
+        partyId: PartyIdSchema,
+        hostKind: HostKindSchema,
+        hostSessionRef: NonEmptyStringSchema,
+        lifecycle: SessionLifecycleSchema,
+        model: BoundedStringSchema.optional(),
+        reminder: z.string().max(4096).optional(),
+      })
+      .strict(),
+  ),
+  cmdEnvelope(
+    'session.close',
+    z
+      .object({
+        hostSessionRef: NonEmptyStringSchema,
+        reason: z.string().max(512).optional(),
+      })
+      .strict(),
+  ),
 ]);
 
 const CREATE_OR_NON_ENTITY_COMMANDS = new Set([
@@ -800,6 +843,8 @@ const CREATE_OR_NON_ENTITY_COMMANDS = new Set([
   'signal.triage',
   'delivery.plan',
   'intent.attest',
+  'session.bind',
+  'session.close',
 ]);
 
 export const CommandSchema = BaseCommandSchema.superRefine((cmd, ctx) => {
@@ -1155,6 +1200,7 @@ export const EventSchema = z.discriminatedUnion('type', [
       .object({
         obligationId: ObligationIdSchema,
         reason: NonEmptyStringSchema,
+        evidenceSignalId: SignalIdSchema.optional(),
       })
       .strict(),
   ),
@@ -1399,6 +1445,28 @@ export const EventSchema = z.discriminatedUnion('type', [
       })
       .strict(),
   ),
+  eventEnvelope(
+    'session.bound',
+    z
+      .object({
+        partyId: PartyIdSchema,
+        hostKind: HostKindSchema,
+        hostSessionRef: NonEmptyStringSchema,
+        lifecycle: SessionLifecycleSchema,
+        model: BoundedStringSchema.optional(),
+        reminder: z.string().max(4096).optional(),
+      })
+      .strict(),
+  ),
+  eventEnvelope(
+    'session.closed',
+    z
+      .object({
+        hostSessionRef: NonEmptyStringSchema,
+        reason: z.string().max(512).optional(),
+      })
+      .strict(),
+  ),
 ]);
 
 export const PartySchema = z
@@ -1465,6 +1533,7 @@ export const ObligationSchema = z
     createdAt: TimestampSchema,
     respondedAt: TimestampSchema.optional(),
     claimedAt: TimestampSchema.optional(),
+    claimSource: z.enum(['debtor', 'inferred']).optional(),
     elapsedActiveMs: DurationMsSchema,
     stopwatchRunningSince: TimestampSchema.nullable(),
     responseOverdue: z.boolean(),
@@ -1496,6 +1565,12 @@ export const SignalStateSchema = z
     sentAt: TimestampSchema,
     bodyHash: Sha256HexSchema,
     triagedAtRev: PosIntSchema.optional(),
+    source: NonEmptyStringSchema.optional(),
+    sourceId: NonEmptyStringSchema.optional(),
+    channel: SignalChannelSchema.optional(),
+    sender: SignalSenderSchema.optional(),
+    contentType: SignalContentTypeSchema.optional(),
+    attachments: z.array(SignalAttachmentSchema).max(16).optional(),
   })
   .strict();
 
@@ -1536,6 +1611,22 @@ export const DeliverySchema = z
   })
   .strict();
 
+export const SessionBindingSchema = z
+  .object({
+    hostSessionRef: NonEmptyStringSchema,
+    partyId: PartyIdSchema,
+    hostKind: HostKindSchema,
+    lifecycle: SessionLifecycleSchema,
+    status: z.enum(['open', 'closed']),
+    model: BoundedStringSchema.optional(),
+    reminder: z.string().max(4096).optional(),
+    boundAt: TimestampSchema,
+    closedAt: TimestampSchema.optional(),
+    closeReason: z.string().max(512).optional(),
+    rev: PosIntSchema,
+  })
+  .strict();
+
 export const StateSchema = z
   .object({
     policy: PolicyStateSchema.nullable(),
@@ -1546,6 +1637,7 @@ export const StateSchema = z
     grants: idMapSchema(GrantSchema),
     signals: idMapSchema(SignalStateSchema),
     deliveries: idMapSchema(DeliverySchema),
+    sessions: idMapSchema(SessionBindingSchema),
     bodiesExpiredBefore: TimestampSchema.nullable(),
   })
   .strict();
@@ -1644,6 +1736,11 @@ export type DeliveryFailCode = z.infer<typeof DeliveryFailCodeSchema>;
 export type DeliveryCancelReason = z.infer<typeof DeliveryCancelReasonSchema>;
 export type Delivery = z.infer<typeof DeliverySchema>;
 export type SessionRole = z.infer<typeof SessionRoleSchema>;
+export type HostKind = z.infer<typeof HostKindSchema>;
+export type SessionLifecycle = z.infer<typeof SessionLifecycleSchema>;
+export type SignalDmPeer = z.infer<typeof SignalDmPeerSchema>;
+export type SignalAttachment = z.infer<typeof SignalAttachmentSchema>;
+export type SessionBinding = z.infer<typeof SessionBindingSchema>;
 export type HardDenyReason = z.infer<typeof HardDenyReasonSchema>;
 export type IntentDenyReason = z.infer<typeof IntentDenyReasonSchema>;
 export type OfflineAttestReason = z.infer<typeof OfflineAttestReasonSchema>;

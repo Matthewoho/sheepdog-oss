@@ -1,10 +1,13 @@
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { SheepdogClient } from '@sheepdog/client';
+import { SheepdogClient, findTokenEntryForToken } from '@sheepdog/client';
 import {
-  addToken,
+  ensurePersistentPrincipalToken,
+  getPrincipalTokenPath,
   listPrincipals,
+  readPrincipalTokenFile,
   readTokens,
   verifyDataDir,
 } from '@sheepdog/daemon';
@@ -56,12 +59,14 @@ function writeOut(text: string): void {
   process.stdout.write(text);
 }
 
-function findOrMintToken(dataDir: string, principal: string): string {
-  const existing = readTokens(dataDir).find((t) => t.principal === principal);
-  if (existing !== undefined) {
-    return existing.token;
+function requireCliToken(dataDir: string): string {
+  const tok = readPrincipalTokenFile(dataDir, 'system:cli');
+  if (tok === null) {
+    throw new Error(
+      `Missing CLI credential at '${getPrincipalTokenPath(dataDir, 'system:cli')}'. Run 'sd2 init' first.`,
+    );
   }
-  return addToken(dataDir, principal).token;
+  return tok;
 }
 
 export interface InitResult {
@@ -98,16 +103,21 @@ export async function runInit(opts: {
     stateDir: paths.dataDir,
   });
 
-  const adminToken = findOrMintToken(paths.dataDir, 'system:admin');
-  findOrMintToken(paths.dataDir, 'system:channel');
-  findOrMintToken(paths.dataDir, 'system:delivery');
-  findOrMintToken(paths.dataDir, 'party:owner');
+  // Spec 007 P0-A: NEVER persist system:admin or party:owner!
+  // Only short-lived CLI & host adapter principals persist as hashed entries in tokens.json + 0600 files under <dataDir>/tokens/.
+  ensurePersistentPrincipalToken(paths.dataDir, 'system:cli');
+  ensurePersistentPrincipalToken(paths.dataDir, 'system:host-antigravity');
+  ensurePersistentPrincipalToken(paths.dataDir, 'system:host-codex');
+
+  // Ephemeral in-process system:admin token used solely during `sd2 init` profile bootstrap; vanishes on exit!
+  const ephemeralAdminToken = randomBytes(32).toString('hex');
 
   // Boot temporary daemon to sync active profile into ledger.db cleanly
   const daemon = await startGatedDaemon({
     dataDir: paths.dataDir,
     tickIntervalMs: 0,
     queuePollIntervalMs: 0,
+    ephemeralTokens: [{ token: ephemeralAdminToken, principal: 'system:admin' }],
     gate: {
       profile,
       profileStateDir: paths.dataDir,
@@ -116,7 +126,7 @@ export async function runInit(opts: {
 
   let synced = 0;
   try {
-    const client = new SheepdogClient({ dataDir: paths.dataDir, token: adminToken });
+    const client = new SheepdogClient({ dataDir: paths.dataDir, token: ephemeralAdminToken });
     const stateRes = await client.queryState();
     const isFresh = stateRes.seq === 0;
     if (isFresh) {
@@ -225,13 +235,39 @@ export async function runDoctor(opts: {
   });
 
   const tokensPath = join(paths.dataDir, 'tokens.json');
-  const principals = existsSync(tokensPath) ? listPrincipals(paths.dataDir) : [];
-  const hasChannelTok = principals.includes('system:channel');
-  const hasAdminTok = principals.includes('system:admin');
+  const tokenEntries = existsSync(tokensPath) ? readTokens(paths.dataDir) : [];
+  const principals = tokenEntries.map((e) => e.principal);
+  const requiredPersistent = ['system:cli', 'system:host-antigravity', 'system:host-codex'];
+  const tokenErrors: string[] = [];
+  for (const p of requiredPersistent) {
+    const tokFile = getPrincipalTokenPath(paths.dataDir, p);
+    if (!existsSync(tokFile)) {
+      tokenErrors.push(`missing ${tokFile}`);
+      continue;
+    }
+    if ((statSync(tokFile).mode & 0o777) !== 0o600) {
+      tokenErrors.push(`${tokFile} mode != 0600`);
+    }
+    const rawTok = readPrincipalTokenFile(paths.dataDir, p);
+    const matched = rawTok !== null ? findTokenEntryForToken(tokenEntries, rawTok) : null;
+    if (matched === null || matched.principal !== p) {
+      tokenErrors.push(`${p} token file hash mismatch in tokens.json`);
+    }
+  }
+  const hasPlaintextInJson = tokenEntries.some((e) => 'token' in e);
+  if (hasPlaintextInJson) {
+    tokenErrors.push('tokens.json contains legacy plaintext token entry');
+  }
+  if (principals.includes('system:admin') || principals.includes('party:owner')) {
+    tokenErrors.push('tokens.json must not persist system:admin or party:owner');
+  }
   checks.push({
     name: 'tokens',
-    ok: hasChannelTok && hasAdminTok,
-    detail: `Principals: ${principals.join(', ') || '(none)'}`,
+    ok: tokenErrors.length === 0,
+    detail:
+      tokenErrors.length === 0
+        ? `Hashed tokens.json + 0600 per-principal files verified (${principals.join(', ')})`
+        : `Token issues: ${tokenErrors.join('; ')}`,
   });
 
   const ledgerCheck = dataDirExists
@@ -247,9 +283,9 @@ export async function runDoctor(opts: {
 
   // Live daemon health check (informational if stopped)
   const sockPath = join(paths.dataDir, 'sock');
-  if (existsSync(sockPath) && hasAdminTok) {
-    const adminTok = findOrMintToken(paths.dataDir, 'system:admin');
-    const client = new SheepdogClient({ dataDir: paths.dataDir, token: adminTok });
+  const cliTokForHealth = readPrincipalTokenFile(paths.dataDir, 'system:cli');
+  if (existsSync(sockPath) && cliTokForHealth !== null) {
+    const client = new SheepdogClient({ dataDir: paths.dataDir, token: cliTokForHealth });
     try {
       const h = await client.health();
       checks.push({
@@ -377,11 +413,8 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
       const enableExternalInbound = getBool(parsed.values, 'enable-external-inbound');
       const webEnabled = !getBool(parsed.values, 'no-web') && cfg.web.enabled;
       const webPort = parsePortFlag(getStr(parsed.values, 'web-port'), cfg.web.port);
-      const channelToken = findOrMintToken(paths.dataDir, 'system:channel');
-
       const runtime = await startSupervisedRuntime({
         dataDir: paths.dataDir,
-        channelToken,
         ownerPartyId: cfg.ownerPartyId,
         shadowMode,
         webEnabled,
@@ -454,8 +487,8 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         ...(cfgDir !== undefined ? { configDir: cfgDir } : {}),
         ...(dataDirFlag !== undefined ? { dataDir: dataDirFlag } : {}),
       });
-      const channelTok = findOrMintToken(paths.dataDir, 'system:channel');
-      const client = new SheepdogClient({ dataDir: paths.dataDir, token: channelTok });
+      const cliTok = requireCliToken(paths.dataDir);
+      const client = new SheepdogClient({ dataDir: paths.dataDir, token: cliTok });
       if (cmd === 'status') {
         const [health, inspect] = await Promise.all([
           client.health(),
@@ -495,19 +528,18 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         ...(cfgDir !== undefined ? { configDir: cfgDir } : {}),
         ...(dataDirFlag !== undefined ? { dataDir: dataDirFlag } : {}),
       });
-      const adminTok = findOrMintToken(paths.dataDir, 'system:admin');
-      const client = new SheepdogClient({ dataDir: paths.dataDir, token: adminTok });
-      const res = await client.submit({
-        id: `cli-stop:${itemId}:${String(Date.now())}`,
-        type: 'item.stop',
-        actor: 'system',
+      const cliTok = requireCliToken(paths.dataDir);
+      const client = new SheepdogClient({ dataDir: paths.dataDir, token: cliTok });
+      const res = await client.controlSubmit({
+        requestId: `cli-stop:${itemId}:${randomUUID()}`,
+        kind: 'item_stop',
         payload: {
           itemId,
           reasonCode: 'owner_stop',
         },
       });
       writeOut(`${JSON.stringify(res)}\n`);
-      return 'outcome' in res && res.outcome === 'accepted' ? 0 : 1;
+      return res.ok ? 0 : 1;
     }
 
     throw new Error('Usage: sd2 <init|up|doctor|status|items|stop> [options]');

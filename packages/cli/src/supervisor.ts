@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -27,12 +28,15 @@ function resolveWorkerScript(filename: string): string {
 
 export interface SupervisorOptions {
   readonly dataDir: string;
-  readonly channelToken: string;
+  /** Optional override for tests; by default rotated fresh per `sd2 up` boot in memory only (Spec 007 P0-A). */
+  readonly channelToken?: string;
   readonly ownerPartyId: string;
   readonly shadowMode: boolean;
   readonly webEnabled: boolean;
   readonly webPort: number;
   readonly approvalChannelIds: readonly string[];
+  readonly alertChannelIds?: readonly string[];
+  readonly loopsDir?: string;
   readonly enableExternalInbound: boolean;
   readonly channelsConfig?: CliConfig['channels'];
   readonly profilePath?: string;
@@ -177,6 +181,9 @@ export async function startSupervisedRuntime(
     options.slackInternalUserIds ??
     (resolvedProfile !== undefined ? extractInternalSlackUserIds(resolvedProfile) : []);
 
+  // Spec 007 P0-A: Rotate fresh 256-bit per-boot ephemeral tokens in memory (NEVER written to tokens.json!)
+  const channelToken = options.channelToken ?? randomBytes(32).toString('hex');
+
   // Process #1: sd2d (scrubbed env — ZERO SLACK_*/LARK_*/TELEGRAM_* secrets!)
   const daemonChild = spawn(process.execPath, [daemonScript], {
     detached: true,
@@ -190,9 +197,12 @@ export async function startSupervisedRuntime(
       dataDir: options.dataDir,
       ...(options.profilePath !== undefined ? { profilePath: options.profilePath } : {}),
       approvalChannelIds: options.approvalChannelIds,
+      ...(options.alertChannelIds !== undefined ? { alertChannelIds: options.alertChannelIds } : {}),
+      ...(options.loopsDir !== undefined ? { loopsDir: options.loopsDir } : {}),
       ...(options.webEnabled && options.webPort > 0
         ? { protectedLoopbackPorts: [options.webPort] }
         : {}),
+      ephemeralTokens: [{ token: channelToken, principal: 'system:channel' }],
     };
     daemonChild.stdin.write(`${JSON.stringify(daemonBootstrap)}\n`);
     const daemonReady = await waitForReadyLine(daemonChild, 'sd2d');
@@ -207,7 +217,7 @@ export async function startSupervisedRuntime(
     channelsChild.stdin.write(
       `${JSON.stringify({
         dataDir: options.dataDir,
-        channelToken: options.channelToken,
+        channelToken,
         ownerPartyId: options.ownerPartyId,
         shadowMode: options.shadowMode,
         webEnabled: options.webEnabled,

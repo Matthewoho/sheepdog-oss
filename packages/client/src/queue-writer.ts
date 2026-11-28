@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { QUEUE_FILE_VERSION, computeQueueHmac } from './protocol.js';
+import { QUEUE_FILE_VERSION, computeQueueHmac, hashToken } from './protocol.js';
 
 export interface EnqueueCommandInput {
   readonly dataDir: string;
@@ -48,11 +48,13 @@ export function enqueueCommandToDisk(input: EnqueueCommandInput): QueuedSubmitRe
 
   const rawBytes = Buffer.from(input.rawCommandText, 'utf8');
   const hmac = computeQueueHmac(input.token, rawBytes, input.queuedAt);
+  const hmacHashed = computeQueueHmac(hashToken(input.token), rawBytes, input.queuedAt);
   const payload = JSON.stringify({
     v: QUEUE_FILE_VERSION,
     command: input.rawCommandText,
     queuedAt: input.queuedAt,
     hmac,
+    hmacHashed,
   });
 
   const nonce = randomUUID();

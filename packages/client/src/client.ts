@@ -11,6 +11,8 @@ import type {
   ActionExecuteResult,
   AudienceUpsertParams,
   AudienceUpsertResult,
+  ControlSubmitParams,
+  ControlSubmitResult,
   EventsReadResult,
   GateReceiptParams,
   GateReceiptResult,
@@ -19,6 +21,8 @@ import type {
   GateToolCallParams,
   GateToolCallResult,
   HealthResult,
+  NoticeSubmitParams,
+  NoticeSubmitResult,
   OutboxAckParams,
   OutboxAckResult,
   OutboxClaimParams,
@@ -36,6 +40,7 @@ import type {
   OutboxResolveAmbiguousResult,
   QueryContextParams,
   QueryContextResult,
+  QueryDutyResult,
   QueryItemResult,
   QueryObligationResult,
   QuerySignalBodyParams,
@@ -46,6 +51,14 @@ import type {
   SignalBodyResult,
   SignalGetResult,
   SubmitResult,
+  TokenMintEphemeralLambParams,
+  TokenMintEphemeralLambResult,
+  WebIssueBootstrapLinkParams,
+  WebIssueBootstrapLinkResult,
+  WebRedeemBootstrapCodeParams,
+  WebRedeemBootstrapCodeResult,
+  WebRegisterEndpointParams,
+  WebRegisterEndpointResult,
 } from './protocol.js';
 import { enqueueCommandToDisk, type QueuedSubmitResult } from './queue-writer.js';
 
@@ -439,6 +452,87 @@ export class SheepdogClient {
     const { connection } = await this.connect();
     try {
       return await connection.actionExecute(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async noticeSubmit(
+    params: NoticeSubmitParams,
+    timeoutMs?: number,
+  ): Promise<NoticeSubmitResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.noticeSubmit(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async controlSubmit(
+    params: ControlSubmitParams,
+    timeoutMs?: number,
+  ): Promise<ControlSubmitResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.controlSubmit(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async queryDuty(timeoutMs?: number): Promise<QueryDutyResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.queryDuty(timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async mintEphemeralLamb(
+    params: TokenMintEphemeralLambParams,
+    timeoutMs?: number,
+  ): Promise<TokenMintEphemeralLambResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.mintEphemeralLamb(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async webRegisterEndpoint(
+    params: WebRegisterEndpointParams,
+    timeoutMs?: number,
+  ): Promise<WebRegisterEndpointResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.webRegisterEndpoint(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async webIssueBootstrapLink(
+    params: WebIssueBootstrapLinkParams = {},
+    timeoutMs?: number,
+  ): Promise<WebIssueBootstrapLinkResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.webIssueBootstrapLink(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async webRedeemBootstrapCode(
+    params: WebRedeemBootstrapCodeParams,
+    timeoutMs?: number,
+  ): Promise<WebRedeemBootstrapCodeResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.webRedeemBootstrapCode(params, timeoutMs);
     } finally {
       await connection.close().catch(() => undefined);
     }

@@ -52,6 +52,24 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
     ? tagsVal.filter((t): t is string => typeof t === 'string')
     : undefined;
 
+  const actionButtons =
+    entry.actionButtons !== undefined
+      ? entry.actionButtons.flatMap((btn) =>
+          btn.tokenId !== undefined
+            ? [
+                {
+                  tokenId: btn.tokenId,
+                  actionKind: btn.actionKind,
+                  label: btn.label,
+                  ...(btn.optionId !== undefined ? { optionId: btn.optionId } : {}),
+                  ...(btn.targetKind !== undefined ? { targetKind: btn.targetKind } : {}),
+                  ...(btn.targetRef !== undefined ? { targetRef: btn.targetRef } : {}),
+                },
+              ]
+            : [],
+        )
+      : undefined;
+
   return {
     outboxId: entry.outboxId,
     kind: entry.kind,
@@ -67,7 +85,7 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
     itemId: entry.itemId,
     ...(typeof replyToVal === 'string' ? { replyToExternalId: replyToVal } : {}),
     ...(typeof threadVal === 'string' ? { threadExternalId: threadVal } : {}),
-    ...(entry.actionButtons !== undefined ? { actionButtons: entry.actionButtons } : {}),
+    ...(actionButtons !== undefined && actionButtons.length > 0 ? { actionButtons } : {}),
   };
 }
 

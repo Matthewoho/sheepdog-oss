@@ -28,6 +28,7 @@ import {
   SignalGetParamsSchema,
   SignalIngestParamsSchema,
   SubmittedCommandEnvelopeSchema,
+  TokenMintEphemeralLambParamsSchema,
   extractRawCommandSlice,
   extractRequestIdFromHead,
   hasDuplicateJsonKeys,
@@ -54,6 +55,7 @@ import {
   itemProgress,
   type Event,
   type Rejection,
+  type SignalSkeleton,
   type State,
 } from '@sheepdog/kernel';
 import {
@@ -74,12 +76,18 @@ import {
 import {
   isCommandAuthorizedForPrincipal,
   isMethodAuthorizedForPrincipal,
+  validateCommandPayloadForPrincipal,
 } from './capabilities.js';
 import { createStderrLogger, type JsonLogger } from './logger.js';
 import {
   authenticateTokenEntry,
+  collectStoredSecretsForRedaction,
+  createEphemeralTokenRegistry,
   isReservedInternalPrincipal,
   readTokens,
+  type AuthenticatedPrincipal,
+  type EphemeralPrincipalMeta,
+  type EphemeralTokenRegistration,
 } from './tokens.js';
 import { EXPECTED_SNAPSHOT_FINGERPRINT } from './verify.js';
 import { acquireWriterLock, isProcessAlive, type WriterLockHandle } from './writer-lock.js';
@@ -118,6 +126,13 @@ export type DaemonBatchSubmitOutcome =
       readonly results: readonly SubmitResult[];
     };
 
+export interface DaemonInternalSignalIngestInput {
+  readonly id: string;
+  readonly principal: string;
+  readonly skeleton: SignalSkeleton;
+  readonly body: string;
+}
+
 export interface DaemonExtensionContext {
   readonly dataDir: string;
   readonly clock: () => number;
@@ -125,10 +140,12 @@ export interface DaemonExtensionContext {
   getState(): State;
   getSeq(): number;
   getCommandRecord(commandId: string): StoredCommandRecord | undefined;
+  getEphemeralPrincipalMeta(principal: string): EphemeralPrincipalMeta | null;
   readSignalBody(
     signalId: string,
     rev?: number,
   ): { readonly body: string; readonly rev: number } | undefined;
+  ingestSignalInternal(input: DaemonInternalSignalIngestInput): Promise<SubmitResult>;
   submitInternal(input: DaemonBatchCommandInput): Promise<SubmitResult>;
   submitBatchInternal(
     inputs: readonly DaemonBatchCommandInput[],
@@ -172,6 +189,7 @@ export interface DaemonOptions {
   readonly maxConsecutiveStorageFailures?: number;
   readonly hooks?: PersistenceHooks;
   readonly rpcExtensions?: readonly DaemonRpcExtension[];
+  readonly ephemeralTokens?: readonly EphemeralTokenRegistration[];
   readonly logSink?: (line: string) => void;
   readonly onFatalExit?: (code: number) => void;
 }
@@ -180,6 +198,7 @@ export interface DaemonHandle {
   readonly dataDir: string;
   readonly sockPath: string;
   getSeq(): number;
+  registerEphemeralToken(reg: EphemeralTokenRegistration): void;
   stop(): Promise<void>;
 }
 
@@ -409,6 +428,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
     'signal.ingest',
     'signal.get',
     'signal.body',
+    'token.mintEphemeralLamb',
   ]);
   const extensionByMethod = new Map<string, DaemonRpcExtension>();
   for (const ext of rpcExtensions) {
@@ -423,15 +443,25 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
     }
   }
 
+  const ephemeralTokens = createEphemeralTokenRegistry();
+  for (const reg of options.ephemeralTokens ?? []) {
+    ephemeralTokens.register(reg);
+  }
+
+  const authenticateLive = (candidateToken: string): AuthenticatedPrincipal | null => {
+    const eph = ephemeralTokens.authenticate(candidateToken, clock());
+    if (eph !== null) {
+      return eph;
+    }
+    return authenticateTokenEntry(dataDir, candidateToken);
+  };
+
   const logger: JsonLogger = createStderrLogger({
     clock,
-    getSecrets: () => {
-      try {
-        return readTokens(dataDir).map((entry) => entry.token);
-      } catch {
-        return [];
-      }
-    },
+    getSecrets: () => [
+      ...collectStoredSecretsForRedaction(dataDir),
+      ...ephemeralTokens.getSecretsForRedaction(),
+    ],
     ...(options.logSink !== undefined ? { sink: options.logSink } : {}),
   });
 
@@ -996,6 +1026,8 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
       getState: () => state,
       getSeq: () => seq,
       getCommandRecord: (commandId: string) => store?.getCommand(commandId),
+      getEphemeralPrincipalMeta: (principal: string) =>
+        ephemeralTokens.getMetaByPrincipal(principal, clock()),
       readSignalBody: (signalId: string, rev?: number) => {
         const sig = getSignal(state, signalId);
         if (sig === undefined || !isSignalBodyAvailable(state, signalId)) {
@@ -1013,6 +1045,57 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           return { body: '', rev: targetRev };
         }
         return undefined;
+      },
+      ingestSignalInternal: async (input) => {
+        const actualBodyBuf = Buffer.from(input.body, 'utf8');
+        const actualHash = sha256Hex(actualBodyBuf);
+        const skeleton: SignalSkeleton = {
+          ...input.skeleton,
+          bodyHash: actualHash,
+          bodyBytes: actualBodyBuf.byteLength,
+        };
+        const envelopeObj: SubmittedCommandEnvelope = {
+          id: input.id,
+          type: 'signal.record',
+          actor: 'system',
+          payload: { skeleton },
+        };
+        const rawBytes = Buffer.from(JSON.stringify(envelopeObj), 'utf8');
+        const outcome = await runExclusive(async () => {
+          const res = await executeAndPersistCommand({
+            envelope: envelopeObj,
+            rawCommandBytes: rawBytes,
+            principal: input.principal,
+            isInternalCall: true,
+            ingestBody: {
+              kind: 'record',
+              signalId: skeleton.signalId,
+              body: input.body,
+              bodyHash: actualHash,
+              sentAt: skeleton.sentAt,
+            },
+          });
+          if (res.kind === 'ok' && res.newlyCommitted) {
+            maybeWritePeriodicSnapshot();
+          }
+          return res;
+        });
+        if (outcome.kind === 'ok') {
+          if (outcome.postCommitBodyWait !== undefined) {
+            await outcome.postCommitBodyWait;
+          }
+          return outcome.result;
+        }
+        if (outcome.kind === 'rpc_error') {
+          throw new Error(`Internal signal ingest RPC error (${outcome.code}): ${outcome.message}`);
+        }
+        if (outcome.kind === 'storage_error') {
+          if (consecutiveStorageFailures >= maxConsecutiveStorageFailures) {
+            triggerFatalExit(1);
+          }
+          throw new Error(`Internal signal ingest storage error: ${outcome.message}`);
+        }
+        throw new Error(`Internal signal ingest fatal evolve error: ${outcome.message}`);
       },
       submitInternal: async (input) => {
         const envelopeObj: SubmittedCommandEnvelope = {
@@ -1291,6 +1374,21 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         };
       }
 
+      const payloadAuth = validateCommandPayloadForPrincipal(
+        input.principal,
+        input.envelope.type,
+        input.envelope.payload,
+        state,
+        input.isInternalCall === true,
+      );
+      if (!payloadAuth.ok) {
+        return {
+          kind: 'rpc_error',
+          code: 'forbidden_method',
+          message: payloadAuth.reason,
+        };
+      }
+
       const bodyHash = sha256Hex(input.rawCommandBytes);
       let existing: StoredCommandRecord | undefined;
       try {
@@ -1539,7 +1637,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
       if (store === null || shuttingDown) {
         return;
       }
-      const tokens = readTokens(dataDir);
+      const tokens = [...readTokens(dataDir), ...ephemeralTokens.listActiveTokenEntries(clock())];
       const entries = readdirSync(queueDir, { withFileTypes: true });
       const validEntries: ParsedQueueEntry[] = [];
 
@@ -2059,7 +2157,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           });
           return;
         }
-        const authEntry = authenticateTokenEntry(dataDir, parsedHello.data.token);
+        const authEntry = authenticateLive(parsedHello.data.token);
         if (authEntry === null) {
           sendResponse(socket, reqId, {
             ok: false,
@@ -2085,7 +2183,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
         return;
       }
 
-      const liveAuth = authenticateTokenEntry(dataDir, connState.authenticatedToken);
+      const liveAuth = authenticateLive(connState.authenticatedToken);
       if (liveAuth === null) {
         connState.authenticatedToken = null;
         sendResponse(socket, reqId, {
@@ -2546,6 +2644,36 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
           return;
         }
 
+        case 'token.mintEphemeralLamb': {
+          const parsed = TokenMintEphemeralLambParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            sendResponse(socket, reqId, {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for token.mintEphemeralLamb',
+            });
+            return;
+          }
+          try {
+            const minted = ephemeralTokens.mintEphemeralLamb(
+              parsed.data.parentPartyId,
+              parsed.data.ttlMs ?? 30 * 60_000,
+              clock(),
+            );
+            sendResponse(socket, reqId, {
+              ok: true,
+              result: minted,
+            });
+          } catch (err) {
+            sendResponse(socket, reqId, {
+              ok: false,
+              code: 'bad_request',
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
+          return;
+        }
+
         default: {
           const ext = extensionByMethod.get(method);
           if (ext !== undefined) {
@@ -2820,6 +2948,9 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
       dataDir,
       sockPath,
       getSeq: () => seq,
+      registerEphemeralToken: (reg: EphemeralTokenRegistration) => {
+        ephemeralTokens.register(reg);
+      },
       stop,
     };
   } catch (err) {

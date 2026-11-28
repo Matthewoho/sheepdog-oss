@@ -1185,6 +1185,38 @@ function synthesizeCommand(
         },
       };
     }
+
+    case 'session.bind': {
+      const targetParty = pick(nonExternals, seed.a);
+      if (targetParty === undefined) {
+        return synthesizeCommand(state, { ...seed, cmdType: 'party.register' }, stepIndex, usedCommandIds);
+      }
+      return {
+        id,
+        type: 'session.bind',
+        actor: isAdversarial ? targetParty : 'system',
+        at: baseAt,
+        payload: {
+          hostSessionRef: `sess-prop-${String(stepIndex % 5)}`,
+          partyId: targetParty,
+          hostKind: seed.flag ? 'antigravity-desktop' : 'codex-cli',
+          lifecycle: seed.a % 2 === 0 ? 'standing' : 'oneshot',
+        },
+      };
+    }
+
+    case 'session.close': {
+      return {
+        id,
+        type: 'session.close',
+        actor: 'system',
+        at: baseAt,
+        payload: {
+          hostSessionRef: `sess-prop-${String(seed.a % 5)}`,
+          reason: 'prop-close',
+        },
+      };
+    }
   }
 }
 
@@ -1288,12 +1320,28 @@ function assertStateInvariants(
     }
   }
 
-  // Signals: state stays minimal (4 fields) and isSignalBodyAvailable matches spec formula
+  // Signals: state stays compact (zero body text) and isSignalBodyAvailable matches spec formula
+  const allowedSignalStateKeys = new Set([
+    'attachments',
+    'bodyHash',
+    'channel',
+    'contentType',
+    'redacted',
+    'rev',
+    'sender',
+    'sentAt',
+    'source',
+    'sourceId',
+    'triagedAtRev',
+  ]);
   for (const sigId of listSignalIds(state)) {
     const sig = getSignal(state, sigId);
     expect(sig).toBeDefined();
     if (sig !== undefined) {
-      expect(Object.keys(sig).sort()).toEqual(['bodyHash', 'redacted', 'rev', 'sentAt']);
+      for (const k of Object.keys(sig)) {
+        expect(allowedSignalStateKeys.has(k)).toBe(true);
+      }
+      expect('body' in sig).toBe(false);
       const expectedAvail =
         !sig.redacted &&
         (state.bodiesExpiredBefore === null || sig.sentAt >= state.bodiesExpiredBefore);

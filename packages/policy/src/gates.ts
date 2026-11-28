@@ -257,6 +257,7 @@ export function pruneStateForPolicySnapshot(state: State): State {
       d.status === 'cancelled' ||
       latestAckIds.has(d.id),
   );
+  const prunedSessions = filterIdMap(state.sessions, (s) => s.status === 'open');
 
   return {
     policy: state.policy,
@@ -267,6 +268,7 @@ export function pruneStateForPolicySnapshot(state: State): State {
     grants: prunedGrants,
     signals: empty.signals,
     deliveries: prunedDeliveries,
+    sessions: prunedSessions,
     bodiesExpiredBefore: state.bodiesExpiredBefore,
   };
 }

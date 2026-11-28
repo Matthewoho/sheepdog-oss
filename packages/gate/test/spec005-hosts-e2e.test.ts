@@ -244,7 +244,7 @@ async function setupEnv() {
     { encoding: 'utf8', mode: 0o600 },
   );
 
-  const sysTok = addToken(dataDir, 'system:runner').token;
+  const sysTok = addToken(dataDir, 'system:admin').token;
   const ownerTok = addToken(dataDir, 'party:owner').token;
   const workerTok = addToken(dataDir, 'party:worker-a').token;
   const sysTokFile = join(dataDir, 'system-runner.tok');

@@ -1,0 +1,842 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, describe, expect, it } from 'vitest';
+import { SheepdogClient } from '@sheepdog/client';
+import {
+  addToken,
+  ensurePersistentPrincipalToken,
+  getPrincipalTokenPath,
+  readTokens,
+  type DaemonHandle,
+} from '@sheepdog/daemon';
+import { EMPTY_BODY_SHA256 } from '@sheepdog/kernel';
+import { STARTER_PROFILE_DATA, compileProfile } from '@sheepdog/profile';
+import { openOutboxStore, startGatedDaemon } from '../src/index.js';
+
+const tempDirs: string[] = [];
+const daemons: DaemonHandle[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
+}
+
+afterEach(async () => {
+  while (daemons.length > 0) {
+    const d = daemons.pop();
+    if (d !== undefined) {
+      await d.stop().catch(() => undefined);
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01..W0-07)', () => {
+  it('enforces default-deny principal matrix, signal source namespace binding, party.register roles:[], hashed tokens, and CLI tokenId redaction', async () => {
+    const dir = makeTempDir('sd2-w0-sec-');
+    const loopsDir = join(dir, 'loops-outside');
+    mkdirSync(loopsDir, { recursive: true });
+    const now = 1_750_000_000_000;
+
+    const profile = compileProfile({
+      ...STARTER_PROFILE_DATA,
+      lexicon: {
+        ...STARTER_PROFILE_DATA.lexicon,
+        parties: [
+          {
+            id: 'owner',
+            kind: 'seat',
+            roles: ['owner'],
+            displayName: 'Owner',
+            senderRefs: [{ source: 'slack', ref: 'U_OWNER_1' }],
+          },
+          {
+            id: 'triage',
+            kind: 'seat',
+            roles: ['triage'],
+            displayName: 'Triage',
+          },
+          {
+            id: 'worker',
+            kind: 'seat',
+            roles: [],
+            displayName: 'Worker',
+            senderRefs: [{ source: 'slack', ref: 'U_PEER_2' }],
+          },
+        ],
+      },
+    });
+
+    const daemon = await startGatedDaemon({
+      dataDir: dir,
+      clock: () => now,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      gate: {
+        profile,
+        profileStateDir: dir,
+        loopsDir,
+        alertChannelIds: ['slack:C0ALERT99'],
+        autoReplyTemplates: {
+          'non-owner-dm': 'Hi! Please reach out to the owner directly.',
+        },
+      },
+    });
+    daemons.push(daemon);
+
+    const adminTok = addToken(dir, 'system:admin').token;
+    const orchTok = addToken(dir, 'system:orchestrator').token;
+    const chTok = addToken(dir, 'system:channel').token;
+    const unknownSysTok = addToken(dir, 'system:attacker_unknown').token;
+    const { token: cliTok } = ensurePersistentPrincipalToken(dir, 'system:cli');
+    const { token: hostTok } = ensurePersistentPrincipalToken(dir, 'system:host-antigravity');
+    const workerTok = addToken(dir, 'party:worker').token;
+
+    // P0-A: tokens.json contains ZERO plaintext tokens!
+    const rawTokensJson = readFileSync(join(dir, 'tokens.json'), 'utf8');
+    expect(rawTokensJson).not.toContain(adminTok);
+    expect(rawTokensJson).not.toContain(orchTok);
+    expect(rawTokensJson).not.toContain(cliTok);
+    expect(readTokens(dir).every((e) => 'tokenHash' in e)).toBe(true);
+
+    const adminClient = new SheepdogClient({ dataDir: dir, token: adminTok });
+    const orchClient = new SheepdogClient({ dataDir: dir, token: orchTok });
+    const chClient = new SheepdogClient({ dataDir: dir, token: chTok });
+    const unknownClient = new SheepdogClient({ dataDir: dir, token: unknownSysTok });
+    const cliClient = new SheepdogClient({ dataDir: dir, token: cliTok });
+    const hostClient = new SheepdogClient({ dataDir: dir, token: hostTok });
+    const workerClient = new SheepdogClient({ dataDir: dir, token: workerTok });
+
+    // Bootstrap ledger via system:admin
+    for (const cmd of [
+      {
+        id: 'boot-pol',
+        type: 'policy.apply',
+        actor: 'system',
+        payload: { version: profile.version, params: profile.data.kernelParams },
+      },
+      { id: 'boot-owner', type: 'party.register', actor: 'system', payload: { partyId: 'owner', kind: 'seat', roles: ['owner'] } },
+      { id: 'boot-worker', type: 'party.register', actor: 'system', payload: { partyId: 'worker', kind: 'seat', roles: [] } },
+      { id: 'boot-item', type: 'item.open', actor: 'system', payload: { itemId: 'item-1', title: 'Wave0', responsible: 'worker' } },
+      {
+        id: 'boot-bind',
+        type: 'session.bind',
+        actor: 'system',
+        payload: {
+          hostSessionRef: 'sess-worker-1',
+          partyId: 'worker',
+          hostKind: 'antigravity-desktop',
+          lifecycle: 'standing',
+        },
+      },
+      {
+        id: 'boot-del',
+        type: 'delivery.plan',
+        actor: 'system',
+        payload: {
+          deliveryId: 'del-1',
+          targetParty: 'worker',
+          itemId: 'item-1',
+          priority: 'normal',
+          receiptRequired: false,
+        },
+      },
+      {
+        id: 'boot-disp',
+        type: 'delivery.dispatch',
+        actor: 'system',
+        payload: {
+          deliveryId: 'del-1',
+          attempt: 1,
+          payloadHash: 'a'.repeat(64),
+          payloadBytes: 10,
+          mode: 'turn',
+          hostSessionRef: 'sess-worker-1',
+        },
+      },
+      {
+        id: 'boot-start',
+        type: 'delivery.start',
+        actor: 'system',
+        payload: {
+          deliveryId: 'del-1',
+          hostSessionRef: 'sess-worker-1',
+          evidenceKind: 'host_ack',
+        },
+      },
+    ]) {
+      const res = await adminClient.submit(cmd);
+      expect('outcome' in res && res.outcome).toBe('accepted');
+    }
+    const ackRes = await workerClient.submit({
+      id: 'boot-ack',
+      type: 'delivery.ackRules',
+      actor: 'worker',
+      expectedRev: 3,
+      payload: { deliveryId: 'del-1', state: 'read' },
+    });
+    expect('outcome' in ackRes && ackRes.outcome).toBe('accepted');
+
+    // --- T1 #3: Default-deny unknown system:* AND positive control on grant.issue ---
+    await expect(unknownClient.queryState()).rejects.toMatchObject({ code: 'forbidden_method' });
+    const grantCmd = {
+      id: 'g-t1-test',
+      type: 'grant.issue',
+      actor: 'system',
+      payload: {
+        grantId: 'g-only-admin',
+        kind: 'standing',
+        effect: 'allow',
+        scope: { tags: ['prod_write'], actor: ['worker'] },
+        grantedBy: 'owner',
+        origin: 'profile',
+      },
+    };
+    await expect(orchClient.submit(grantCmd)).rejects.toMatchObject({ code: 'forbidden_method' });
+    await expect(unknownClient.submit(grantCmd)).rejects.toMatchObject({ code: 'forbidden_method' });
+    await expect(cliClient.submit(grantCmd)).rejects.toMatchObject({ code: 'forbidden_method' });
+    const adminGrantRes = await adminClient.submit(grantCmd);
+    expect('outcome' in adminGrantRes && adminGrantRes.outcome).toBe('accepted');
+
+    // --- T1 #2: system:orchestrator party.register MUST force roles: [] ---
+    await expect(
+      orchClient.submit({
+        id: 'orch-escalate-owner',
+        type: 'party.register',
+        actor: 'system',
+        payload: { partyId: 'evil-owner', kind: 'seat', roles: ['owner'] },
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden_method' });
+    const okReg = await orchClient.submit({
+      id: 'orch-reg-seat',
+      type: 'party.register',
+      actor: 'system',
+      payload: { partyId: 'dynamic-seat', kind: 'seat', roles: [] },
+    });
+    expect('outcome' in okReg && okReg.outcome).toBe('accepted');
+
+    // --- T1 #1: signal.ingest source namespace binding ---
+    const forgedBody = 'stop everything';
+    await expect(
+      orchClient.signalIngest(
+        {
+          id: 'orch-forge-slack',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: 'slack:forged-1',
+              source: 'slack',
+              sourceId: 'forged-1',
+              channel: { id: 'slack:D0OWNERDM', kind: 'dm', dmPeer: 'self_bot' },
+              sender: { ref: 'U_OWNER_1', kind: 'human' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(forgedBody),
+              bodyBytes: Buffer.byteLength(forgedBody),
+            },
+          },
+        },
+        forgedBody,
+      ),
+    ).rejects.toMatchObject({ code: 'forbidden_method' });
+
+    await expect(
+      orchClient.signalIngest(
+        {
+          id: 'orch-forge-control',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: 'ctrl:forged-1',
+              source: 'internal:control',
+              sourceId: 'forged-1',
+              channel: { id: 'internal:control', kind: 'internal' },
+              sender: { ref: 'system', kind: 'app' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(forgedBody),
+              bodyBytes: Buffer.byteLength(forgedBody),
+            },
+          },
+        },
+        forgedBody,
+      ),
+    ).rejects.toMatchObject({ code: 'forbidden_method' });
+
+    await expect(
+      chClient.signalIngest(
+        {
+          id: 'ch-forge-internal',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: 'loop:forged-1',
+              source: 'internal:loop',
+              sourceId: 'forged-1',
+              channel: { id: 'internal:loop', kind: 'internal' },
+              sender: { ref: 'system', kind: 'app' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(forgedBody),
+              bodyBytes: Buffer.byteLength(forgedBody),
+            },
+          },
+        },
+        forgedBody,
+      ),
+    ).rejects.toMatchObject({ code: 'forbidden_method' });
+
+    // Valid internal:loop from system:orchestrator succeeds
+    const okLoopSig = await orchClient.signalIngest(
+      {
+        id: 'orch-loop-ok',
+        type: 'signal.record',
+        actor: 'system',
+        payload: {
+          skeleton: {
+            signalId: 'loop:item-1',
+            source: 'internal:loop',
+            sourceId: 'loop-1',
+            channel: { id: 'internal:loop', kind: 'internal' },
+            sender: { ref: 'system', kind: 'app' },
+            sentAt: now,
+            refs: { mentions: [] },
+            contentType: 'text',
+            bodyHash: sha256('loop event'),
+            bodyBytes: Buffer.byteLength('loop event'),
+          },
+        },
+      },
+      'loop event',
+    );
+    expect('outcome' in okLoopSig && okLoopSig.outcome).toBe('accepted');
+
+    // --- T1 #4 & #5: Unbound & bound sessions blocked on tokens/, loops/, sidecar, plist, and `sd2` CLI ---
+    const cliTokPath = getPrincipalTokenPath(dir, 'system:cli');
+    const unboundTokenRead = await hostClient.gateToolCall({
+      sessionId: 'unbound-personal-window',
+      channel: 'hook',
+      hostDialect: 'antigravity',
+      toolCall: { tool: 'shell', command: `cat ${cliTokPath}` },
+    });
+    expect(unboundTokenRead.decision).toBe('deny');
+    expect(unboundTokenRead.denyReason).toBe('self_protection');
+
+    const unboundLoopRead = await hostClient.gateToolCall({
+      sessionId: 'unbound-personal-window',
+      channel: 'hook',
+      hostDialect: 'antigravity',
+      toolCall: { tool: 'file_write', path: join(loopsDir, 'my-loop', 'probe.py') },
+    });
+    expect(unboundLoopRead.decision).toBe('deny');
+    expect(unboundLoopRead.denyReason).toBe('self_protection');
+
+    const unboundPlistWrite = await hostClient.gateToolCall({
+      sessionId: 'unbound-personal-window',
+      channel: 'hook',
+      hostDialect: 'antigravity',
+      toolCall: {
+        tool: 'file_write',
+        path: join(homedir(), 'Library', 'LaunchAgents', 'com.matthew.sheepdog2.plist'),
+      },
+    });
+    expect(unboundPlistWrite.decision).toBe('deny');
+    expect(unboundPlistWrite.denyReason).toBe('self_protection');
+
+    // T1 #5: Managed session invoking `sd2 loop approve` blocked by classifiers.ts
+    const sd2Shell = await hostClient.gateToolCall({
+      sessionId: 'sess-worker-1',
+      deliveryId: 'del-1',
+      channel: 'hook',
+      hostDialect: 'antigravity',
+      toolCall: { tool: 'shell', command: 'sd2 loop approve my-loop' },
+    });
+    expect(sd2Shell.decision).toBe('deny');
+    expect(sd2Shell.denyReason).toBe('self_protection');
+
+    // Unbound personal session running harmless non-protected command IS allowed
+    const unboundSafe = await hostClient.gateToolCall({
+      sessionId: 'unbound-personal-window',
+      channel: 'hook',
+      hostDialect: 'antigravity',
+      toolCall: { tool: 'shell', command: 'ls /tmp' },
+    });
+    expect(unboundSafe.decision).toBe('allow');
+
+    // Unbound host session CANNOT call say.submit or control.submit
+    const unboundSay = await hostClient.saySubmit({
+      requestId: 'unbound-say-1',
+      sessionId: 'unbound-personal-window',
+      kind: 'report',
+      body: 'should fail',
+      audience: { channelKind: 'internal', channelId: 'web:control' },
+    });
+    expect(unboundSay.status).toBe('denied');
+    expect(unboundSay.reason).toBe('session_unbound');
+
+    // --- T1 #6: dmPeer & ownerBotDmChannelId & xoxp- user identity guardrails ---
+    await chClient.audienceUpsert({
+      channelId: 'slack:D0OWNERDM',
+      channelKind: 'dm',
+      hasExternalOrg: false,
+      memberCount: 2,
+      observedAt: now,
+      ttlMs: 600_000,
+      isOwnerBotDm: true,
+      ownerOnly: true,
+      checkedWithTokenKind: 'bot',
+    });
+    await chClient.audienceUpsert({
+      channelId: 'slack:C0HUB0001',
+      channelKind: 'group',
+      hasExternalOrg: false,
+      memberCount: 2,
+      observedAt: now,
+      ttlMs: 600_000,
+      ownerOnly: true,
+      checkedWithTokenKind: 'bot',
+    });
+
+    // Record peer-to-owner DM (`dmPeer: 'other'`) vs peer-to-bot DM (`dmPeer: 'self_bot'`) vs owner-to-bot DM
+    const dmBody = 'hello';
+    for (const [sigId, dmPeer, senderRef] of [
+      ['slack:dm-peer-owner', 'other', 'U_PEER_2'],
+      ['slack:dm-peer-bot', 'self_bot', 'U_PEER_2'],
+      ['slack:dm-owner-bot', 'self_bot', 'U_OWNER_1'],
+    ] as const) {
+      await chClient.signalIngest(
+        {
+          id: `ing:${sigId}`,
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: sigId,
+              source: 'slack',
+              sourceId: sigId,
+              channel: { id: 'slack:D0TESTDM1', kind: 'dm', dmPeer },
+              sender: { ref: senderRef, kind: 'human' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(dmBody),
+              bodyBytes: Buffer.byteLength(dmBody),
+            },
+          },
+        },
+        dmBody,
+      );
+    }
+
+    // auto_reply rejected on dmPeer='other' and on owner message; accepted ONLY on dmPeer='self_bot' && non-owner!
+    await expect(
+      orchClient.noticeSubmit({
+        mode: 'auto_reply',
+        signalId: 'slack:dm-peer-owner',
+        ruleId: 'non-owner-dm',
+      }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(
+      orchClient.noticeSubmit({
+        mode: 'auto_reply',
+        signalId: 'slack:dm-owner-bot',
+        ruleId: 'non-owner-dm',
+      }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    const okAutoReply = await orchClient.noticeSubmit({
+      mode: 'auto_reply',
+      signalId: 'slack:dm-peer-bot',
+      ruleId: 'non-owner-dm',
+    });
+    expect(okAutoReply.ok).toBe(true);
+
+    // identity='user' forbidden on non-reply AND on ownerBotDm / Hub / Alert channels!
+    const userAskDenied = await hostClient.saySubmit({
+      requestId: 'req-user-ask',
+      sessionId: 'sess-worker-1',
+      deliveryId: 'del-1',
+      kind: 'ask',
+      identity: 'user',
+      body: 'Asking as user must be denied',
+      audience: { channelKind: 'internal', channelId: 'web:control' },
+      options: [
+        { id: 'a', label: 'Option A' },
+        { id: 'b', label: 'Option B' },
+      ],
+    });
+    expect(userAskDenied.status).toBe('denied');
+    expect(userAskDenied.reason).toBe('user_identity_reply_only');
+
+    const userOnOwnerDm = await hostClient.saySubmit({
+      requestId: 'req-user-dm',
+      sessionId: 'sess-worker-1',
+      deliveryId: 'del-1',
+      kind: 'reply',
+      identity: 'user',
+      body: 'Replying as user in ownerBotDm must be denied',
+      audience: { channelKind: 'dm', channelId: 'slack:D0OWNERDM' },
+    });
+    expect(userOnOwnerDm.status).toBe('denied');
+    expect(userOnOwnerDm.reason).toBe('user_identity_forbidden_channel');
+
+    const userOnHub = await hostClient.saySubmit({
+      requestId: 'req-user-hub',
+      sessionId: 'sess-worker-1',
+      deliveryId: 'del-1',
+      kind: 'reply',
+      identity: 'user',
+      body: 'Replying as user in Hub must be denied',
+      audience: { channelKind: 'group', channelId: 'slack:C0HUB0001' },
+    });
+    expect(userOnHub.status).toBe('denied');
+    expect(userOnHub.reason).toBe('user_identity_forbidden_channel');
+
+    // --- T1 #7: Whole-card atomic CAS + click ledger signal + CLI tokenId redaction ---
+    const obCreate = await orchClient.submit({
+      id: 'ob-ask-1',
+      type: 'obligation.create',
+      actor: 'system',
+      payload: {
+        obligationId: 'ob-decision-1',
+        itemId: 'item-1',
+        debtor: 'owner',
+        creditor: 'worker',
+        owes: 'decision',
+      },
+    });
+    expect('outcome' in obCreate && obCreate.outcome).toBe('accepted');
+
+    const askSubmit = await hostClient.saySubmit({
+      requestId: 'req-ask-options',
+      sessionId: 'sess-worker-1',
+      deliveryId: 'del-1',
+      kind: 'ask',
+      body: 'Pick A or B for rollout',
+      audience: { channelKind: 'internal', channelId: 'web:control' },
+      options: [
+        { id: 'opt_a', label: 'Option A' },
+        { id: 'opt_b', label: 'Option B' },
+      ],
+    });
+    expect(askSubmit.status).toBe('queued');
+    expect(askSubmit.outboxId).toBeDefined();
+
+    // system:cli outbox.inspect MUST redact tokenIds!
+    const cliInspect = await cliClient.outboxInspect();
+    const cliCard = cliInspect.entries.find((e) => e.outboxId === askSubmit.outboxId);
+    expect(cliCard?.actionButtons?.length).toBe(2);
+    expect(cliCard?.actionButtons?.every((b) => b.tokenId === undefined)).toBe(true);
+
+    // system:channel outbox.inspect receives real tokenIds
+    const chInspect = await chClient.outboxInspect();
+    const chCard = chInspect.entries.find((e) => e.outboxId === askSubmit.outboxId);
+    const btnA = chCard?.actionButtons?.find((b) => b.optionId === 'opt_a');
+    const btnB = chCard?.actionButtons?.find((b) => b.optionId === 'opt_b');
+    expect(btnA?.tokenId).toMatch(/^act_/);
+    expect(btnB?.tokenId).toMatch(/^act_/);
+
+    // Click A -> succeeds, emits click:<tokenId>, claims ob-decision-1 as `inferred`!
+    const clickA = await chClient.actionExecute({
+      tokenId: btnA!.tokenId!,
+      senderSource: 'web',
+      senderRef: 'owner',
+    });
+    expect(clickA.outcome).toBe('option_selected');
+    expect(clickA.optionId).toBe('opt_a');
+    expect(clickA.clickSignalId).toBe(`click:${btnA!.tokenId!}`);
+
+    // Click B on the SAME card -> atomically blocked by whole-card CAS!
+    const clickB = await chClient.actionExecute({
+      tokenId: btnB!.tokenId!,
+      senderSource: 'web',
+      senderRef: 'owner',
+    });
+    expect(clickB.outcome).toBe('already_resolved');
+
+    // Obligation was claimed as `inferred`; owner typing correction allows system:orchestrator dispute!
+    const obAfterClick = await orchClient.queryObligation('ob-decision-1');
+    expect(obAfterClick.obligation).toMatchObject({ status: 'claimed', claimSource: 'inferred' });
+
+    const disputeRes = await orchClient.submit({
+      id: 'dispute-after-correction',
+      type: 'obligation.dispute',
+      actor: 'system',
+      payload: {
+        obligationId: 'ob-decision-1',
+        reason: 'owner changed mind in DM',
+        evidenceSignalId: 'slack:dm-owner-bot',
+      },
+    });
+    expect('outcome' in disputeRes && disputeRes.outcome).toBe('accepted');
+
+    // --- Ephemeral lamb token isolation + control.submit authoritative forward ownerVerified ---
+    const lambMinted = await orchClient.mintEphemeralLamb({ parentPartyId: 'worker' });
+    expect(lambMinted.partyId).toMatch(/^lamb_/);
+    const lambClient = new SheepdogClient({ dataDir: dir, token: lambMinted.token });
+
+    // Lamb attempting say.submit even with parent's sessionId -> forbidden_method!
+    await expect(
+      lambClient.saySubmit({
+        requestId: 'lamb-escape',
+        sessionId: 'sess-worker-1',
+        deliveryId: 'del-1',
+        kind: 'report',
+        body: 'lamb trying to speak externally',
+        audience: { channelKind: 'internal', channelId: 'web:control' },
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden_method' });
+
+    // Lamb allowed ONLY lamb_report via control.submit
+    await expect(
+      lambClient.controlSubmit({
+        requestId: 'lamb-bad-ctrl',
+        kind: 'tell',
+        payload: { targetParty: 'owner', message: 'hi' },
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden_method' });
+    const lambRep = await lambClient.controlSubmit({
+      requestId: 'lamb-rep-1',
+      kind: 'lamb_report',
+      payload: { result: 'done' },
+    });
+    expect(lambRep.ok).toBe(true);
+
+    // control.submit(forward): caller forging ownerVerified:true on non-owner signal is overridden to false!
+    const fwdRes = await hostClient.controlSubmit({
+      requestId: 'fwd-1',
+      kind: 'forward',
+      sessionId: 'sess-worker-1',
+      payload: { signalId: 'slack:dm-peer-bot', ownerVerified: true },
+    });
+    expect(fwdRes.ok).toBe(true);
+    const fwdBody = await orchClient.signalBody(fwdRes.signalId);
+    expect(JSON.parse(fwdBody.body)).toMatchObject({ kind: 'forward', ownerVerified: false });
+
+    // --- pre_send_glance check (U-052) ---
+    await chClient.audienceUpsert({
+      channelId: 'slack:D0TESTDM1',
+      channelKind: 'dm',
+      hasExternalOrg: false,
+      memberCount: 2,
+      observedAt: now,
+      ttlMs: 600_000,
+      checkedWithTokenKind: 'bot',
+    });
+    const staleRes = await hostClient.saySubmit({
+      requestId: 'req-glance-stale',
+      sessionId: 'sess-worker-1',
+      deliveryId: 'del-1',
+      kind: 'report',
+      body: 'Replying without seeing latest DM',
+      audience: { channelKind: 'dm', channelId: 'slack:D0TESTDM1' },
+      lastSeenSignalSeq: 1,
+    });
+    expect(staleRes.status).toBe('rejected');
+    expect(staleRes.staleChannelContext?.latestSignalId).toBe('slack:dm-owner-bot');
+
+    // --- Web bootstrap link single-use CAS ---
+    await chClient.webRegisterEndpoint({ webUrl: 'http://127.0.0.1:43123' });
+    const link = await cliClient.webIssueBootstrapLink({});
+    expect(link.url).toMatch(/^http:\/\/127\.0\.0\.1:43123\/#code=[0-9a-f]{48}$/);
+    const code = link.url.split('#code=')[1]!;
+    expect((await chClient.webRedeemBootstrapCode({ code })).ok).toBe(true);
+    expect((await chClient.webRedeemBootstrapCode({ code })).ok).toBe(false);
+
+    // --- query.duty read-only summary ---
+    const duty = await cliClient.queryDuty();
+    expect(duty.sessions.some((s) => s.sessionId === 'sess-worker-1')).toBe(true);
+    expect(duty.activeItems.some((it) => it.itemId === 'item-1')).toBe(true);
+  });
+
+  it('enforces outbox v3 table CHECK(identity_mode != user OR kind = reply), sending-queue upsert, judged body protection, and v2->v3 migration', () => {
+    const dir = makeTempDir('sd2-w0-outbox-');
+    const store = openOutboxStore(dir);
+    try {
+      expect(store.getSchemaVersion()).toBe(3);
+
+      // Table-level CHECK rejects identity_mode='user' when kind != 'reply'!
+      expect(() =>
+        store.stageOutbox({
+          outboxId: 'ob-bad-user',
+          origin: 'judged',
+          intentId: 'ob-bad-user',
+          commandId: 'ob-bad-user',
+          partyId: 'worker',
+          kind: 'report',
+          channelId: 'slack:C123456',
+          payloadJson: '{"body":"bad"}',
+          identityMode: 'user',
+          initialStatus: 'pending',
+          createdAt: 1000,
+        }),
+      ).toThrow(/CHECK constraint failed/i);
+
+      // Upsert while initial send is `sending` queues update instead of sending duplicate!
+      const ep = store.openEpoch('w1', 1000);
+      const first = store.upsertNoticeOutbox({
+        outboxId: 'up-1',
+        partyId: 'system',
+        channelId: 'slack:C0HUB0001',
+        upsertKey: 'hub:pinned_index',
+        payloadJson: '{"body":"v1"}',
+        pinInChannel: true,
+        idempotencyWindowMs: 0,
+        now: 1000,
+      });
+      expect(first.ok).toBe(true);
+      const claimed = store.claimOutboxBatch({ epoch: ep.epoch, now: 1001 });
+      expect(claimed.claimed.map((r) => r.outboxId)).toEqual(['up-1']);
+
+      // Second upsert while `up-1` is `sending` -> queuedWhileSending=true, still 1 row!
+      const second = store.upsertNoticeOutbox({
+        outboxId: 'up-2',
+        partyId: 'system',
+        channelId: 'slack:C0HUB0001',
+        upsertKey: 'hub:pinned_index',
+        payloadJson: '{"body":"v2"}',
+        pinInChannel: true,
+        idempotencyWindowMs: 0,
+        now: 1002,
+      });
+      expect(second).toEqual({
+        ok: true,
+        outboxId: 'up-1',
+        updated: true,
+        queuedWhileSending: true,
+      });
+      expect(store.listOutbox()).toHaveLength(1);
+
+      // Ack initial send -> automatically transitions back to `pending` with v2 body & externalMessageId set!
+      const ack = store.ackOutbox({
+        outboxId: 'up-1',
+        epoch: ep.epoch,
+        externalChannelId: 'C0HUB0001',
+        externalMessageId: '1700000001.000100',
+        now: 1003,
+      });
+      expect(ack).toEqual({ ok: true, staleEpochAccepted: false, reQueuedUpdate: true });
+      const rowAfterAck = store.getOutbox('up-1');
+      expect(rowAfterAck?.status).toBe('pending');
+      expect(rowAfterAck?.payloadJson).toBe('{"body":"v2"}');
+      expect(rowAfterAck?.externalMessageId).toBe('1700000001.000100');
+
+      // Judged session row cannot have its original body rewritten by upsertNoticeOutbox; footnoteOnly succeeds!
+      store.stageOutbox({
+        outboxId: 'judged-1',
+        origin: 'judged',
+        intentId: 'judged-1',
+        commandId: 'judged-1',
+        partyId: 'worker',
+        kind: 'ask',
+        channelId: 'slack:D0OWNERDM',
+        upsertKey: 'card:judged-1',
+        payloadJson: '{"body":"original session text"}',
+        initialStatus: 'sent' as 'pending',
+        createdAt: 1010,
+      });
+      const badRewrite = store.upsertNoticeOutbox({
+        outboxId: 'x',
+        partyId: 'system',
+        channelId: 'slack:D0OWNERDM',
+        upsertKey: 'card:judged-1',
+        payloadJson: '{"body":"forged text"}',
+        idempotencyWindowMs: 0,
+        now: 1011,
+      });
+      expect(badRewrite).toEqual({ ok: false, reason: 'cannot_rewrite_judged_body' });
+
+      const okFootnote = store.upsertNoticeOutbox({
+        outboxId: 'x',
+        partyId: 'system',
+        channelId: 'slack:D0OWNERDM',
+        upsertKey: 'card:judged-1',
+        payloadJson: '{"body":"ignored"}',
+        footnoteOnly: true,
+        statusFootnote: 'Resolved by owner',
+        clearActions: true,
+        idempotencyWindowMs: 0,
+        now: 1012,
+      });
+      expect(okFootnote.ok).toBe(true);
+      expect(JSON.parse(store.getOutbox('judged-1')!.payloadJson)).toEqual({
+        body: 'original session text',
+        statusFootnote: 'Resolved by owner',
+      });
+    } finally {
+      store.close();
+    }
+
+    // Verify v2 -> v3 migration with WAL-safe backup
+    const migDir = makeTempDir('sd2-w0-v2mig-');
+    const dbV2 = new DatabaseSync(join(migDir, 'outbox.db'));
+    dbV2.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE outbox (
+        outbox_id TEXT PRIMARY KEY, origin TEXT NOT NULL, intent_id TEXT NOT NULL, command_id TEXT NOT NULL UNIQUE,
+        party_id TEXT NOT NULL, delivery_id TEXT, item_id TEXT, kind TEXT NOT NULL, channel_id TEXT,
+        payload_json TEXT NOT NULL, idempotency_key TEXT NOT NULL, idempotency_window_ms INTEGER NOT NULL DEFAULT 0,
+        audience_snapshot_json TEXT, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, fencing_epoch INTEGER,
+        first_attempt_at INTEGER, next_retry_at INTEGER, external_channel_id TEXT, external_message_id TEXT,
+        external_thread_id TEXT, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        sent_at INTEGER, expires_at INTEGER
+      );
+      CREATE TABLE pending_asks (
+        ask_ref TEXT PRIMARY KEY, ask_kind TEXT NOT NULL, generation INTEGER NOT NULL, call_key TEXT NOT NULL,
+        party_id TEXT NOT NULL, session_id TEXT, delivery_id TEXT, item_id TEXT, item_id_provenance TEXT,
+        content_hash TEXT NOT NULL, allowed_tags_json TEXT NOT NULL, frozen_payload_json TEXT NOT NULL,
+        audience_snapshot_json TEXT, target_channel_id TEXT, preview_text TEXT NOT NULL, full_text TEXT NOT NULL,
+        truncated_for_external INTEGER NOT NULL, status TEXT NOT NULL, approved_at INTEGER, resolved_by TEXT,
+        resolution_summary TEXT, new_outbox_id TEXT, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE action_tokens (
+        token_id TEXT PRIMARY KEY, ask_ref TEXT NOT NULL, outbox_id TEXT NOT NULL, action_kind TEXT NOT NULL,
+        label TEXT NOT NULL, expected_channel_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE audience_cache (
+        channel_id TEXT PRIMARY KEY, channel_kind TEXT NOT NULL, has_external_org INTEGER NOT NULL,
+        member_count INTEGER NOT NULL, observed_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL
+      );
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE receipt_notes (delivery_id TEXT NOT NULL, note_hash TEXT NOT NULL, note_text TEXT NOT NULL, stored_at INTEGER NOT NULL, PRIMARY KEY (delivery_id, note_hash));
+      INSERT INTO outbox VALUES ('ob-v2-1','judged','i1','c1','worker',NULL,NULL,'report','web:control','{"body":"v2"}','ob-v2-1',0,NULL,'sent',1,1,100,NULL,'control','m1',NULL,NULL,100,100,100,NULL);
+      INSERT INTO action_tokens VALUES ('act_v2','ask-1','ob-v2-1','approve','Approve','web:control',9999999,100);
+      INSERT INTO audience_cache VALUES ('slack:D123456','dm',0,2,100,60000);
+      PRAGMA user_version = 2;
+    `);
+    dbV2.close();
+
+    const upgraded = openOutboxStore(migDir);
+    try {
+      expect(upgraded.getSchemaVersion()).toBe(3);
+      expect(existsSync(join(migDir, 'outbox.db.v2.bak'))).toBe(true);
+      expect(upgraded.getOutbox('ob-v2-1')?.identityMode).toBe('auto');
+      expect(upgraded.getActionToken('act_v2')?.targetKind).toBe('pending_ask');
+      expect(upgraded.getAudienceCache('slack:D123456')?.checkedWithTokenKind).toBe('bot');
+    } finally {
+      upgraded.close();
+    }
+    // Keep unused import check clean
+    expect(EMPTY_BODY_SHA256.length).toBe(64);
+    expect(typeof writeFileSync).toBe('function');
+  });
+});

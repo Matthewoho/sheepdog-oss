@@ -1,12 +1,15 @@
 import {
   listDeliveries,
   listItems,
+  listSessions,
   type Delivery,
   type DeliveryId,
   type DeliveryStatus,
   type Event,
+  type HostKind,
   type ItemId,
   type PartyId,
+  type SessionLifecycle,
   type SessionRole,
   type State,
 } from '@sheepdog/kernel';
@@ -27,9 +30,14 @@ export interface IndexedDeliveryEntry {
 export interface SessionBindingEntry {
   readonly hostSessionRef: string;
   readonly ownerParty: PartyId;
+  readonly hostKind?: HostKind;
+  readonly lifecycle?: SessionLifecycle;
+  readonly closed?: boolean;
+  readonly model?: string;
+  readonly reminder?: string;
   readonly activeDeliveryId?: DeliveryId;
   readonly activeTurnRef?: string;
-  readonly latestDeliveryId: DeliveryId;
+  readonly latestDeliveryId?: DeliveryId;
   readonly latestItemId?: ItemId;
   readonly latestRulesAckDeliveryId?: DeliveryId;
   readonly latestRulesAckVersion?: string;
@@ -83,6 +91,11 @@ function upsertSessionForDelivery(
   sessions.set(sessionRef, {
     hostSessionRef: sessionRef,
     ownerParty: prev?.ownerParty ?? entry.targetParty,
+    ...(prev?.hostKind !== undefined ? { hostKind: prev.hostKind } : {}),
+    ...(prev?.lifecycle !== undefined ? { lifecycle: prev.lifecycle } : {}),
+    ...(prev?.closed !== undefined ? { closed: prev.closed } : {}),
+    ...(prev?.model !== undefined ? { model: prev.model } : {}),
+    ...(prev?.reminder !== undefined ? { reminder: prev.reminder } : {}),
     ...(nextActiveDeliveryId !== undefined ? { activeDeliveryId: nextActiveDeliveryId } : {}),
     ...(nextActiveTurnRef !== undefined ? { activeTurnRef: nextActiveTurnRef } : {}),
     latestDeliveryId: entry.deliveryId,
@@ -289,6 +302,39 @@ export function evolveSessionIndex(index: SessionIndex, event: Event): SessionIn
       return { ...index, byDelivery, bySession };
     }
 
+    case 'session.bound': {
+      const p = event.payload;
+      const bySession = new Map(index.bySession);
+      const prev = bySession.get(p.hostSessionRef);
+      bySession.set(p.hostSessionRef, {
+        ...(prev !== undefined ? prev : {}),
+        hostSessionRef: p.hostSessionRef,
+        ownerParty: prev?.ownerParty ?? p.partyId,
+        hostKind: p.hostKind,
+        lifecycle: p.lifecycle,
+        closed: false,
+        ...(p.model !== undefined ? { model: p.model } : {}),
+        ...(p.reminder !== undefined ? { reminder: p.reminder } : {}),
+        updatedAt: event.at,
+      });
+      return { ...index, bySession };
+    }
+
+    case 'session.closed': {
+      const p = event.payload;
+      const prev = index.bySession.get(p.hostSessionRef);
+      if (prev === undefined) {
+        return index;
+      }
+      const bySession = new Map(index.bySession);
+      bySession.set(p.hostSessionRef, {
+        ...prev,
+        closed: true,
+        updatedAt: event.at,
+      });
+      return { ...index, bySession };
+    }
+
     default:
       return index;
   }
@@ -326,6 +372,19 @@ export function rebuildSessionIndexFromState(state: State): SessionIndex {
 
   const byDelivery = new Map<DeliveryId, IndexedDeliveryEntry>();
   const bySession = new Map<string, SessionBindingEntry>();
+
+  for (const s of listSessions(state)) {
+    bySession.set(s.hostSessionRef, {
+      hostSessionRef: s.hostSessionRef,
+      ownerParty: s.partyId,
+      hostKind: s.hostKind,
+      lifecycle: s.lifecycle,
+      closed: s.status === 'closed',
+      ...(s.model !== undefined ? { model: s.model } : {}),
+      ...(s.reminder !== undefined ? { reminder: s.reminder } : {}),
+      updatedAt: s.closedAt ?? s.boundAt,
+    });
+  }
 
   for (const d of deliveries) {
     const entry: IndexedDeliveryEntry = {
@@ -379,7 +438,9 @@ export function resolveCallerSessionContext(
       const boundDelivery =
         validDeliveryById !== undefined && validDeliveryById.hostSessionRef === sessionId
           ? validDeliveryById
-          : index.byDelivery.get(activeId);
+          : activeId !== undefined
+            ? index.byDelivery.get(activeId)
+            : undefined;
       const itemId = boundDelivery?.itemId ?? bound.latestItemId;
       const stopped =
         (itemId !== undefined && index.stoppedItems.has(itemId)) ||

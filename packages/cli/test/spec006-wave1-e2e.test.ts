@@ -76,17 +76,19 @@ describe('Spec 006 Wave 1 End-to-End (C1-C6)', () => {
     const initRes = await runInit({ configDir, dataDir });
     expect(initRes.ok).toBe(true);
     expect(initRes.ledgerVerified).toBe(true);
-    expect(initRes.principals).toContain('system:channel');
-    expect(initRes.principals).toContain('system:admin');
+    expect(initRes.principals).toContain('system:cli');
+    expect(initRes.principals).toContain('system:host-antigravity');
+    expect(initRes.principals).not.toContain('system:admin');
+    expect(initRes.principals).not.toContain('party:owner');
+    // Zero plaintext tokens stored in tokens.json (Spec 007 P0-A)
+    expect(readTokens(dataDir).every((entry) => 'tokenHash' in entry)).toBe(true);
 
     const docRes = await runDoctor({ configDir, dataDir });
     expect(docRes.ok).toBe(true);
 
-    // Boot 2-process supervised runtime in --shadow mode
-    const channelToken = readTokens(dataDir).find((t) => t.principal === 'system:channel')?.token ?? '';
+    // Boot 2-process supervised runtime in --shadow mode (ephemeral rotated system:channel token!)
     const rt = await startSupervisedRuntime({
       dataDir,
-      channelToken,
       ownerPartyId: 'owner',
       shadowMode: true,
       webEnabled: true,
@@ -148,7 +150,7 @@ describe('Spec 006 Wave 1 End-to-End (C1-C6)', () => {
     const upgraded = openOutboxStore(migDir);
     try {
       expect(upgraded.migratedFromLegacy).toBe(true);
-      expect(upgraded.getSchemaVersion()).toBe(2);
+      expect(upgraded.getSchemaVersion()).toBe(3);
       expect(existsSync(join(migDir, 'outbox.db.v1.bak'))).toBe(true);
       expect(upgraded.getOutbox('ob-legacy-1')?.status).toBe('quarantined_legacy');
       const ep = upgraded.openEpoch('w1', 2000);

@@ -655,4 +655,77 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    files: ['packages/process-utils/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['@sheepdog/*', 'ws'],
+              message: '@sheepdog/process-utils is a leaf utility package and must not depend on @sheepdog/* or ws.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/loops/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '@sheepdog/kernel*',
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/client*',
+                '@sheepdog/gate*',
+                '@sheepdog/hooks*',
+                '@sheepdog/mcp*',
+                '@sheepdog/host-*',
+                '@sheepdog/channel*',
+                '@sheepdog/delivery*',
+                '@sheepdog/triage*',
+                '@sheepdog/policy*',
+                '@sheepdog/profile*',
+                '@sheepdog/orchestrator*',
+                '@sheepdog/cli*',
+                'ws',
+              ],
+              message: '@sheepdog/loops must remain domain-agnostic and only depend on @sheepdog/process-utils, zod, and node:* built-ins.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ['packages/orchestrator/src/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: [
+                '@sheepdog/store*',
+                '@sheepdog/daemon*',
+                '@sheepdog/gate*',
+                '@sheepdog/channel-*',
+                '@sheepdog/cli',
+                '@sheepdog/cli/*',
+                'ws',
+              ],
+              message: '@sheepdog/orchestrator must talk to sd2d via @sheepdog/client IPC and never import store, daemon, gate, channel plugins, cli, or ws.',
+            },
+          ],
+        },
+      ],
+    },
+  },
 );

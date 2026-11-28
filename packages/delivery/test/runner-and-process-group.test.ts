@@ -165,7 +165,7 @@ describe('@sheepdog/delivery/runner process-group isolation & DeliveryRunner rec
 
   it('enforces writer_busy (M13 / P1-5), unavailable, timeout_ambiguous verify, hook_untrusted quarantine, and item.stop race/watcher cancellation (P1-6) on a real daemon', async () => {
     const dataDir = makeTempDir('sd2-runner-e2e-');
-    const sysTok = addToken(dataDir, 'system:runner').token;
+    const sysTok = addToken(dataDir, 'system:admin').token;
     const ownerTok = addToken(dataDir, 'party:owner').token;
 
     const daemon = await startDaemon({ dataDir, tickIntervalMs: 0, queuePollIntervalMs: 0 });

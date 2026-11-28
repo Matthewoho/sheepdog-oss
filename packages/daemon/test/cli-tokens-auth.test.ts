@@ -229,7 +229,7 @@ describe('@sheepdog/daemon CLI, tokens, IPC methods, S11, and S12', () => {
       encoding: 'utf8',
       mode: 0o600,
     });
-    const staleRecoverToken = await addTokenViaCli(staleLockDir, 'system:recovered');
+    const staleRecoverToken = await addTokenViaCli(staleLockDir, 'system:admin');
     expect(staleRecoverToken.length).toBe(64);
     expect(existsSync(join(staleLockDir, '.tokens.lock'))).toBe(false);
 
@@ -310,7 +310,7 @@ describe('@sheepdog/daemon CLI, tokens, IPC methods, S11, and S12', () => {
 
   it('enforces unauthenticated health-only rule across all 8 methods, strict keys, S11 actor binding, and query.state restriction', async () => {
     const dataDir = makeTempDataDir();
-    const sysToken = await addTokenViaCli(dataDir, 'system:adapter');
+    const sysToken = await addTokenViaCli(dataDir, 'system:admin');
     const aliceToken = await addTokenViaCli(dataDir, 'party:alice');
 
     const daemon = await spawnSd2dRun(dataDir);
@@ -488,7 +488,7 @@ describe('@sheepdog/daemon CLI, tokens, IPC methods, S11, and S12', () => {
 
   it('supports all 8 IPC methods, waitMs long-poll wakeup, bad_request, internal, and shutting_down', async () => {
     const dataDir = makeTempDataDir();
-    const sysToken = await addTokenViaCli(dataDir, 'system:runner');
+    const sysToken = await addTokenViaCli(dataDir, 'system:admin');
     const aliceToken = await addTokenViaCli(dataDir, 'party:alice');
 
     const daemon = await spawnSd2dRun(dataDir);
@@ -624,7 +624,7 @@ describe('@sheepdog/daemon CLI, tokens, IPC methods, S11, and S12', () => {
 
     // Test consecutive storage failures -> internal error (no evolve) -> exit 1 on 3rd failure
     const failDir = makeTempDataDir();
-    const failSysTok = await addTokenViaCli(failDir, 'system:ops');
+    const failSysTok = await addTokenViaCli(failDir, 'system:admin');
     const setupDaemon = await spawnSd2dRun(failDir);
     await bootstrapLedger(failDir, failSysTok, [
       { partyId: 'alice', kind: 'seat', roles: ['owner', 'triage'] },
@@ -683,7 +683,7 @@ describe('@sheepdog/daemon CLI, tokens, IPC methods, S11, and S12', () => {
 
     // Also test shutting_down IPC error AND SheepdogClient queue fallback during daemon.stop() (§5.2)
     const shutDir = makeTempDataDir();
-    const shutTok = await addTokenViaCli(shutDir, 'system:ops');
+    const shutTok = await addTokenViaCli(shutDir, 'system:admin');
     const stopHolder: { fn?: () => Promise<void> } = {};
     let signalBeforeCommit: (() => void) | undefined;
     const beforeCommitPromise = new Promise<void>((resolveHook) => {
@@ -749,7 +749,7 @@ describe('@sheepdog/daemon CLI, tokens, IPC methods, S11, and S12', () => {
 
   it('exits fatal non-zero on post-commit evolve failure without replying accepted (§3.3)', async () => {
     const dir = makeTempDataDir();
-    const sysTok = await addTokenViaCli(dir, 'system:ops');
+    const sysTok = await addTokenViaCli(dir, 'system:admin');
     const aliceTok = await addTokenViaCli(dir, 'party:alice');
     const setup = await spawnSd2dRun(dir);
     await bootstrapLedger(dir, sysTok, [{ partyId: 'alice', kind: 'seat', roles: ['owner', 'triage'] }]);
@@ -788,7 +788,7 @@ describe('@sheepdog/daemon CLI, tokens, IPC methods, S11, and S12', () => {
 
   it('logs background queue errors on corrupt tokens.json and recovers automatically once fixed (§3.3)', async () => {
     const dir = makeTempDataDir();
-    const sysTok = await addTokenViaCli(dir, 'system:ops');
+    const sysTok = await addTokenViaCli(dir, 'system:admin');
     const aliceTok = await addTokenViaCli(dir, 'party:alice');
     const setup = await spawnSd2dRun(dir);
     await bootstrapLedger(dir, sysTok, [{ partyId: 'alice', kind: 'seat', roles: ['owner', 'triage'] }]);
@@ -849,7 +849,7 @@ describe('@sheepdog/daemon CLI, tokens, IPC methods, S11, and S12', () => {
   it('logs background tick errors on storage failure or clock failure and recovers (§3.3, Mutation #21)', async () => {
     // 1. Background tick SQLite storage error -> daemon_tick_storage_failed logged -> recovers when fixed
     const dirA = makeTempDataDir();
-    const sysTok = await addTokenViaCli(dirA, 'system:ops');
+    const sysTok = await addTokenViaCli(dirA, 'system:admin');
     const aliceTok = await addTokenViaCli(dirA, 'party:alice');
     const setupA = await spawnSd2dRun(dirA);
     await bootstrapLedger(dirA, sysTok, [
@@ -925,7 +925,7 @@ describe('@sheepdog/daemon CLI, tokens, IPC methods, S11, and S12', () => {
 
     // 2. Background tick uncaught exception (clock throw) -> background_tick_failed logged via runExclusive.catch
     const dirB = makeTempDataDir();
-    const sysTokB = await addTokenViaCli(dirB, 'system:ops');
+    const sysTokB = await addTokenViaCli(dirB, 'system:admin');
     const sinkLines: string[] = [];
     let isListening = false;
     let clockThrewOnce = false;

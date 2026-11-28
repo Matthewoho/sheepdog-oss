@@ -18,6 +18,7 @@ import {
   computeQueueHmac,
   connectDaemon,
   enqueueCommandToDisk,
+  hashToken,
 } from '@sheepdog/client';
 import { initialState } from '@sheepdog/kernel';
 import { openStore } from '@sheepdog/store';
@@ -49,7 +50,7 @@ afterEach(async () => {
 describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL recovery', () => {
   it('enforces S1 (append-only triggers), S2 (replay equivalence), and S9 (rejected command recorded with 0 events)', async () => {
     const dataDir = makeTempDataDir();
-    const sysToken = await addTokenViaCli(dataDir, 'system:ops');
+    const sysToken = await addTokenViaCli(dataDir, 'system:admin');
     const aliceToken = await addTokenViaCli(dataDir, 'party:alice');
     const daemon = await spawnSd2dRun(dataDir);
 
@@ -135,7 +136,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
 
   it('enforces S4 (exact raw-byte dedup, no re-decide, and duplicate_id_mismatch)', async () => {
     const dataDir = makeTempDataDir();
-    const sysToken = await addTokenViaCli(dataDir, 'system:ops');
+    const sysToken = await addTokenViaCli(dataDir, 'system:admin');
     const aliceToken = await addTokenViaCli(dataDir, 'party:alice');
     const daemon = await spawnSd2dRun(dataDir);
 
@@ -207,7 +208,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
 
   it('enforces S5 (single writer lock, contender error with holder PID, recovery after SIGKILL)', async () => {
     const dataDir = makeTempDataDir();
-    const sysToken = await addTokenViaCli(dataDir, 'system:ops');
+    const sysToken = await addTokenViaCli(dataDir, 'system:admin');
     const first = await spawnSd2dRun(dataDir);
     await bootstrapLedger(dataDir, sysToken, [
       { partyId: 'alice', kind: 'seat', roles: ['owner', 'triage'] },
@@ -255,7 +256,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
   it('retries writer lock acquisition and guarantees exactly 1 winner across 30 rounds of 3-way simultaneous startup after SIGKILL (S5, Mutation #19)', async () => {
     // 1. Deterministic lock-contention retry test (fails immediately if retry loop removed!)
     const retryDir = makeTempDataDir();
-    const retrySysTok = await addTokenViaCli(retryDir, 'system:ops');
+    const retrySysTok = await addTokenViaCli(retryDir, 'system:admin');
     const retryInit = await spawnSd2dRun(retryDir);
     await bootstrapLedger(retryDir, retrySysTok, [
       { partyId: 'alice', kind: 'seat', roles: ['owner', 'triage'] },
@@ -272,7 +273,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
 
     // 2. 30 rounds of 3-way simultaneous startup immediately following SIGKILL
     const raceDir = makeTempDataDir();
-    const raceSysTok = await addTokenViaCli(raceDir, 'system:ops');
+    const raceSysTok = await addTokenViaCli(raceDir, 'system:admin');
     let currentWinner = await spawnSd2dRun(raceDir);
     await bootstrapLedger(raceDir, raceSysTok, [
       { partyId: 'alice', kind: 'seat', roles: ['owner', 'triage'] },
@@ -326,7 +327,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
     expect(existsSync(join(emptyDir, 'log.db'))).toBe(false);
 
     const roDir = makeTempDataDir();
-    const sysTok = await addTokenViaCli(roDir, 'system:ops');
+    const sysTok = await addTokenViaCli(roDir, 'system:admin');
     const d = await spawnSd2dRun(roDir);
     await bootstrapLedger(roDir, sysTok, [{ partyId: 'alice', kind: 'seat', roles: ['owner'] }]);
     await d.stopGracefully();
@@ -359,7 +360,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
   it('flushes > 64 KiB sd2d verify JSON completely through a pipe and preserves log.db after SIGKILL WAL (§3.7, Mutation #22)', async () => {
     // 1. > 64 KiB verify JSON piped directly between sd2d verify and a downstream stdin consumer
     const pipeDir = makeTempDataDir();
-    const pipeSysTok = await addTokenViaCli(pipeDir, 'system:ops');
+    const pipeSysTok = await addTokenViaCli(pipeDir, 'system:admin');
     const pipeAliceTok = await addTokenViaCli(pipeDir, 'party:alice');
     const dPipe = await spawnSd2dRun(pipeDir);
     await bootstrapLedger(pipeDir, pipeSysTok, [
@@ -425,7 +426,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
 
     // 2. SIGKILL leaves uncheckpointed -wal; sd2d verify succeeds without mutating log.db or tokens.json
     const walDir = makeTempDataDir();
-    const walSysTok = await addTokenViaCli(walDir, 'system:ops');
+    const walSysTok = await addTokenViaCli(walDir, 'system:admin');
     const walAliceTok = await addTokenViaCli(walDir, 'party:alice');
     const dWal = await spawnSd2dRun(walDir);
     await bootstrapLedger(walDir, walSysTok, [
@@ -477,7 +478,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
 
   it('enforces S6 (monotonic at even when clock jumps backwards) and startup daemon clock.tick (§3.5)', async () => {
     const dataDir = makeTempDataDir();
-    const sysToken = await addTokenViaCli(dataDir, 'system:ops');
+    const sysToken = await addTokenViaCli(dataDir, 'system:admin');
     const aliceToken = await addTokenViaCli(dataDir, 'party:alice');
 
     // Run 1: clock at 10000 -> 10000 -> 10000 -> 10000
@@ -571,7 +572,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
 
   it('clamps daemon clock.tick at to max(clock, lastAt) when clock jumps backwards (S6, X29, Mutation #18)', async () => {
     const dir = makeTempDataDir();
-    const sysTok = await addTokenViaCli(dir, 'system:ops');
+    const sysTok = await addTokenViaCli(dir, 'system:admin');
     const aliceTok = await addTokenViaCli(dir, 'party:alice');
 
     const d1 = await spawnCrashChild({
@@ -664,7 +665,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
 
   it('enforces S8 (recover exact state when snapshot deleted, corrupt JSON, bad schema, seq>lastSeq, or wrong fingerprint) and refuses corrupt events', async () => {
     const dataDir = makeTempDataDir();
-    const sysToken = await addTokenViaCli(dataDir, 'system:ops');
+    const sysToken = await addTokenViaCli(dataDir, 'system:admin');
     const aliceToken = await addTokenViaCli(dataDir, 'party:alice');
 
     const d1 = await spawnSd2dRun(dataDir);
@@ -781,7 +782,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
   it('refuses startup naming exact seq when event v is unknown or evolve throws', async () => {
     // 1. Unknown event version v=2 inserted directly
     const vDir = makeTempDataDir();
-    const vTok = await addTokenViaCli(vDir, 'system:ops');
+    const vTok = await addTokenViaCli(vDir, 'system:admin');
     const dv = await spawnSd2dRun(vDir);
     await bootstrapLedger(vDir, vTok, [{ partyId: 'alice', kind: 'seat', roles: ['owner'] }]);
     await dv.stopGracefully();
@@ -809,7 +810,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
 
     // 2. Corrupt domain event where kernel evolve throws (missing itemId)
     const evDir = makeTempDataDir();
-    const evTok = await addTokenViaCli(evDir, 'system:ops');
+    const evTok = await addTokenViaCli(evDir, 'system:admin');
     const dev = await spawnSd2dRun(evDir);
     await bootstrapLedger(evDir, evTok, [{ partyId: 'alice', kind: 'seat', roles: ['owner'] }]);
     await dev.stopGracefully();
@@ -840,7 +841,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
     // 1. onEventsHalfWritten (socket multi-event item.handOff)
     {
       const dir = makeTempDataDir();
-      const sysTok = await addTokenViaCli(dir, 'system:ops');
+      const sysTok = await addTokenViaCli(dir, 'system:admin');
       const aliceTok = await addTokenViaCli(dir, 'party:alice');
       const setup = await spawnSd2dRun(dir);
       await bootstrapLedger(dir, sysTok, [
@@ -889,7 +890,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
     // 2. onBeforeCommit on both socket command and queued command (catches Mutation #10!)
     {
       const dir = makeTempDataDir();
-      const sysTok = await addTokenViaCli(dir, 'system:ops');
+      const sysTok = await addTokenViaCli(dir, 'system:admin');
       const aliceTok = await addTokenViaCli(dir, 'party:alice');
       const setup = await spawnSd2dRun(dir);
       await bootstrapLedger(dir, sysTok, [
@@ -958,7 +959,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
     // 3. onAfterCommitBeforeReply + client retry dedup
     {
       const dir = makeTempDataDir();
-      const sysTok = await addTokenViaCli(dir, 'system:ops');
+      const sysTok = await addTokenViaCli(dir, 'system:admin');
       const aliceTok = await addTokenViaCli(dir, 'party:alice');
       const setup = await spawnSd2dRun(dir);
       await bootstrapLedger(dir, sysTok, [
@@ -996,7 +997,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
     // 4. onAfterCommitBeforeQueueUnlink + queue replay dedup + S10 ordering & HMAC
     {
       const dir = makeTempDataDir();
-      const sysTok = await addTokenViaCli(dir, 'system:ops');
+      const sysTok = await addTokenViaCli(dir, 'system:admin');
       const aliceTok = await addTokenViaCli(dir, 'party:alice');
       const setup = await spawnSd2dRun(dir);
       await bootstrapLedger(dir, sysTok, [
@@ -1079,10 +1080,12 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
           actor: 'alice',
           payload: { itemId: tc.itemId, title: tc.id },
         });
-        const hmac = computeQueueHmac(aliceTok, Buffer.from(rawCmd, 'utf8'), 2500);
+        const rawBytes = Buffer.from(rawCmd, 'utf8');
+        const hmac = computeQueueHmac(aliceTok, rawBytes, 2500);
+        const hmacHashed = computeQueueHmac(hashToken(aliceTok), rawBytes, 2500);
         writeFileSync(
           join(dir, 'queue', tc.fileName),
-          `${JSON.stringify({ v: QUEUE_FILE_VERSION, command: rawCmd, queuedAt: 2500, hmac })}\n`,
+          `${JSON.stringify({ v: QUEUE_FILE_VERSION, command: rawCmd, queuedAt: 2500, hmac, hmacHashed })}\n`,
           { encoding: 'utf8', mode: 0o600 },
         );
       }
@@ -1126,7 +1129,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
     // 4b. Dedicated single-seat queue HMAC test (Mutation #11: actor is an existing, permitted seat!)
     {
       const hmacDir = makeTempDataDir();
-      const bootSysTok = await addTokenViaCli(hmacDir, 'system:boot');
+      const bootSysTok = await addTokenViaCli(hmacDir, 'system:admin');
       const aliceTok1 = await addTokenViaCli(hmacDir, 'party:alice');
       const setup = await spawnSd2dRun(hmacDir);
       await bootstrapLedger(hmacDir, bootSysTok, [
@@ -1134,14 +1137,14 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
       ]);
       await setup.stopGracefully();
 
-      // Remove system:boot and rotate party:alice so tokens.json has ONLY party:alice (aliceTok2)
+      // Remove system:admin and rotate party:alice so tokens.json has ONLY party:alice (aliceTok2)
       const revokeSys = await runSd2dCli([
         'token',
         'revoke',
         '--data-dir',
         hmacDir,
         '--principal',
-        'system:boot',
+        'system:admin',
       ]);
       expect(revokeSys.status).toBe(0);
       const revokeAlice1 = await runSd2dCli([
@@ -1221,7 +1224,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
     // 5. onSnapshotHalfWritten + S7 immediate SIGKILL after accepted reply
     {
       const dir = makeTempDataDir();
-      const sysTok = await addTokenViaCli(dir, 'system:ops');
+      const sysTok = await addTokenViaCli(dir, 'system:admin');
       const aliceTok = await addTokenViaCli(dir, 'party:alice');
       const setup = await spawnSd2dRun(dir);
       await bootstrapLedger(dir, sysTok, [
@@ -1279,7 +1282,7 @@ describe('@sheepdog/daemon invariants S1-S10, crash hooks, and 35-round SIGKILL 
 
   it('survives 35 rounds of randomized command sequences with random-moment SIGKILL and offline queueing', async () => {
     const dir = makeTempDataDir();
-    const sysTok = await addTokenViaCli(dir, 'system:ops');
+    const sysTok = await addTokenViaCli(dir, 'system:admin');
     const aliceTok = await addTokenViaCli(dir, 'party:alice');
     const bobTok = await addTokenViaCli(dir, 'party:bob');
 

@@ -548,7 +548,7 @@ describe('@sheepdog/daemon signal ingestion, bodies.db, retention, crash recover
   it('recovers from deterministic SIGKILL hooks on orphan write, post-redact delete, and post-expire delete', async () => {
     // 1. SIGKILL after bodies.db insert BEFORE log.db commit (onAfterBodyWriteBeforeCommit -> Mutation #3)
     const dirOrphan = makeTempDataDir();
-    const orphanTok = await addTokenViaCli(dirOrphan, 'system:crash');
+    const orphanTok = await addTokenViaCli(dirOrphan, 'system:admin');
 
     const dOrphan1 = await spawnCrashChild({
       dataDir: dirOrphan,
@@ -591,7 +591,7 @@ describe('@sheepdog/daemon signal ingestion, bodies.db, retention, crash recover
 
     // 2. SIGKILL after signal.redacted event commit BEFORE bodies.db delete (onAfterEventCommitBeforeBodyDelete -> Mutation #4)
     const dirRedact = makeTempDataDir();
-    const redactTok = await addTokenViaCli(dirRedact, 'system:crash');
+    const redactTok = await addTokenViaCli(dirRedact, 'system:admin');
     const dRedact1 = await spawnCrashChild({
       dataDir: dirRedact,
       hookName: 'onAfterEventCommitBeforeBodyDelete',
@@ -636,7 +636,7 @@ describe('@sheepdog/daemon signal ingestion, bodies.db, retention, crash recover
 
     // 3. SIGKILL after signal.bodiesExpired event commit BEFORE bodies.db delete
     const dirExp = makeTempDataDir();
-    const expTok = await addTokenViaCli(dirExp, 'system:crash');
+    const expTok = await addTokenViaCli(dirExp, 'system:admin');
     const dExpSeed = await spawnSd2dRun(dirExp);
     const { connection: eConn1 } = await connectDaemon({ dataDir: dirExp, token: expTok });
     await eConn1.signalIngest(
@@ -692,7 +692,7 @@ describe('@sheepdog/daemon signal ingestion, bodies.db, retention, crash recover
 
   it('expires signal bodies periodically via bodyRetentionMs (Mutation #14) and verifies bodies.db in sd2d verify (Mutation #16)', async () => {
     const dataDir = makeTempDataDir();
-    const sysTok = await addTokenViaCli(dataDir, 'system:retention');
+    const sysTok = await addTokenViaCli(dataDir, 'system:admin');
 
     // Run sd2d CLI with --body-retention-ms 600 --body-retention-interval-ms 80
     const daemon = await spawnSd2dRun(dataDir, {
@@ -826,7 +826,7 @@ describe('@sheepdog/daemon signal ingestion, bodies.db, retention, crash recover
 
     // Also verify redacted row left in bodies.db fails verify on clean dir
     const redDir = makeTempDataDir();
-    const redTok = await addTokenViaCli(redDir, 'system:redverify');
+    const redTok = await addTokenViaCli(redDir, 'system:admin');
     const dRed = await spawnSd2dRun(redDir);
     const { connection: rc } = await connectDaemon({ dataDir: redDir, token: redTok });
     await rc.signalIngest(
@@ -859,7 +859,7 @@ describe('@sheepdog/daemon signal ingestion, bodies.db, retention, crash recover
 
   it('deletes staged body when kernel rejects record/revise (Mutation #20), uses rollback journal on bodies.db and retries until redact deletes under reader lock (Mutation #19)', async () => {
     const dataDir = makeTempDataDir();
-    const sysTok = await addTokenViaCli(dataDir, 'system:mutguards');
+    const sysTok = await addTokenViaCli(dataDir, 'system:admin');
     const daemon = await spawnSd2dRun(dataDir);
     const { connection } = await connectDaemon({ dataDir, token: sysTok });
 
@@ -958,7 +958,7 @@ describe('@sheepdog/daemon signal ingestion, bodies.db, retention, crash recover
 
   it('keeps submit/events.read unblocked while signal.redact waits on a bodies.db reader lock, blocks duplicate/command.result until physical delete, throttles logs, and escalates prolonged lock (Spec 003 v3)', async () => {
     const dataDir = makeTempDataDir();
-    const sysTok = await addTokenViaCli(dataDir, 'system:nonblock');
+    const sysTok = await addTokenViaCli(dataDir, 'system:admin');
     const logs: string[] = [];
     const daemon = await startDaemon({
       dataDir,
@@ -1087,7 +1087,7 @@ describe('@sheepdog/daemon signal ingestion, bodies.db, retention, crash recover
 
   it('interrupts pending bodies.db redaction immediately on SIGTERM (returning shutting_down, never accepted), retries startup under reader lock, and cleans redacted body on restart (Spec 003 v3)', async () => {
     const dataDir = makeTempDataDir();
-    const sysTok = await addTokenViaCli(dataDir, 'system:sigterm');
+    const sysTok = await addTokenViaCli(dataDir, 'system:admin');
     const d1 = await spawnSd2dRun(dataDir);
     const { connection } = await connectDaemon({ dataDir, token: sysTok });
 
