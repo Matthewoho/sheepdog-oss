@@ -40,6 +40,11 @@ export const OWN_MCP_TOOL_NAMES: readonly string[] = [
   'sheepdog_rules_read',
   'sheepdog_precedents',
   'sheepdog_say',
+  'sheepdog_forward',
+  'sheepdog_tell',
+  'sheepdog_duty',
+  'sheepdog_lamb',
+  'sheepdog_loop_item',
 ];
 
 const SERVER_NAME_PATTERN = /^[a-z0-9]+$/;
