@@ -304,6 +304,40 @@ function execAgentApi(
   });
 }
 
+function extractAgentApiResult(
+  parsed: Record<string, unknown>,
+  fallbackSessionRef?: string,
+): { readonly sessionRef?: string; readonly turnCompleted?: boolean } {
+  const turnCompleted =
+    parsed.turn_completed === true ||
+    parsed.completed === true ||
+    parsed.status === 'SUCCESS';
+  if (fallbackSessionRef !== undefined) {
+    // P2-1: For `send-message` (fallbackSessionRef already known), NEVER let a JSON message `id`
+    // overwrite the caller's known conversation id!
+    return { sessionRef: fallbackSessionRef, turnCompleted };
+  }
+  // Real Antigravity `language_server agentapi new-conversation` returns nested:
+  // `{ "response": { "newConversation": { "conversationId": "<uuid>" } } }`
+  let nestedCid: string | undefined;
+  const respVal: unknown = Reflect.get(parsed, 'response');
+  if (isRecord(respVal)) {
+    const ncVal: unknown = Reflect.get(respVal, 'newConversation');
+    if (isRecord(ncVal)) {
+      nestedCid = readStrProp(ncVal, 'conversationId') ?? readStrProp(ncVal, 'conversation_id');
+    }
+  }
+  const sessionRef =
+    nestedCid ??
+    readStrProp(parsed, 'conversation_id') ??
+    readStrProp(parsed, 'conversationId') ??
+    readStrProp(parsed, 'id');
+  return {
+    ...(sessionRef !== undefined ? { sessionRef } : {}),
+    turnCompleted,
+  };
+}
+
 function parseAgentApiStdout(
   stdout: string,
   fallbackSessionRef?: string,
@@ -312,6 +346,19 @@ function parseAgentApiStdout(
   if (trimmed.length === 0) {
     return fallbackSessionRef !== undefined ? { sessionRef: fallbackSessionRef } : {};
   }
+  // First try parsing a complete (possibly pretty-printed multi-line) JSON object starting at `{`,
+  // matching real Antigravity `language_server agentapi` output!
+  const firstBrace = trimmed.indexOf('{');
+  if (firstBrace >= 0) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed.slice(firstBrace));
+      if (isRecord(parsed)) {
+        return extractAgentApiResult(parsed, fallbackSessionRef);
+      }
+    } catch {
+      // Fall through to NDJSON line scanning
+    }
+  }
   const lines = trimmed.split('\n').filter((l) => l.trim().length > 0);
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]?.trim();
@@ -319,22 +366,7 @@ function parseAgentApiStdout(
     try {
       const parsed: unknown = JSON.parse(line);
       if (isRecord(parsed)) {
-        const turnCompleted =
-          parsed.turn_completed === true ||
-          parsed.completed === true ||
-          parsed.status === 'SUCCESS';
-        // P2-1: For `send-message` (fallbackSessionRef already known), NEVER let a JSON message `id`
-        // overwrite the caller's known conversation id! Only read conversation_id/id on `new-conversation`.
-        const sessionRef =
-          fallbackSessionRef !== undefined
-            ? fallbackSessionRef
-            : (readStrProp(parsed, 'conversation_id') ??
-              readStrProp(parsed, 'conversationId') ??
-              readStrProp(parsed, 'id'));
-        return {
-          ...(sessionRef !== undefined ? { sessionRef } : {}),
-          turnCompleted,
-        };
+        return extractAgentApiResult(parsed, fallbackSessionRef);
       }
     } catch {
       // Fallback to raw trimmed conversation id
@@ -530,24 +562,26 @@ export class AntigravityDesktopHost implements HostPlugin {
       req.hostSessionRef !== undefined ? 'send-message' : 'new-conversation';
 
     const buildArgs = (): string[] => {
+      // Real Antigravity binary (`/Applications/Antigravity.app/.../language_server`) expects:
+      //   language_server agentapi send-message <recipient_id> <content>
+      //   language_server agentapi new-conversation [--model=...] [--title=...] -- <prompt>
       if (verb === 'send-message' && req.hostSessionRef !== undefined) {
         return [
+          'agentapi',
           'send-message',
-          '--conversation-id',
-          req.hostSessionRef,
-          '--message',
-          req.prompt,
           ...this.extraArgs,
+          req.hostSessionRef,
+          req.prompt,
         ];
       }
-      const args = ['new-conversation', '--message', req.prompt];
-      if (req.title !== undefined && req.title.trim().length > 0) {
-        args.push('--title', req.title);
-      }
+      const args = ['agentapi', 'new-conversation'];
       if (req.model !== undefined && req.model.trim().length > 0) {
-        args.push('--model', req.model);
+        args.push(`--model=${req.model}`);
       }
-      args.push(...this.extraArgs);
+      if (req.title !== undefined && req.title.trim().length > 0) {
+        args.push(`--title=${req.title}`);
+      }
+      args.push(...this.extraArgs, '--', req.prompt);
       return args;
     };
 

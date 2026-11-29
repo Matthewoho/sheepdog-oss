@@ -4,12 +4,40 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-const argv = process.argv.slice(2);
+const rawArgv = process.argv.slice(2);
+// Real Antigravity `language_server` requires leading `agentapi` subcommand!
+if (rawArgv[0] !== 'agentapi') {
+  process.stderr.write(`error: expected leading 'agentapi' subcommand, got '${rawArgv[0] ?? ''}'\n`);
+  process.exit(2);
+}
+const argv = rawArgv.slice(1);
 const verb = argv[0] ?? '';
 
+// Parse optional test flags (`--scenario`, `--count-file`, `--dump-env`) + real flags (`--model=`, `--title=`) + positionals
+const flags = new Map();
+const positionals = [];
+let afterDoubleDash = false;
+for (let i = 1; i < argv.length; i += 1) {
+  const tok = argv[i] ?? '';
+  if (!afterDoubleDash && tok === '--') {
+    afterDoubleDash = true;
+    continue;
+  }
+  if (!afterDoubleDash && (tok === '--scenario' || tok === '--count-file' || tok === '--dump-env')) {
+    flags.set(tok, argv[i + 1]);
+    i += 1;
+    continue;
+  }
+  if (!afterDoubleDash && (tok.startsWith('--model=') || tok.startsWith('--title='))) {
+    const eq = tok.indexOf('=');
+    flags.set(tok.slice(0, eq), tok.slice(eq + 1));
+    continue;
+  }
+  positionals.push(tok);
+}
+
 function getFlag(name) {
-  const idx = argv.indexOf(name);
-  return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : undefined;
+  return flags.get(name);
 }
 
 const countFile = getFlag('--count-file');
@@ -22,12 +50,12 @@ if (countFile) {
 const dumpEnvPath = getFlag('--dump-env');
 if (dumpEnvPath) {
   mkdirSync(dirname(dumpEnvPath), { recursive: true });
-  writeFileSync(dumpEnvPath, JSON.stringify({ verb, argv, env: process.env }, null, 2), 'utf8');
+  writeFileSync(dumpEnvPath, JSON.stringify({ verb, argv: rawArgv, env: process.env }, null, 2), 'utf8');
 }
 
 const scenario = getFlag('--scenario') ?? 'normal';
-const message = getFlag('--message') ?? '';
-const convId = getFlag('--conversation-id') ?? `conv-${Date.now()}`;
+const convId = verb === 'send-message' ? (positionals[0] ?? `conv-${Date.now()}`) : `conv-${Date.now()}`;
+const message = verb === 'send-message' ? (positionals[1] ?? '') : (positionals[0] ?? '');
 const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR ?? '';
 
 function appendTranscript(entry) {
@@ -138,8 +166,11 @@ if (scenario === 'timeout_after_write') {
   }
   const payload =
     scenario === 'async_wait_transcript'
-      ? { conversation_id: convId }
-      : { conversation_id: convId, status: 'SUCCESS', turn_completed: true };
-  process.stdout.write(`${JSON.stringify(payload)}\n`);
+      ? { response: { newConversation: { conversationId: convId } } }
+      : verb === 'new-conversation'
+        ? { response: { newConversation: { conversationId: convId } }, status: 'SUCCESS', turn_completed: true }
+        : { response: { sendMessage: {} }, status: 'SUCCESS', turn_completed: true };
+  // Emit pretty-printed multi-line JSON just like real `language_server agentapi`!
+  process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
   process.exit(0);
 }
