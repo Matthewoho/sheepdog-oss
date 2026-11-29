@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import { SheepdogClient, SheepdogRpcError } from '@sheepdog/client';
+import { PlainObjectPayloadSchema, SheepdogClient, SheepdogRpcError } from '@sheepdog/client';
 import {
   DeliverySchema,
   RiskTagSchema,
@@ -131,6 +131,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         kind: { type: 'string', enum: ['ask', 'report', 'reply'] },
         summary: { type: 'string' },
         body: { type: 'string' },
+        cardSpec: {
+          type: 'object',
+          description:
+            'Optional json-render Chat SDK card specification (root + elements, max 1 Table and 2 Charts/Images, no interactive Buttons). Rendered natively via @json-render/chat toCard + @chat-adapter/slack cardToSlackBlocks.',
+        },
         channelKind: { type: 'string', enum: ['dm', 'group', 'topic_group', 'internal', 'other'] },
         channelId: { type: 'string' },
         memberCount: { type: 'integer', minimum: 0 },
@@ -282,6 +287,7 @@ const SayArgsSchema = z
     kind: z.enum(['ask', 'report', 'reply']),
     summary: z.string().optional(),
     body: z.string().min(1),
+    cardSpec: PlainObjectPayloadSchema.optional(),
     channelKind: z.enum(['dm', 'group', 'topic_group', 'internal', 'other']),
     channelId: z.string().min(1).optional(),
     memberCount: z.number().int().min(0).optional(),
@@ -958,6 +964,7 @@ export class SheepdogMcpServer {
                 kind: p.kind,
                 ...(p.summary !== undefined ? { summary: p.summary } : {}),
                 body: p.body,
+                ...(p.cardSpec !== undefined ? { cardSpec: p.cardSpec } : {}),
                 audience: {
                   channelKind: p.channelKind,
                   ...(p.channelId !== undefined ? { channelId: p.channelId } : {}),

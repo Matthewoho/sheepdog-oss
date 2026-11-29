@@ -4,6 +4,7 @@ import {
   type ChannelCardUpdate,
   type OutboundMessage,
 } from '@sheepdog/channel';
+import { renderJsonRenderSpecToSlack } from './json-render.js';
 
 export const SLACK_SECTION_MAX_CHARS = 3000;
 export const SLACK_HEADER_MAX_CHARS = 150;
@@ -169,6 +170,49 @@ function resolveCardColor(message: OutboundMessage): string | undefined {
  * - Attaches `metadata.event_payload.{outbox_id, channel_id}` for strict self-echo verification (U-028).
  */
 export function buildSlackBlocks(message: OutboundMessage): SlackBlockPayload {
+  // Native json-render card path (`@json-render/chat` toCard + `@chat-adapter/slack/blocks` cardToSlackBlocks):
+  // MUST emit top-level `blocks` (no legacy `attachments` wrapper) so Slack renders `data_visualization` and `data_table`!
+  if (message.cardSpec !== undefined) {
+    const actionElements =
+      message.actionButtons !== undefined && message.actionButtons.length > 0
+        ? buildActionElements(message.actionButtons)
+        : [];
+    const reservedActionBlocks =
+      actionElements.length > 0 ? Math.ceil(actionElements.length / 25) : 0;
+    const maxCardBlocks = Math.max(1, SLACK_MAX_BLOCKS - reservedActionBlocks);
+    const rendered = renderJsonRenderSpecToSlack(message.cardSpec, {
+      maxBlocks: maxCardBlocks,
+    });
+    const combinedBlocks: Record<string, unknown>[] = [...rendered.blocks];
+    for (let i = 0; i < actionElements.length; i += 25) {
+      combinedBlocks.push({
+        type: 'actions',
+        elements: actionElements.slice(i, i + 25),
+      });
+    }
+    if (combinedBlocks.length > SLACK_MAX_BLOCKS) {
+      throw new Error(
+        `Combined Slack card blocks (${String(combinedBlocks.length)}) exceed Slack limit (${String(SLACK_MAX_BLOCKS)})`,
+      );
+    }
+    const fallbackText = clampSectionMrkdwn(
+      rendered.fallbackText.trim().length > 0
+        ? rendered.fallbackText
+        : sanitizeCardText(message.body),
+    );
+    return {
+      text: fallbackText,
+      blocks: combinedBlocks,
+      metadata: {
+        event_type: 'sheepdog_outbox',
+        event_payload: {
+          outbox_id: message.outboxId,
+          channel_id: message.externalChannelId,
+        },
+      },
+    };
+  }
+
   const blocks: Record<string, unknown>[] = [];
   const safeTitle = message.title !== undefined ? sanitizeCardText(message.title) : undefined;
   const safeSummary = message.summary !== undefined ? sanitizeCardText(message.summary) : undefined;

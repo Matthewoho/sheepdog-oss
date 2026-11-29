@@ -13,6 +13,16 @@ export {
   type SlackBlockPayload,
 } from './blocks.js';
 export {
+  MAX_CARD_SPEC_BYTES,
+  MAX_CARD_SPEC_DEPTH,
+  MAX_CARD_SPEC_STRINGS,
+  SLACK_JSON_RENDER_LIMITS,
+  assertSafeJsonRenderSpec,
+  extractCardSpecStrings,
+  renderJsonRenderSpecToSlack,
+  type RenderedSlackJsonCard,
+} from './json-render.js';
+export {
   MAX_SLACK_MEDIA_BYTES,
   downloadSlackMediaSafe,
   isSafeSlackMediaUrl,

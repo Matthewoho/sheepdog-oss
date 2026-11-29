@@ -23,6 +23,10 @@ export interface OutboxDispatcherOptions {
   readonly onError?: (err: string) => void;
 }
 
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
 function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null {
   const channelId = entry.channelId ?? 'web:control';
   const parsedCh = parseCanonicalChannelId(channelId);
@@ -39,6 +43,8 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
     return null;
   }
   const bodyVal: unknown = Reflect.get(parsed, 'body');
+  const rawCardSpec: unknown = Reflect.get(parsed, 'cardSpec');
+  const cardSpecVal = isPlainRecord(rawCardSpec) ? rawCardSpec : undefined;
   const titleVal: unknown = Reflect.get(parsed, 'title');
   const summaryVal: unknown = Reflect.get(parsed, 'summary');
   const noticeVal: unknown = Reflect.get(parsed, 'notice');
@@ -135,6 +141,7 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
     ...(typeof titleVal === 'string' ? { title: titleVal } : {}),
     ...(typeof summaryVal === 'string' ? { summary: summaryVal } : {}),
     body,
+    ...(cardSpecVal !== undefined ? { cardSpec: cardSpecVal } : {}),
     ...(typeof noticeVal === 'string' ? { notice: noticeVal } : {}),
     ...(tags !== undefined ? { tags } : {}),
     ...(typeof askRefVal === 'string' ? { askRef: askRefVal } : {}),

@@ -57,6 +57,7 @@ export interface OutboundMessage {
   readonly title?: string;
   readonly summary?: string;
   readonly body: string;
+  readonly cardSpec?: Record<string, unknown>;
   readonly notice?: string;
   readonly tags?: readonly string[];
   readonly askRef?: string;

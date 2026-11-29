@@ -150,6 +150,7 @@ describe('Spec 007 Wave 1 Orchestrator Crash Recovery & T1 Falsification (W1a/W1
 
     const daemon = await startGatedDaemon({
       dataDir,
+      clock: () => now,
       tickIntervalMs: 0,
       queuePollIntervalMs: 0,
       gate: {
@@ -271,6 +272,7 @@ describe('Spec 007 Wave 1 Orchestrator Crash Recovery & T1 Falsification (W1a/W1
 
     const daemon = await startGatedDaemon({
       dataDir,
+      clock: () => now,
       tickIntervalMs: 0,
       queuePollIntervalMs: 0,
       gate: {
@@ -362,6 +364,7 @@ describe('Spec 007 Wave 1 Orchestrator Crash Recovery & T1 Falsification (W1a/W1
 
     const daemon = await startGatedDaemon({
       dataDir,
+      clock: () => now,
       tickIntervalMs: 0,
       queuePollIntervalMs: 0,
       gate: {
@@ -507,6 +510,7 @@ describe('Spec 007 Wave 1 Orchestrator Crash Recovery & T1 Falsification (W1a/W1
 
     const daemon = await startGatedDaemon({
       dataDir,
+      clock: () => now,
       tickIntervalMs: 0,
       queuePollIntervalMs: 0,
       gate: {
@@ -610,6 +614,7 @@ describe('Spec 007 Wave 1 Orchestrator Crash Recovery & T1 Falsification (W1a/W1
 
     const daemon = await startGatedDaemon({
       dataDir,
+      clock: () => now,
       tickIntervalMs: 0,
       queuePollIntervalMs: 0,
       gate: {
@@ -764,6 +769,7 @@ describe('Spec 007 Wave 1 Orchestrator Crash Recovery & T1 Falsification (W1a/W1
 
     const daemon = await startGatedDaemon({
       dataDir,
+      clock: () => now,
       tickIntervalMs: 0,
       queuePollIntervalMs: 0,
       gate: {

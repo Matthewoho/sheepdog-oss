@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { extractCardSpecStrings, renderJsonRenderSpecToSlack } from '@sheepdog/channel-slack';
 import { SheepdogClient, findTokenEntryForToken } from '@sheepdog/client';
 import {
   ensurePersistentPrincipalToken,
@@ -361,6 +362,150 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
 
     if (cmd === 'version' || cmd === '--version' || cmd === '-v') {
       writeOut(`${JSON.stringify({ cliVersion: SD2_CLI_VERSION, kernelVersion: KERNEL_VERSION })}\n`);
+      return 0;
+    }
+
+    if (cmd === 'slack-card') {
+      const parsed = parseArgs({
+        args: argv.slice(1),
+        options: {
+          spec: { type: 'string' },
+          channel: { type: 'string' },
+          'thread-ts': { type: 'string' },
+          'direct-post': { type: 'boolean' },
+          'render-only': { type: 'boolean' },
+          'dry-run': { type: 'boolean' },
+        },
+        strict: true,
+        allowPositionals: false,
+      });
+      const specPath = getStr(parsed.values, 'spec');
+      const rawText =
+        specPath !== undefined
+          ? readFileSync(specPath, 'utf8')
+          : readFileSync(0, 'utf8');
+      let rawSpec: unknown;
+      try {
+        rawSpec = JSON.parse(rawText);
+      } catch (parseErr) {
+        throw new Error(
+          `Invalid JSON in json-render cardSpec: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+        );
+      }
+      const rendered = renderJsonRenderSpecToSlack(rawSpec);
+      const rawChannel = getStr(parsed.values, 'channel')?.trim();
+      const renderOnly = getBool(parsed.values, 'render-only') || getBool(parsed.values, 'dry-run');
+      if (renderOnly || rawChannel === undefined || rawChannel.length === 0) {
+        writeOut(
+          `${JSON.stringify(
+            {
+              ok: true,
+              mode: 'render_only',
+              text: rendered.fallbackText,
+              blocks: rendered.blocks,
+              tableCount: rendered.tableCount,
+              chartCount: rendered.chartCount,
+              imageCount: rendered.imageCount,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        return 0;
+      }
+      // Managed agent sessions MUST submit cards through sd2d (say.submit + policy gates + owner approval),
+      // NEVER bypassing policy via direct Slack Web API posting.
+      const managedEnvKeys = [
+        'SHEEPDOG2_SESSION_ID',
+        'SHEEPDOG_SESSION_ID',
+        'SD2_SESSION_ID',
+        'SD2_DELIVERY_ID',
+        'SHEEPDOG_MANAGED_SESSION',
+      ];
+      for (const envKey of managedEnvKeys) {
+        if ((process.env[envKey] ?? '').trim().length > 0) {
+          throw new Error(
+            `Direct Slack card posting is blocked inside managed Sheepdog sessions (${envKey} is set). Use sheepdog_say with cardSpec instead.`,
+          );
+        }
+      }
+      if (!getBool(parsed.values, 'direct-post')) {
+        throw new Error(
+          'Direct operator posting requires explicit --direct-post alongside --channel (or use --render-only for validation).',
+        );
+      }
+      // Secret-leak scrub before direct operator posting (never send Slack tokens / private keys in card content).
+      const inspectableText =
+        rawSpec !== null && typeof rawSpec === 'object' && !Array.isArray(rawSpec)
+          ? `${extractCardSpecStrings(Object.fromEntries(Object.entries(rawSpec)))}\n${rendered.fallbackText}`
+          : rendered.fallbackText;
+      const secretPatterns: readonly { readonly label: string; readonly re: RegExp }[] = [
+        { label: 'Slack token', re: /\bxox[bpae]-[A-Za-z0-9-]{10,}\b/ },
+        { label: 'Slack app token', re: /\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b/ },
+        { label: 'Private key block', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+        { label: 'AWS access key', re: /\bAKIA[0-9A-Z]{16}\b/ },
+      ];
+      for (const pat of secretPatterns) {
+        if (pat.re.test(inspectableText)) {
+          throw new Error(
+            `Refusing to post Slack card: detected potential ${pat.label} in card content.`,
+          );
+        }
+      }
+      const channelId = rawChannel.startsWith('slack:') ? rawChannel.slice('slack:'.length) : rawChannel;
+      if (!/^[CGD][A-Z0-9]{4,32}$/.test(channelId)) {
+        throw new Error(`Invalid Slack channel ID '${rawChannel}' (expected C..., G..., or D...)`);
+      }
+      const botToken = (process.env.SHEEPDOG2_SLACK_BOT_TOKEN ?? '').trim();
+      if (!botToken.startsWith('xoxb-')) {
+        throw new Error(
+          'Missing or invalid SHEEPDOG2_SLACK_BOT_TOKEN (xoxb-...) in environment; never pass tokens via CLI flags.',
+        );
+      }
+      // Endpoint is strictly pinned to official Slack HTTPS API — never accept untrusted --api-base-url to prevent token exfiltration.
+      const threadTs = getStr(parsed.values, 'thread-ts')?.trim();
+      const postRes = await fetch('https://slack.com/api/chat.postMessage', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${botToken}`,
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+        body: JSON.stringify({
+          channel: channelId,
+          text: rendered.fallbackText,
+          blocks: rendered.blocks,
+          ...(threadTs !== undefined && threadTs.length > 0 ? { thread_ts: threadTs } : {}),
+        }),
+      });
+      const postJson: unknown = await postRes.json();
+      const postObj =
+        postJson !== null && typeof postJson === 'object' ? postJson : null;
+      const postOk = postObj !== null && Reflect.get(postObj, 'ok') === true;
+      if (!postOk) {
+        const errCode =
+          postObj !== null
+            ? String(Reflect.get(postObj, 'error') ?? 'unknown_error')
+            : `http_${String(postRes.status)}`;
+        throw new Error(`Slack chat.postMessage failed: ${errCode}`);
+      }
+      const ts = String(Reflect.get(postObj, 'ts') ?? '');
+      const postedCh = String(Reflect.get(postObj, 'channel') ?? channelId);
+      writeOut(
+        `${JSON.stringify(
+          {
+            ok: true,
+            mode: 'posted',
+            channel: postedCh,
+            ts,
+            blockCount: rendered.blocks.length,
+            tableCount: rendered.tableCount,
+            chartCount: rendered.chartCount,
+            imageCount: rendered.imageCount,
+          },
+          null,
+          2,
+        )}\n`,
+      );
       return 0;
     }
 
@@ -972,7 +1117,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
     }
 
     throw new Error(
-      'Usage: sd2 <init|up|doctor|status|version|web-link|sessions|board|items|pending|escalations|watches|acks|actions|notices|track|hub|lamb|security-log|inbox|thread|show|roster|observe|stop|redeliver|session-reset|close-session|retire|inbox-clear|reload|loop> [options]',
+      'Usage: sd2 <init|up|doctor|status|version|web-link|slack-card|sessions|board|items|pending|escalations|watches|acks|actions|notices|track|hub|lamb|security-log|inbox|thread|show|roster|observe|stop|redeliver|session-reset|close-session|retire|inbox-clear|reload|loop> [options]',
     );
   } catch (err) {
     process.stderr.write(`sd2 error: ${err instanceof Error ? err.message : String(err)}\n`);

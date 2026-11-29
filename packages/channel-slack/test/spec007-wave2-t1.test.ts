@@ -19,6 +19,7 @@ import {
   downloadSlackMediaSafe,
   isSafeSlackMediaUrl,
   normalizeSlackEvent,
+  renderJsonRenderSpecToSlack,
   sortSlackActionButtons,
 } from '../src/index.js';
 
@@ -698,6 +699,200 @@ describe('Spec 007 Wave 2a/2b T1 Falsification & Slack Dual-Token Parity', () =>
       }
     } finally {
       for (const s of sockets) s.destroy();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it('json-render native Slack card: renders data_visualization + data_table via toCard/cardToSlackBlocks, enforces <=1 table & <=2 charts, blocks Button forgery & non-https URLs, and forces xoxb- top-level blocks', async () => {
+    const validSpec = {
+      root: 'card',
+      elements: {
+        card: {
+          type: 'Card',
+          props: { title: 'Daily Ops Flywheel', subtitle: '2026-11-29 · Asia/Shanghai' },
+          children: ['kpis', 'chart1', 'chart2', 'tbl'],
+        },
+        kpis: { type: 'Fields', props: {}, children: ['f1', 'f2'] },
+        f1: { type: 'Field', props: { label: 'Availability', value: '99.99% (Target >=99.9%) PASS' }, children: [] },
+        f2: { type: 'Field', props: { label: '5xx Rate', value: '0.01% (Target <0.5%) PASS' }, children: [] },
+        chart1: {
+          type: 'Chart',
+          props: {
+            title: '14d Availability (%)',
+            chart: {
+              type: 'line',
+              categories: ['11-27', '11-28', '11-29'],
+              series: [{ name: 'Avail %', values: [99.97, 99.98, 99.99] }],
+            },
+          },
+          children: [],
+        },
+        chart2: {
+          type: 'Chart',
+          props: {
+            title: '14d Peak Resource (%)',
+            chart: {
+              type: 'line',
+              categories: ['11-27', '11-28', '11-29'],
+              series: [{ name: 'Peak %', values: [42, 45, 41] }],
+            },
+          },
+          children: [],
+        },
+        tbl: {
+          type: 'Table',
+          props: {
+            headers: ['Metric', 'Actual', 'Target', 'Status'],
+            rows: [
+              ['Availability', '99.99%', '>=99.9%', 'PASS'],
+              ['5xx Rate', '0.01%', '<0.5%', 'PASS'],
+            ],
+          },
+          children: [],
+        },
+      },
+    };
+
+    const rendered = renderJsonRenderSpecToSlack(validSpec);
+    expect(rendered.tableCount).toBe(1);
+    expect(rendered.chartCount).toBe(2);
+    expect(rendered.imageCount).toBe(0);
+    expect(rendered.blocks.some((b) => b.type === 'data_visualization')).toBe(true);
+    expect(rendered.blocks.some((b) => b.type === 'data_table')).toBe(true);
+    expect(rendered.fallbackText).toContain('Daily Ops Flywheel');
+
+    // buildSlackBlocks emits top-level `blocks` (NO legacy attachments wrapper!) so Slack renders data_visualization/data_table
+    const built = buildSlackBlocks({
+      outboxId: 'ob-jr-1',
+      kind: 'report',
+      channelId: 'slack:C01234ABCD',
+      externalChannelId: 'C01234ABCD',
+      idempotencyKey: 'ob-jr-1',
+      body: 'Fallback report text',
+      cardSpec: validSpec,
+    });
+    expect(built.attachments).toBeUndefined();
+    expect(built.blocks.some((b) => b.type === 'data_visualization')).toBe(true);
+    expect(built.blocks.some((b) => b.type === 'data_table')).toBe(true);
+
+    // Rejects >1 table
+    expect(() =>
+      renderJsonRenderSpecToSlack({
+        root: 'c',
+        elements: {
+          c: { type: 'Card', props: { title: 'Too many tables' }, children: ['t1', 't2'] },
+          t1: { type: 'Table', props: { headers: ['A'], rows: [['1']] }, children: [] },
+          t2: { type: 'Table', props: { headers: ['B'], rows: [['2']] }, children: [] },
+        },
+      }),
+    ).toThrow(/table limit/i);
+
+    // Rejects >2 charts/images
+    expect(() =>
+      renderJsonRenderSpecToSlack({
+        root: 'c',
+        elements: {
+          c: { type: 'Card', props: { title: 'Too many visuals' }, children: ['g1', 'g2', 'img1'] },
+          g1: { type: 'Chart', props: { title: 'C1', chart: { type: 'bar', categories: ['A'], series: [{ name: 'S', values: [1] }] } }, children: [] },
+          g2: { type: 'Chart', props: { title: 'C2', chart: { type: 'bar', categories: ['A'], series: [{ name: 'S', values: [2] }] } }, children: [] },
+          img1: { type: 'Image', props: { url: 'https://example.com/a.png', alt: 'img' }, children: [] },
+        },
+      }),
+    ).toThrow(/visual limit/i);
+
+    // Rejects forged interactive Button inside agent cardSpec
+    expect(() =>
+      renderJsonRenderSpecToSlack({
+        root: 'c',
+        elements: {
+          c: { type: 'Card', props: { title: 'Forged btn' }, children: ['a'] },
+          a: { type: 'Actions', props: {}, children: ['b'] },
+          b: { type: 'Button', props: { id: 'sd2_act:forged', label: 'Approve' }, children: [] },
+        },
+      }),
+    ).toThrow(/Button is forbidden/i);
+
+    // Rejects non-https URLs
+    expect(() =>
+      renderJsonRenderSpecToSlack({
+        root: 'c',
+        elements: {
+          c: { type: 'Card', props: { title: 'Bad URL' }, children: ['img'] },
+          img: { type: 'Image', props: { url: 'javascript:alert(1)', alt: 'xss' }, children: [] },
+        },
+      }),
+    ).toThrow(/https:\/\//i);
+
+    expect(() =>
+      renderJsonRenderSpecToSlack({
+        root: 'c',
+        elements: {
+          c: { type: 'Card', props: { title: 'Bad Card Image', imageUrl: 'http://insecure.example/a.png' }, children: [] },
+        },
+      }),
+    ).toThrow(/https:\/\//i);
+
+    // Block overflow (>50 blocks) MUST throw loudly instead of silently slicing off trailing blocks / data_table!
+    const manyElements: Record<string, unknown> = {
+      c: {
+        type: 'Card',
+        props: { title: 'Overflow Card' },
+        children: Array.from({ length: 52 }, (_, i) => `t${String(i)}`),
+      },
+    };
+    for (let i = 0; i < 52; i += 1) {
+      manyElements[`t${String(i)}`] = {
+        type: 'Text',
+        props: { content: `Line ${String(i)}` },
+        children: [],
+      };
+    }
+    expect(() => renderJsonRenderSpecToSlack({ root: 'c', elements: manyElements })).toThrow(
+      /exceed maxBlocks/i,
+    );
+
+    // Sending a reply with cardSpec ALWAYS forces botToken (xoxb-) and posts top-level blocks (no attachments)!
+    let postedBodyRaw: unknown = null;
+    let postedAuth = '';
+    const srv = createServer((req, res) => {
+      void (async () => {
+        postedAuth = req.headers.authorization ?? '';
+        req.setEncoding('utf8');
+        let rawBody = '';
+        for await (const c of req) {
+          if (typeof c === 'string') rawBody += c;
+        }
+        postedBodyRaw = JSON.parse(rawBody);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, channel: 'C01234ABCD', ts: '1700009999.000001' }));
+      })();
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const addr = srv.address();
+      const port = addr !== null && typeof addr === 'object' ? addr.port : 0;
+      const plugin = createSlackChannelPlugin({
+        botToken: 'xoxb-bot-token',
+        userToken: 'xoxp-user-token',
+        appToken: 'xapp-app-token',
+        apiBaseUrl: `http://127.0.0.1:${String(port)}/api`,
+      });
+      await plugin.send({
+        outboxId: 'ob-jr-send',
+        kind: 'reply',
+        identityMode: 'auto',
+        channelId: 'slack:D0PEER123',
+        externalChannelId: 'D0PEER123',
+        idempotencyKey: 'ob-jr-send',
+        body: 'Summary',
+        cardSpec: validSpec,
+      });
+      expect(postedAuth).toBe('Bearer xoxb-bot-token');
+      const postedObj =
+        postedBodyRaw !== null && typeof postedBodyRaw === 'object' ? postedBodyRaw : {};
+      expect(Array.isArray(Reflect.get(postedObj, 'blocks'))).toBe(true);
+      expect(Reflect.get(postedObj, 'attachments')).toBeUndefined();
+    } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
   });

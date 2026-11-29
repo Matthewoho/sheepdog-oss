@@ -18,6 +18,10 @@
     "test": "pnpm build && vitest run"
   },
   "dependencies": {
-    "@sheepdog/channel": "workspace:*"
+    "@chat-adapter/slack": "^4.45.0",
+    "@json-render/chat": "^0.23.2",
+    "@sheepdog/channel": "workspace:*",
+    "chat": "^4.45.0",
+    "zod": "^4.6.7"
   }
 }

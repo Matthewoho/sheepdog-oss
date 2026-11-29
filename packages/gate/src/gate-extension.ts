@@ -454,6 +454,188 @@ export const GATE_RPC_METHODS: readonly string[] = [
 
 const DEFAULT_ASK_TTL_MS = 15 * 60_000;
 const DEFAULT_OUTBOX_RETENTION_MS = 7 * 24 * 60 * 60_000;
+const MAX_CARD_SPEC_BYTES = 65_536;
+
+/**
+ * Zero-dependency security validation and full text extraction for `json-render` cardSpec inside `sd2d`:
+ * - Enforces <= 64 KiB, valid `{ root, elements }` shape, <= 1 Table, <= 2 Charts+Images.
+ * - Forbids interactive `Button` elements (prevents forging Sheepdog `sd2_act:` callbacks).
+ * - Enforces `https://` ONLY on `Image` and `LinkButton` URLs.
+ * - Extracts all visible text strings (headers, rows, fields, chart titles, state) so OutboundGates
+ *   and the >500-char approval guard inspect EVERY word of the card (zero gate bypass!).
+ */
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+const FORBIDDEN_CARD_SPEC_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function validateAndExtractCardSpecText(
+  cardSpec: Record<string, unknown>,
+): { readonly ok: true; readonly extractedText: string } | { readonly ok: false; readonly reason: string } {
+  // Check depth & prototype-pollution keys BEFORE JSON.stringify to prevent stack overflow / nested key smuggling.
+  let preCheckError: string | undefined;
+  const checkDepthAndKeys = (val: unknown, depth: number): void => {
+    if (preCheckError !== undefined) return;
+    if (depth > 16) {
+      preCheckError = 'cardSpec exceeds maximum nesting depth (16)';
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) checkDepthAndKeys(item, depth + 1);
+      return;
+    }
+    if (isPlainRecord(val)) {
+      for (const [k, v] of Object.entries(val)) {
+        if (FORBIDDEN_CARD_SPEC_KEYS.has(k)) {
+          preCheckError = `cardSpec contains forbidden object key "${k}"`;
+          return;
+        }
+        checkDepthAndKeys(v, depth + 1);
+      }
+    }
+  };
+  checkDepthAndKeys(cardSpec, 0);
+  if (preCheckError !== undefined) {
+    return { ok: false, reason: preCheckError };
+  }
+
+  const serialized = JSON.stringify(cardSpec);
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_CARD_SPEC_BYTES) {
+    return {
+      ok: false,
+      reason: `cardSpec exceeds maximum size of ${String(MAX_CARD_SPEC_BYTES)} bytes`,
+    };
+  }
+  const rootVal = cardSpec.root;
+  const elementsVal = cardSpec.elements;
+  if (typeof rootVal !== 'string' || rootVal.trim().length === 0) {
+    return { ok: false, reason: 'cardSpec.root must be a non-empty string' };
+  }
+  if (!isPlainRecord(elementsVal)) {
+    return { ok: false, reason: 'cardSpec.elements must be a JSON object' };
+  }
+
+  let tableCount = 0;
+  let visualCount = 0;
+  for (const [elKey, elVal] of Object.entries(elementsVal)) {
+    if (!isPlainRecord(elVal)) {
+      return { ok: false, reason: `cardSpec.elements["${elKey}"] must be an object` };
+    }
+    const elType: unknown = Reflect.get(elVal, 'type');
+    const rawProps: unknown = Reflect.get(elVal, 'props');
+    const elProps = isPlainRecord(rawProps) ? rawProps : {};
+    if (elType === 'Button') {
+      return {
+        ok: false,
+        reason: `cardSpec.elements["${elKey}"]: interactive Button is forbidden inside cardSpec`,
+      };
+    }
+    if (elType === 'Card' && elProps.imageUrl !== undefined && elProps.imageUrl !== null && elProps.imageUrl !== '') {
+      visualCount += 1;
+      const imgUrl = elProps.imageUrl;
+      if (typeof imgUrl !== 'string') {
+        return {
+          ok: false,
+          reason: `cardSpec.elements["${elKey}"]: Card.props.imageUrl must be an https:// URL`,
+        };
+      }
+      try {
+        if (new URL(imgUrl.trim()).protocol !== 'https:') {
+          return {
+            ok: false,
+            reason: `cardSpec.elements["${elKey}"]: Card.props.imageUrl must use https://`,
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          reason: `cardSpec.elements["${elKey}"]: invalid URL in Card.props.imageUrl`,
+        };
+      }
+    }
+    if (elType === 'LinkButton' || elType === 'Image') {
+      const urlVal = elProps.url;
+      if (typeof urlVal !== 'string') {
+        return {
+          ok: false,
+          reason: `cardSpec.elements["${elKey}"]: ${String(elType)}.props.url must be an https:// URL`,
+        };
+      }
+      try {
+        if (new URL(urlVal.trim()).protocol !== 'https:') {
+          return {
+            ok: false,
+            reason: `cardSpec.elements["${elKey}"]: ${String(elType)}.props.url must use https://`,
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          reason: `cardSpec.elements["${elKey}"]: invalid URL in ${String(elType)}.props.url`,
+        };
+      }
+    }
+    if (elType === 'Table') tableCount += 1;
+    if (elType === 'Chart' || elType === 'Image') visualCount += 1;
+  }
+
+  if (tableCount > 1) {
+    return { ok: false, reason: `cardSpec exceeds Slack max 1 table limit (got ${String(tableCount)})` };
+  }
+  if (visualCount > 2) {
+    return {
+      ok: false,
+      reason: `cardSpec exceeds Slack max 2 charts/images limit (got ${String(visualCount)})`,
+    };
+  }
+
+  // Extract EVERY string inside element props/visible/repeat and state (skipping ONLY element-level
+  // structural `type` and `children` keys so `state: { type: "<secret>" }` is NEVER missed).
+  const strings: string[] = [];
+  let limitError: string | undefined;
+  const collectAllStrings = (val: unknown, depth: number): void => {
+    if (limitError !== undefined) return;
+    if (depth > 16) {
+      limitError = 'cardSpec exceeds maximum nesting depth (16)';
+      return;
+    }
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.length > 0) {
+        if (strings.length >= 2000) {
+          limitError = 'cardSpec exceeds maximum inspectable string count (2000)';
+          return;
+        }
+        strings.push(trimmed);
+      }
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) collectAllStrings(item, depth + 1);
+      return;
+    }
+    if (isPlainRecord(val)) {
+      for (const v of Object.values(val)) {
+        collectAllStrings(v, depth + 1);
+      }
+    }
+  };
+  for (const elVal of Object.values(elementsVal)) {
+    if (!isPlainRecord(elVal)) continue;
+    for (const [k, v] of Object.entries(elVal)) {
+      if (k === 'type' || k === 'children') continue;
+      collectAllStrings(v, 1);
+    }
+  }
+  if (cardSpec.state !== undefined) {
+    collectAllStrings(cardSpec.state, 1);
+  }
+  if (limitError !== undefined) {
+    return { ok: false, reason: limitError };
+  }
+  return { ok: true, extractedText: strings.join('\n') };
+}
 
 function parseJsonStringArray(raw: string): readonly string[] {
   try {
@@ -2574,6 +2756,38 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             };
             return { ok: true, result: resp };
           }
+          if (requestedIdentity === 'user' && p.cardSpec !== undefined) {
+            const resp: SaySubmitResult = {
+              status: 'denied',
+              accepted: false,
+              reason: 'card_spec_bot_identity_only',
+              guidance: "Native json-render cardSpec messages must use bot identity ('auto' or 'bot'), never 'user'.",
+            };
+            return { ok: true, result: resp };
+          }
+          let extractedCardSpecText = '';
+          if (p.cardSpec !== undefined) {
+            const cardCheck = validateAndExtractCardSpecText(p.cardSpec);
+            if (!cardCheck.ok) {
+              const resp: SaySubmitResult = {
+                status: 'rejected',
+                accepted: false,
+                findings: [
+                  {
+                    gateId: 'json_render_card_spec',
+                    severity: 'reject',
+                    code: 'invalid_card_spec',
+                    message: cardCheck.reason,
+                    fixHint:
+                      'Provide a valid json-render spec (<=64 KiB, <=1 Table, <=2 Charts/Images, no Button, https:// URLs only).',
+                  },
+                ],
+                guidance: `Invalid cardSpec: ${cardCheck.reason}`,
+              };
+              return { ok: true, result: resp };
+            }
+            extractedCardSpecText = cardCheck.extractedText;
+          }
           if (
             requestedIdentity === 'user' &&
             p.audience.channelId !== undefined &&
@@ -2714,6 +2928,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           }
 
           // Run @sheepdog/policy OutboundGates (CardContracts + PhraseLint + custom gates)
+          // When cardSpec is present, inspect BOTH p.body AND all visible text inside cardSpec (zero gate bypass!)
+          const gateInspectBody =
+            extractedCardSpecText.length > 0 ? `${p.body}\n\n${extractedCardSpecText}` : p.body;
           const prof = resolveActiveProfile(ctx);
           if (prof !== null) {
             const sayReq: SayRequest = {
@@ -2721,7 +2938,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               actor: partyId,
               ...(resolved.itemId !== undefined ? { itemId: resolved.itemId } : {}),
               ...(p.summary !== undefined ? { summary: p.summary } : {}),
-              body: p.body,
+              body: gateInspectBody,
               ...(p.options !== undefined
                 ? {
                     options: p.options.map((opt) => ({
@@ -2807,6 +3024,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             kind: p.kind,
             summary: p.summary,
             body: p.body,
+            ...(p.cardSpec !== undefined ? { cardSpec: p.cardSpec } : {}),
             audience: p.audience,
             identity: requestedIdentity,
             startCard: p.startCard === true,
@@ -2921,7 +3139,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               const audienceNote = isAuthoritative
                 ? `${effectiveChannelKind} (external=${String(mergedHasExternalOrg === true)}, members=${String(mergedMemberCount ?? 'unknown')})`
                 : `UNVERIFIED audience (${p.audience.channelId ?? p.audience.channelKind})`;
-              const rawDisplay = `[${p.kind} -> ${p.audience.channelId ?? p.audience.channelKind} | ${audienceNote}]\n${p.body}`;
+              const rawDisplay = `[${p.kind} -> ${p.audience.channelId ?? p.audience.channelKind} | ${audienceNote}]\n${gateInspectBody}`;
               const display = prepareApprovalDisplayText(rawDisplay);
               const canApproveOneOff = resolved.itemId !== undefined && askTags.length > 0;
               const askCreatedAt = ctx.clock();
@@ -4699,10 +4917,22 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             };
           }
 
+          if (p.cardSpec !== undefined) {
+            const noticeCardCheck = validateAndExtractCardSpecText(p.cardSpec);
+            if (!noticeCardCheck.ok) {
+              return {
+                ok: false,
+                code: 'bad_request',
+                message: `Invalid cardSpec for notice.submit: ${noticeCardCheck.reason}`,
+              };
+            }
+          }
+
           const noticePayloadJson = JSON.stringify({
             kind: 'notice',
             ...(p.title !== undefined ? { title: p.title } : {}),
             body: p.body,
+            ...(p.cardSpec !== undefined ? { cardSpec: p.cardSpec } : {}),
             ...(p.cardTone !== undefined ? { cardTone: p.cardTone } : {}),
             ...(p.statusFootnote !== undefined ? { statusFootnote: p.statusFootnote } : {}),
           });

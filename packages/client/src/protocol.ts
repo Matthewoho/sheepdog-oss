@@ -18,6 +18,79 @@ export const PosIntSchema = z
   .min(1)
   .refine((n) => Number.isSafeInteger(n), 'Must be a positive safe integer');
 
+const FORBIDDEN_PLAIN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function assertNoForbiddenKeysDeep(
+  val: unknown,
+  ctx: z.RefinementCtx,
+  path: (string | number)[],
+  depth: number,
+): boolean {
+  if (depth > 20) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Payload exceeds maximum nesting depth (20)',
+      path,
+    });
+    return false;
+  }
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i += 1) {
+      if (!assertNoForbiddenKeysDeep(val[i], ctx, [...path, i], depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (val !== null && typeof val === 'object') {
+    for (const [k, v] of Object.entries(val)) {
+      if (FORBIDDEN_PLAIN_OBJECT_KEYS.has(k)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Forbidden payload key: ${k}`,
+          path: [...path, k],
+        });
+        return false;
+      }
+      if (!assertNoForbiddenKeysDeep(v, ctx, [...path, k], depth + 1)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export const PlainObjectPayloadSchema = z.unknown().transform((val, ctx): Record<string, unknown> => {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Expected a plain JSON object',
+    });
+    return z.NEVER;
+  }
+  const proto: unknown = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Expected a plain JSON object',
+    });
+    return z.NEVER;
+  }
+  if (!assertNoForbiddenKeysDeep(val, ctx, [], 0)) {
+    return z.NEVER;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val)) {
+    Object.defineProperty(out, k, {
+      value: v,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+});
+
 export const PrincipalSchema = NonEmptyStringSchema.refine((value) => {
   if (value.startsWith('party:')) {
     const partyId = value.slice('party:'.length);
@@ -590,6 +663,7 @@ export const SaySubmitParamsSchema = z
     kind: z.enum(['ask', 'report', 'reply']),
     summary: z.string().optional(),
     body: NonEmptyStringSchema,
+    cardSpec: PlainObjectPayloadSchema.optional(),
     audience: SaySubmitAudienceSchema,
     identity: SayIdentityModeSchema.optional(),
     startCard: z.boolean().optional(),
@@ -1113,6 +1187,7 @@ export const NoticeSubmitParamsSchema = z.discriminatedUnion('mode', [
       itemId: NonEmptyStringSchema.optional(),
       title: z.string().optional(),
       body: NonEmptyStringSchema,
+      cardSpec: PlainObjectPayloadSchema.optional(),
       cardTone: z.enum(['orange', 'blue', 'neutral']).optional(),
       upsertKey: NonEmptyStringSchema.optional(),
       footnoteOnly: z.boolean().optional(),
@@ -1192,44 +1267,6 @@ export type SessionControlKind = z.infer<typeof SessionControlKindSchema>;
 
 export const ControlKindSchema = z.union([CliControlKindSchema, SessionControlKindSchema]);
 export type ControlKind = z.infer<typeof ControlKindSchema>;
-
-const FORBIDDEN_PLAIN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-export const PlainObjectPayloadSchema = z.unknown().transform((val, ctx): Record<string, unknown> => {
-  if (val === null || typeof val !== 'object' || Array.isArray(val)) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'Expected a plain JSON object',
-    });
-    return z.NEVER;
-  }
-  const proto: unknown = Object.getPrototypeOf(val);
-  if (proto !== Object.prototype && proto !== null) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'Expected a plain JSON object',
-    });
-    return z.NEVER;
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(val)) {
-    if (FORBIDDEN_PLAIN_OBJECT_KEYS.has(k)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `Forbidden payload key: ${k}`,
-        path: [k],
-      });
-      return z.NEVER;
-    }
-    Object.defineProperty(out, k, {
-      value: v,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  return out;
-});
 
 export const ControlSubmitParamsSchema = z
   .object({

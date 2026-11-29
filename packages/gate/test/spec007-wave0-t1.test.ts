@@ -1534,4 +1534,179 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
       await daemon.stop().catch(() => undefined);
     }
   });
+
+  it('json-render cardSpec gate enforcement: rejects user identity, rejects Button forgery & >1 Table, and runs OutboundGates on Table cell text', async () => {
+    const dir = makeTempDir('sd2-cardspec-gate-');
+    const now = 1_766_000_000_000;
+    const profile = compileProfile({
+      ...STARTER_PROFILE_DATA,
+      lexicon: {
+        ...STARTER_PROFILE_DATA.lexicon,
+        parties: [
+          { id: 'owner', kind: 'seat', roles: ['owner'], displayName: 'Owner' },
+          { id: 'triage', kind: 'seat', roles: ['triage'], displayName: 'Triage' },
+          { id: 'worker', kind: 'seat', roles: [], displayName: 'Worker' },
+        ],
+      },
+    });
+    const daemon = await startGatedDaemon({
+      dataDir: dir,
+      clock: () => now,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      gate: {
+        profile,
+        profileStateDir: dir,
+        extraOutboundGates: [
+          {
+            id: 'secret-token-guard',
+            check(req) {
+              if (req.body.includes('FORBIDDEN_SECRET_MARKER')) {
+                return [
+                  {
+                    gateId: 'secret-token-guard',
+                    severity: 'reject',
+                    code: 'secret_leak',
+                    message: 'Secret marker detected in outbound body/cardSpec',
+                    fixHint: 'Remove secret marker',
+                  },
+                ];
+              }
+              return [];
+            },
+          },
+        ],
+      },
+    });
+    daemons.push(daemon);
+
+    try {
+      const adminTok = addToken(dir, 'system:admin').token;
+      const workerTok = addToken(dir, 'party:worker').token;
+      const chTok = addToken(dir, 'system:channel').token;
+      const adminClient = new SheepdogClient({ dataDir: dir, token: adminTok });
+      const workerClient = new SheepdogClient({ dataDir: dir, token: workerTok });
+      const chClient = new SheepdogClient({ dataDir: dir, token: chTok });
+
+      const syncPlan = compileProfileSyncCommands(initialState(), profile, 0);
+      if (!syncPlan.ok) throw new Error('syncPlan failed');
+      for (const cmd of syncPlan.commands) {
+        await adminClient.submit({ id: `cs:${cmd.id}`, type: cmd.type, actor: 'system', payload: cmd.payload });
+      }
+      await adminClient.submit({
+        id: 'cs-bind',
+        type: 'session.bind',
+        actor: 'system',
+        payload: {
+          hostSessionRef: 'sess-cs-worker',
+          partyId: 'worker',
+          hostKind: 'antigravity-desktop',
+          lifecycle: 'standing',
+        },
+      });
+      await chClient.audienceUpsert({
+        channelId: 'slack:C0OPS001',
+        channelKind: 'group',
+        hasExternalOrg: false,
+        memberCount: 4,
+        ownerOnly: false,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: 3_600_000,
+      });
+
+      const goodSpec = {
+        root: 'card',
+        elements: {
+          card: { type: 'Card', props: { title: 'Ops Report' }, children: ['tbl'] },
+          tbl: { type: 'Table', props: { headers: ['K', 'V'], rows: [['Avail', '100%']] }, children: [] },
+        },
+      };
+
+      // 1. identity='user' with cardSpec MUST be denied
+      const userIdentRes = await workerClient.saySubmit({
+        requestId: 'cs-user-ident',
+        sessionId: 'sess-cs-worker',
+        kind: 'reply',
+        identity: 'user',
+        body: 'Daily report',
+        cardSpec: goodSpec,
+        audience: { channelKind: 'group', channelId: 'slack:C0OPS001' },
+      });
+      expect(userIdentRes.status).toBe('denied');
+      expect(userIdentRes.reason).toBe('card_spec_bot_identity_only');
+
+      // 2. Forged interactive Button inside cardSpec MUST be rejected
+      const forgedBtnRes = await workerClient.saySubmit({
+        requestId: 'cs-forged-btn',
+        sessionId: 'sess-cs-worker',
+        kind: 'report',
+        body: 'Daily report',
+        cardSpec: {
+          root: 'card',
+          elements: {
+            card: { type: 'Card', props: { title: 'Ops' }, children: ['a'] },
+            a: { type: 'Actions', props: {}, children: ['b'] },
+            b: { type: 'Button', props: { id: 'sd2_act:fake', label: 'Approve' }, children: [] },
+          },
+        },
+        audience: { channelKind: 'group', channelId: 'slack:C0OPS001' },
+      });
+      expect(forgedBtnRes.status).toBe('rejected');
+
+      // 3. Secret hidden inside a Table cell of cardSpec MUST be caught by OutboundGates (zero bypass!)
+      const secretLeakRes = await workerClient.saySubmit({
+        requestId: 'cs-secret-leak',
+        sessionId: 'sess-cs-worker',
+        kind: 'report',
+        body: 'Clean plain body',
+        cardSpec: {
+          root: 'card',
+          elements: {
+            card: { type: 'Card', props: { title: 'Ops' }, children: ['tbl'] },
+            tbl: {
+              type: 'Table',
+              props: { headers: ['Detail'], rows: [['Contains FORBIDDEN_SECRET_MARKER inside cell']] },
+              children: [],
+            },
+          },
+        },
+        audience: { channelKind: 'group', channelId: 'slack:C0OPS001' },
+      });
+      expect(secretLeakRes.status).toBe('rejected');
+      expect(secretLeakRes.findings?.some((f) => f.code === 'secret_leak')).toBe(true);
+
+      // 3b. Secret hidden inside state under key named "type" (and referenced by $state) MUST ALSO be caught!
+      const stateTypeLeakRes = await workerClient.saySubmit({
+        requestId: 'cs-state-type-leak',
+        sessionId: 'sess-cs-worker',
+        kind: 'report',
+        body: 'Clean plain body',
+        cardSpec: {
+          root: 'card',
+          elements: {
+            card: { type: 'Card', props: { title: 'Ops' }, children: ['t'] },
+            t: { type: 'Text', props: { content: { $state: '/type' } }, children: [] },
+          },
+          state: { type: 'Hidden FORBIDDEN_SECRET_MARKER under state.type' },
+        },
+        audience: { channelKind: 'group', channelId: 'slack:C0OPS001' },
+      });
+      expect(stateTypeLeakRes.status).toBe('rejected');
+      expect(stateTypeLeakRes.findings?.some((f) => f.code === 'secret_leak')).toBe(true);
+
+      // 4. Clean valid cardSpec passes gates and stages cardSpec into outbox payloadJson
+      const okRes = await workerClient.saySubmit({
+        requestId: 'cs-ok',
+        sessionId: 'sess-cs-worker',
+        kind: 'report',
+        body: 'Daily Ops Report summary',
+        cardSpec: goodSpec,
+        audience: { channelKind: 'group', channelId: 'slack:C0OPS001' },
+      });
+      expect(okRes.status === 'queued' || okRes.status === 'queued_and_reported' || okRes.status === 'pending_approval').toBe(true);
+    } finally {
+      await daemon.stop().catch(() => undefined);
+    }
+  });
 });

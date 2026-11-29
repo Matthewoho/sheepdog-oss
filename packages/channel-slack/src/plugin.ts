@@ -795,8 +795,8 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
   }
 
   function selectOutboundToken(message: OutboundMessage): string {
-    // Hard safety rule: owner cards, notices, asks, reports ALWAYS use botToken (`xoxb-`)!
-    if (message.kind !== 'reply') {
+    // Hard safety rule: owner cards, notices, asks, reports, and json-render native cards ALWAYS use botToken (`xoxb-`)!
+    if (message.kind !== 'reply' || message.cardSpec !== undefined) {
       return options.botToken;
     }
     const mode = message.identityMode ?? 'auto';
