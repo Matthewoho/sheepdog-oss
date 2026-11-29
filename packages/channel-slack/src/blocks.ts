@@ -49,6 +49,19 @@ function escapeSlackMrkdwn(raw: string): string {
   return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+function formatSlackChannelRef(raw: string): string {
+  const clean = sanitizeCardText(raw).trim();
+  const chMatch = /^(?:slack:)?([CG][A-Z0-9]{4,32})$/.exec(clean);
+  if (chMatch !== null && chMatch[1] !== undefined) {
+    return `<#${chMatch[1]}>`;
+  }
+  const dmMatch = /^(?:slack:)?(D[A-Z0-9]{4,32})$/.exec(clean);
+  if (dmMatch !== null && dmMatch[1] !== undefined) {
+    return `DM (\`${dmMatch[1]}\`)`;
+  }
+  return `\`${escapeSlackMrkdwn(clean)}\``;
+}
+
 function formatCodeFencedBody(raw: string): string {
   const safe = sanitizeCardText(raw).replace(/```/g, "'''");
   return `\`\`\`\n${safe}\n\`\`\``;
@@ -106,7 +119,7 @@ function buildActionElements(buttons: readonly ChannelActionButton[]): readonly 
     const style =
       btn.actionKind === 'approve'
         ? 'primary'
-        : btn.actionKind === 'deny' || btn.actionKind === 'stop'
+        : btn.actionKind === 'deny'
           ? 'danger'
           : undefined;
     return {
@@ -230,52 +243,91 @@ export function buildSlackBlocks(message: OutboundMessage): SlackBlockPayload {
     });
   }
 
+  // Structured metadata bar for approval cards (clean context row + divider, zero bracket spam)
+  if (message.kind === 'approval_card') {
+    const metaParts: string[] = [];
+    if (message.partyId !== undefined && message.partyId.trim().length > 0) {
+      metaParts.push(`From *${escapeSlackMrkdwn(sanitizeCardText(message.partyId))}*`);
+    }
+    if (message.targetChannelId !== undefined && message.targetChannelId.trim().length > 0) {
+      metaParts.push(`To ${formatSlackChannelRef(message.targetChannelId)}`);
+    }
+    if (message.audienceLabel !== undefined && message.audienceLabel.trim().length > 0) {
+      metaParts.push(escapeSlackMrkdwn(sanitizeCardText(message.audienceLabel)));
+    }
+    if (metaParts.length > 0) {
+      blocks.push({
+        type: 'context',
+        elements: [
+          {
+            type: 'mrkdwn',
+            text: metaParts.join('  ·  '),
+          },
+        ],
+      });
+      blocks.push({ type: 'divider' });
+    }
+  }
+
   const lines: string[] = [];
   if (safeSummary !== undefined && safeSummary.length > 0) {
     lines.push(`*${escapeSlackMrkdwn(safeSummary)}*`);
   }
-  if (message.kind === 'approval_card' || message.kind === 'ask') {
+  // Only fence literal shell/tool commands in monospace code blocks; render natural prose cleanly
+  // with escaped mrkdwn so Slack does not wrap Chinese/English messages in an ugly collapsed gray box.
+  if (message.askKind === 'tool_call') {
     lines.push(formatCodeFencedBody(message.body));
-  } else {
+  } else if (safeBody.length > 0) {
     lines.push(escapeSlackMrkdwn(safeBody));
-  }
-  if (safeNotice !== undefined && safeNotice.length > 0) {
-    lines.push(`_${escapeSlackMrkdwn(safeNotice)}_`);
   }
 
   // Split very long multi-paragraph index cards across sections cleanly before clamping at 50 blocks
   const combinedText = lines.join('\n\n');
-  if (combinedText.length <= SLACK_SECTION_MAX_CHARS) {
-    blocks.push({
-      type: 'section',
-      text: {
-        type: 'mrkdwn',
-        text: combinedText,
-      },
-    });
-  } else {
-    const paragraphs = combinedText.split('\n\n');
-    let chunk = '';
-    for (const para of paragraphs) {
-      const candidate = chunk.length === 0 ? para : `${chunk}\n\n${para}`;
-      if (candidate.length <= SLACK_SECTION_MAX_CHARS) {
-        chunk = candidate;
-      } else {
-        if (chunk.length > 0) {
-          blocks.push({
-            type: 'section',
-            text: { type: 'mrkdwn', text: clampSectionMrkdwn(chunk) },
-          });
-        }
-        chunk = para;
-      }
-    }
-    if (chunk.length > 0) {
+  if (combinedText.length > 0) {
+    if (combinedText.length <= SLACK_SECTION_MAX_CHARS) {
       blocks.push({
         type: 'section',
-        text: { type: 'mrkdwn', text: clampSectionMrkdwn(chunk) },
+        text: {
+          type: 'mrkdwn',
+          text: combinedText,
+        },
       });
+    } else {
+      const paragraphs = combinedText.split('\n\n');
+      let chunk = '';
+      for (const para of paragraphs) {
+        const candidate = chunk.length === 0 ? para : `${chunk}\n\n${para}`;
+        if (candidate.length <= SLACK_SECTION_MAX_CHARS) {
+          chunk = candidate;
+        } else {
+          if (chunk.length > 0) {
+            blocks.push({
+              type: 'section',
+              text: { type: 'mrkdwn', text: clampSectionMrkdwn(chunk) },
+            });
+          }
+          chunk = para;
+        }
+      }
+      if (chunk.length > 0) {
+        blocks.push({
+          type: 'section',
+          text: { type: 'mrkdwn', text: clampSectionMrkdwn(chunk) },
+        });
+      }
     }
+  }
+
+  if (safeNotice !== undefined && safeNotice.length > 0) {
+    blocks.push({
+      type: 'context',
+      elements: [
+        {
+          type: 'mrkdwn',
+          text: `_${escapeSlackMrkdwn(safeNotice)}_`,
+        },
+      ],
+    });
   }
 
   if (
@@ -366,24 +418,34 @@ export function buildSlackCardUpdateBlocks(update: ChannelCardUpdate): {
   if (safeSummary !== undefined && safeSummary.length > 0) {
     sectionLines.push(`*${escapeSlackMrkdwn(safeSummary)}*`);
   }
-  const metaParts: string[] = [`*[${escapeSlackMrkdwn(safeStatus)}]*`];
+  if (safeBody.length > 0) {
+    sectionLines.push(escapeSlackMrkdwn(safeBody));
+  }
+  if (sectionLines.length > 0) {
+    blocks.push({
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: clampSectionMrkdwn(sectionLines.join('\n')),
+      },
+    });
+  }
+
+  const metaParts: string[] = [`*${escapeSlackMrkdwn(safeStatus)}*`];
   if (safeTarget !== undefined && safeTarget.length > 0) {
-    metaParts.push(`target: \`${escapeSlackMrkdwn(safeTarget)}\``);
+    metaParts.push(`To ${formatSlackChannelRef(safeTarget)}`);
   }
   if (timeText !== undefined) {
     metaParts.push(timeText);
   }
-  sectionLines.push(metaParts.join(' · '));
-  if (safeBody.length > 0) {
-    sectionLines.push(escapeSlackMrkdwn(safeBody));
-  }
-
   blocks.push({
-    type: 'section',
-    text: {
-      type: 'mrkdwn',
-      text: clampSectionMrkdwn(sectionLines.join('\n')),
-    },
+    type: 'context',
+    elements: [
+      {
+        type: 'mrkdwn',
+        text: metaParts.join('  ·  '),
+      },
+    ],
   });
 
   if (

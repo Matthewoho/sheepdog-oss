@@ -637,6 +637,128 @@ function validateAndExtractCardSpecText(
   return { ok: true, extractedText: strings.join('\n') };
 }
 
+function formatCardSpecReadablePreview(cardSpec: Record<string, unknown>): string {
+  const elementsVal = cardSpec.elements;
+  if (!isPlainRecord(elementsVal)) return '';
+  const lines: string[] = [];
+  for (const elVal of Object.values(elementsVal)) {
+    if (!isPlainRecord(elVal)) continue;
+    const elType = Reflect.get(elVal, 'type');
+    const rawProps = Reflect.get(elVal, 'props');
+    const props = isPlainRecord(rawProps) ? rawProps : {};
+    if (elType === 'Card') {
+      const title = Reflect.get(props, 'title');
+      if (typeof title === 'string' && title.trim().length > 0) {
+        lines.push(`Card: ${title.trim()}`);
+      }
+    } else if (elType === 'Text') {
+      const content = Reflect.get(props, 'content');
+      if (typeof content === 'string' && content.trim().length > 0) {
+        lines.push(content.trim());
+      }
+    } else if (elType === 'Table') {
+      const headers = Reflect.get(props, 'headers');
+      const rows = Reflect.get(props, 'rows');
+      if (Array.isArray(headers) && headers.length > 0) {
+        const hdrText = headers
+          .map((h) => (typeof h === 'string' ? h.trim() : String(h)))
+          .filter((h) => h.length > 0)
+          .join(' | ');
+        if (hdrText.length > 0) {
+          lines.push(hdrText);
+        }
+      }
+      if (Array.isArray(rows)) {
+        for (const row of rows.slice(0, 8)) {
+          if (!Array.isArray(row)) continue;
+          const cells = row
+            .map((c) => (typeof c === 'string' ? c.trim() : String(c)))
+            .filter((c) => c.length > 0);
+          if (cells.length > 0) {
+            lines.push(`• ${cells.join(': ')}`);
+          }
+        }
+        if (rows.length > 8) {
+          lines.push(`• ... (+${String(rows.length - 8)} more rows)`);
+        }
+      }
+    } else if (elType === 'Chart' || elType === 'Image') {
+      const title = Reflect.get(props, 'title') ?? Reflect.get(props, 'alt');
+      if (typeof title === 'string' && title.trim().length > 0) {
+        lines.push(`${String(elType)}: ${title.trim()}`);
+      }
+    }
+  }
+  return lines.join('\n');
+}
+
+function extractApprovalCardPresentation(ask: PendingAskRow): {
+  readonly title: string;
+  readonly summary?: string;
+  readonly audienceLabel?: string;
+} {
+  let frozen: Record<string, unknown> | null = null;
+  try {
+    const parsed: unknown = JSON.parse(ask.frozenPayloadJson);
+    if (isPlainRecord(parsed)) frozen = parsed;
+  } catch {
+    frozen = null;
+  }
+
+  let audienceLabel: string | undefined;
+  if (ask.audienceSnapshotJson !== null) {
+    try {
+      const snap: unknown = JSON.parse(ask.audienceSnapshotJson);
+      if (isPlainRecord(snap)) {
+        const auth = Reflect.get(snap, 'authoritative') === true;
+        const kind = Reflect.get(snap, 'channelKind');
+        const ext = Reflect.get(snap, 'hasExternalOrg') === true;
+        const members = Reflect.get(snap, 'memberCount');
+        if (!auth) {
+          audienceLabel = 'Unverified audience';
+        } else {
+          const parts: string[] = [];
+          if (typeof kind === 'string' && kind.length > 0) parts.push(kind);
+          if (typeof members === 'number') parts.push(`${String(members)} members`);
+          if (ext) parts.push('external org');
+          audienceLabel = parts.join(' · ');
+        }
+      }
+    } catch {
+      audienceLabel = undefined;
+    }
+  }
+
+  if (ask.askKind === 'say_submit') {
+    const params = frozen !== null && isPlainRecord(frozen.params) ? frozen.params : null;
+    const rawKind = params !== null ? Reflect.get(params, 'kind') : undefined;
+    const kindStr = typeof rawKind === 'string' && rawKind.length > 0 ? rawKind : 'message';
+    const rawSummary = params !== null ? Reflect.get(params, 'summary') : undefined;
+    const summary =
+      typeof rawSummary === 'string' && rawSummary.trim().length > 0
+        ? rawSummary.trim()
+        : undefined;
+    return {
+      title: `Approval · Outbound (${kindStr})`,
+      ...(summary !== undefined ? { summary } : {}),
+      ...(audienceLabel !== undefined ? { audienceLabel } : {}),
+    };
+  }
+
+  const toolCall = frozen !== null && isPlainRecord(frozen.toolCall) ? frozen.toolCall : null;
+  const rawTool = toolCall !== null ? Reflect.get(toolCall, 'tool') : undefined;
+  const toolStr = typeof rawTool === 'string' && rawTool.length > 0 ? rawTool : 'action';
+  const rawCwd = frozen !== null ? Reflect.get(frozen, 'cwd') : undefined;
+  const summary =
+    toolStr === 'shell' && typeof rawCwd === 'string' && rawCwd.length > 0
+      ? `shell in ${rawCwd}`
+      : undefined;
+  return {
+    title: `Approval · Tool (${toolStr})`,
+    ...(summary !== undefined ? { summary } : {}),
+  };
+}
+
 function parseJsonStringArray(raw: string): readonly string[] {
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -1029,6 +1151,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
   ): void => {
     if (outboxStore === null) return;
     const tags = parseJsonStringArray(ask.allowedTagsJson);
+    const presentation = extractApprovalCardPresentation(ask);
     for (const targetCh of resolveEffectiveApprovalChannels(now)) {
       const isWeb = targetCh === 'web:control';
       // For Lark oc_* approval channels, verify cached audience is explicitly a DM (skip if known group!)
@@ -1063,6 +1186,11 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         channelId: targetCh,
         payloadJson: JSON.stringify({
           kind: 'approval_card',
+          title: presentation.title,
+          ...(presentation.summary !== undefined ? { summary: presentation.summary } : {}),
+          ...(presentation.audienceLabel !== undefined
+            ? { audienceLabel: presentation.audienceLabel }
+            : {}),
           askRef: ask.askRef,
           askKind: ask.askKind,
           partyId: ask.partyId,
@@ -3136,11 +3264,17 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             if (outboxStore !== null && outboxStore.getPendingAsk(commandId) === undefined) {
               const askTags = collectIntentRiskTags([intent]);
               const sayContentHash = sha256Hex(canonicalJson(sayPayloadObj));
-              const audienceNote = isAuthoritative
-                ? `${effectiveChannelKind} (external=${String(mergedHasExternalOrg === true)}, members=${String(mergedMemberCount ?? 'unknown')})`
-                : `UNVERIFIED audience (${p.audience.channelId ?? p.audience.channelKind})`;
-              const rawDisplay = `[${p.kind} -> ${p.audience.channelId ?? p.audience.channelKind} | ${audienceNote}]\n${gateInspectBody}`;
-              const display = prepareApprovalDisplayText(rawDisplay);
+              const inspectDisplay = prepareApprovalDisplayText(gateInspectBody);
+              const cardPreview =
+                p.cardSpec !== undefined ? formatCardSpecReadablePreview(p.cardSpec) : '';
+              const readableBody = [p.body.trim(), cardPreview]
+                .filter((part) => part.length > 0)
+                .join('\n\n');
+              const display = prepareApprovalDisplayText(
+                readableBody.length > 0 ? readableBody : gateInspectBody,
+              );
+              const truncatedForExternal =
+                inspectDisplay.truncatedForExternal || display.truncatedForExternal;
               const canApproveOneOff = resolved.itemId !== undefined && askTags.length > 0;
               const askCreatedAt = ctx.clock();
               outboxStore.createPendingAsk({
@@ -3162,8 +3296,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 audienceSnapshotJson,
                 targetChannelId: p.audience.channelId ?? null,
                 previewText: display.previewText,
-                fullText: display.fullText,
-                truncatedForExternal: display.truncatedForExternal,
+                fullText: inspectDisplay.fullText,
+                truncatedForExternal,
                 expiresAt: askCreatedAt + askTtlMs,
                 createdAt: askCreatedAt,
               });
@@ -4538,6 +4672,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             kind: frozenSayParams.kind,
             summary: frozenSayParams.summary,
             body: frozenSayParams.body,
+            ...(frozenSayParams.cardSpec !== undefined
+              ? { cardSpec: frozenSayParams.cardSpec }
+              : {}),
             audience: frozenSayParams.audience,
             identity: frozenSayParams.identity ?? 'auto',
             startCard: frozenSayParams.startCard === true,

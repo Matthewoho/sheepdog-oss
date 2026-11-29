@@ -49,6 +49,10 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
   const summaryVal: unknown = Reflect.get(parsed, 'summary');
   const noticeVal: unknown = Reflect.get(parsed, 'notice');
   const askRefVal: unknown = Reflect.get(parsed, 'askRef');
+  const askKindVal: unknown = Reflect.get(parsed, 'askKind');
+  const partyIdVal: unknown = Reflect.get(parsed, 'partyId');
+  const targetChannelIdVal: unknown = Reflect.get(parsed, 'targetChannelId');
+  const audienceLabelVal: unknown = Reflect.get(parsed, 'audienceLabel');
   const tagsVal: unknown = Reflect.get(parsed, 'tags');
   const replyToVal: unknown = Reflect.get(parsed, 'replyToExternalId');
   const threadVal: unknown = Reflect.get(parsed, 'threadExternalId');
@@ -145,6 +149,18 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
     ...(typeof noticeVal === 'string' ? { notice: noticeVal } : {}),
     ...(tags !== undefined ? { tags } : {}),
     ...(typeof askRefVal === 'string' ? { askRef: askRefVal } : {}),
+    ...(askKindVal === 'tool_call' || askKindVal === 'say_submit' ? { askKind: askKindVal } : {}),
+    ...(typeof partyIdVal === 'string' && partyIdVal.length > 0
+      ? { partyId: partyIdVal }
+      : entry.partyId !== null && entry.partyId !== undefined && entry.partyId.length > 0
+        ? { partyId: entry.partyId }
+        : {}),
+    ...(typeof targetChannelIdVal === 'string' && targetChannelIdVal.length > 0
+      ? { targetChannelId: targetChannelIdVal }
+      : {}),
+    ...(typeof audienceLabelVal === 'string' && audienceLabelVal.length > 0
+      ? { audienceLabel: audienceLabelVal }
+      : {}),
     itemId: entry.itemId,
     ...(typeof replyToVal === 'string' ? { replyToExternalId: replyToVal } : {}),
     ...(typeof threadVal === 'string' ? { threadExternalId: threadVal } : {}),

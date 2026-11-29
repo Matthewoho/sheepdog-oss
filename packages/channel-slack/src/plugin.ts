@@ -979,10 +979,15 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
         ...(threadTs !== undefined ? { thread_ts: threadTs } : {}),
       };
 
-      const richBody: Record<string, unknown> =
-        blockPayload.attachments !== undefined && blockPayload.attachments.length > 0
-          ? { ...baseBody, attachments: blockPayload.attachments }
-          : { ...baseBody, blocks: blockPayload.blocks };
+      const hasAttachments =
+        blockPayload.attachments !== undefined && blockPayload.attachments.length > 0;
+      // Slack renders BOTH top-level `text` and `attachments[].blocks` when both are non-empty,
+      // duplicating the entire card above the sidebar. Send empty top-level `text` with attachments
+      // (Slack uses `attachments[0].fallback` for notifications) while keeping full `text` in `baseBody`
+      // for plain-text fallback on `invalid_blocks`.
+      const richBody: Record<string, unknown> = hasAttachments
+        ? { ...baseBody, text: '', attachments: blockPayload.attachments }
+        : { ...baseBody, blocks: blockPayload.blocks };
 
       const res = await callSlackApi('chat.postMessage', richBody, sendToken, signal);
 
@@ -1037,7 +1042,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
         {
           channel: ref.externalChannelId,
           ts: ref.externalMessageId,
-          text: rendered.text,
+          text: '',
           blocks: [],
           attachments: rendered.attachments,
         },

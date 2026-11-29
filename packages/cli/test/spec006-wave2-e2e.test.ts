@@ -770,7 +770,7 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
         const body = (ct.startsWith('application/json') ? JSON.parse(raw || '{}') : {}) as {
           channel?: string;
           blocks?: unknown[];
-          attachments?: Array<{ color?: string; blocks?: unknown[] }>;
+          attachments?: Array<{ color?: string; fallback?: string; blocks?: unknown[] }>;
           text?: string;
         };
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -802,11 +802,23 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
             (Array.isArray(body.attachments)
               ? body.attachments.flatMap((a) => (Array.isArray(a.blocks) ? a.blocks : []))
               : undefined);
+          const attachmentFallback = Array.isArray(body.attachments)
+            ? body.attachments
+                .map((a) => (typeof a.fallback === 'string' ? a.fallback : ''))
+                .filter((s) => s.length > 0)
+                .join('\n')
+            : '';
+          const effectiveText =
+            typeof body.text === 'string' && body.text.length > 0
+              ? body.text
+              : attachmentFallback.length > 0
+                ? attachmentFallback
+                : body.text;
           const entry: { channel: string; ts: string; blocks?: unknown[]; text?: string } = {
             channel: body.channel ?? 'CLIVETEST1',
             ts,
             ...(effectiveBlocks !== undefined ? { blocks: effectiveBlocks } : {}),
-            ...(body.text !== undefined ? { text: body.text } : {}),
+            ...(effectiveText !== undefined ? { text: effectiveText } : {}),
           };
           postedBlocks.push(entry);
           res.end(JSON.stringify({ ok: true, channel: entry.channel, ts }));

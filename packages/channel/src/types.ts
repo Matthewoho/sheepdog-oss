@@ -61,6 +61,10 @@ export interface OutboundMessage {
   readonly notice?: string;
   readonly tags?: readonly string[];
   readonly askRef?: string;
+  readonly askKind?: 'tool_call' | 'say_submit';
+  readonly partyId?: string;
+  readonly targetChannelId?: string;
+  readonly audienceLabel?: string;
   readonly itemId?: string | null;
   readonly replyToExternalId?: string;
   readonly threadExternalId?: string;

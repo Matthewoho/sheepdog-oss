@@ -892,6 +892,65 @@ describe('Spec 007 Wave 2a/2b T1 Falsification & Slack Dual-Token Parity', () =>
         postedBodyRaw !== null && typeof postedBodyRaw === 'object' ? postedBodyRaw : {};
       expect(Array.isArray(Reflect.get(postedObj, 'blocks'))).toBe(true);
       expect(Reflect.get(postedObj, 'attachments')).toBeUndefined();
+
+      // Attachment-backed approval cards MUST send empty top-level `text: ""` (preventing Slack duplicate rendering)
+      // while preserving structured header + context (<#C...> pill) + divider + clean prose (no code box) + 3-tier buttons.
+      const cleanCard = buildSlackBlocks({
+        outboxId: 'ob-clean-appr',
+        kind: 'approval_card',
+        askKind: 'say_submit',
+        partyId: 'triage',
+        targetChannelId: 'slack:C01234ABCD',
+        audienceLabel: 'Unverified audience',
+        channelId: 'slack:DOWNER1',
+        externalChannelId: 'DOWNER1',
+        idempotencyKey: 'ob-clean-appr',
+        title: 'Approval · Outbound (report)',
+        summary: 'Daily status card for #ops',
+        body: 'Ready to publish summary.',
+        actionButtons: [
+          { tokenId: 't-approve', actionKind: 'approve', label: 'Approve once' },
+          { tokenId: 't-deny', actionKind: 'deny', label: 'Deny' },
+          { tokenId: 't-stop', actionKind: 'stop', label: 'Stop item' },
+        ],
+      });
+      expect(cleanCard.blocks.map((b) => b.type)).toEqual(['header', 'context', 'divider', 'section', 'actions']);
+      const ctxStr = JSON.stringify(cleanCard.blocks[1]);
+      expect(ctxStr).toContain('<#C01234ABCD>');
+      const secStr = JSON.stringify(cleanCard.blocks[3]);
+      expect(secStr).not.toContain('```');
+      const actStr = JSON.stringify(cleanCard.blocks[4]);
+      expect(actStr).toContain('"style":"primary"');
+      expect(actStr).toContain('"style":"danger"');
+
+      // tool_call approvals keep monospace code fencing for exact command readability
+      const toolCard = buildSlackBlocks({
+        outboxId: 'ob-tool-appr',
+        kind: 'approval_card',
+        askKind: 'tool_call',
+        channelId: 'slack:DOWNER1',
+        externalChannelId: 'DOWNER1',
+        idempotencyKey: 'ob-tool-appr',
+        title: 'Approval · Tool (shell)',
+        body: 'gcloud run deploy svc',
+      });
+      expect(JSON.stringify(toolCard.blocks)).toContain('```');
+
+      postedBodyRaw = null;
+      await plugin.send({
+        outboxId: 'ob-clean-appr',
+        kind: 'approval_card',
+        askKind: 'say_submit',
+        channelId: 'slack:DOWNER1',
+        externalChannelId: 'DOWNER1',
+        idempotencyKey: 'ob-clean-appr',
+        title: 'Approval · Outbound (report)',
+        body: 'Clean body without duplication',
+      });
+      const apprObj =
+        postedBodyRaw !== null && typeof postedBodyRaw === 'object' ? postedBodyRaw : {};
+      expect(Reflect.get(apprObj, 'text')).toBe('');
+      expect(Array.isArray(Reflect.get(apprObj, 'attachments'))).toBe(true);
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }

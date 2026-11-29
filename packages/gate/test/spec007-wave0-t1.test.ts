@@ -1695,7 +1695,7 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
       expect(stateTypeLeakRes.status).toBe('rejected');
       expect(stateTypeLeakRes.findings?.some((f) => f.code === 'secret_leak')).toBe(true);
 
-      // 4. Clean valid cardSpec passes gates and stages cardSpec into outbox payloadJson
+      // 4. Clean valid cardSpec passes gates (direct-queued on authoritative internal group)
       const okRes = await workerClient.saySubmit({
         requestId: 'cs-ok',
         sessionId: 'sess-cs-worker',
@@ -1704,7 +1704,59 @@ describe('Spec 007 Wave 0 Security Contracts & T1 Mutation Falsification (W0-01.
         cardSpec: goodSpec,
         audience: { channelKind: 'group', channelId: 'slack:C0OPS001' },
       });
-      expect(okRes.status === 'queued' || okRes.status === 'queued_and_reported' || okRes.status === 'pending_approval').toBe(true);
+      expect(okRes.status === 'queued' || okRes.status === 'queued_and_reported').toBe(true);
+
+      // 5. Approval-gated cardSpec (unverified channel) MUST preserve cardSpec verbatim in `ob_appr_<askRef>.payloadJson`!
+      for (const cmd of [
+        { id: 'cs-item-1', type: 'item.open', actor: 'system', payload: { itemId: 'item-cs-appr', title: 'CardSpec Approval', responsible: 'worker' } },
+        { id: 'cs-del-1', type: 'delivery.plan', actor: 'system', payload: { deliveryId: 'del-cs-appr', targetParty: 'worker', itemId: 'item-cs-appr', priority: 'normal', receiptRequired: false } },
+        { id: 'cs-disp-1', type: 'delivery.dispatch', actor: 'system', payload: { deliveryId: 'del-cs-appr', attempt: 1, payloadHash: 'b'.repeat(64), payloadBytes: 12, mode: 'turn', hostSessionRef: 'sess-cs-appr' } },
+        { id: 'cs-start-1', type: 'delivery.start', actor: 'system', payload: { deliveryId: 'del-cs-appr', hostSessionRef: 'sess-cs-appr', evidenceKind: 'host_ack' } },
+      ]) {
+        await adminClient.submit(cmd);
+      }
+      await workerClient.submit({
+        id: 'cs-ack-1',
+        type: 'delivery.ackRules',
+        actor: 'worker',
+        expectedRev: 3,
+        payload: { deliveryId: 'del-cs-appr', state: 'read' },
+      });
+      const askRes = await workerClient.saySubmit({
+        requestId: 'cs-ask-ok',
+        deliveryId: 'del-cs-appr',
+        sessionId: 'sess-cs-appr',
+        kind: 'report',
+        summary: 'Approval cardSpec test',
+        body: 'Daily Ops Report summary',
+        cardSpec: goodSpec,
+        audience: { channelKind: 'group', channelId: 'slack:C0UNVERIFIED9' },
+      });
+      expect(askRes.status).toBe('pending_approval');
+      expect(askRes.askRef).toBeDefined();
+
+      const insp1 = await chClient.outboxInspect({ limit: 30 });
+      const askRow = insp1.pendingAsks.find((a) => a.askRef === askRes.askRef);
+      const approveBtn = askRow?.actionButtons.find((b) => b.actionKind === 'approve');
+      expect(approveBtn?.tokenId).toBeDefined();
+      const execRes = await chClient.actionExecute({
+        tokenId: approveBtn!.tokenId!,
+        senderSource: 'web',
+        senderRef: 'owner',
+        externalChannelId: 'web:control',
+        externalMessageId: `web:card:${askRes.askRef ?? ''}:web:control`,
+      });
+      expect(execRes.outcome).toBe('approved');
+
+      const insp2 = await chClient.outboxInspect({ limit: 30 });
+      const approvedOutbox = insp2.entries.find((e) => e.outboxId === `ob_appr_${askRes.askRef ?? ''}`);
+      expect(approvedOutbox).toBeDefined();
+      const parsedApproved: unknown = JSON.parse(approvedOutbox?.payloadJson ?? '{}');
+      expect(
+        parsedApproved !== null && typeof parsedApproved === 'object'
+          ? Reflect.get(parsedApproved, 'cardSpec')
+          : undefined,
+      ).toEqual(goodSpec);
     } finally {
       await daemon.stop().catch(() => undefined);
     }
