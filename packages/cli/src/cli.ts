@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { extractCardSpecStrings, renderJsonRenderSpecToSlack } from '@sheepdog/channel-slack';
@@ -30,10 +30,13 @@ import { OrchestratorStore, computeObserveReport } from '@sheepdog/orchestrator'
 import { compileProfileSyncCommands } from '@sheepdog/profile';
 import {
   DEFAULT_CLI_CONFIG,
+  buildChannelsWorkerEnv,
   detectRawSecretsInConfigFile,
   ensureDir0700,
+  getChannelEnvFilePath,
   loadCliConfig,
   loadConfiguredProfile,
+  parseChannelSecretEnvFile,
   resolveCliPaths,
   resolveConfiguredProfilePath,
   validateProfileFileReadOnly,
@@ -224,10 +227,11 @@ export async function runDoctor(opts: {
         : `Valid config at ${paths.configPath} (0 raw secrets)`,
   });
 
+  const parsedCfg = configExists && rawSecrets.length === 0 ? loadCliConfig(paths.configPath) : null;
   const configuredProfilePath =
     resolveConfiguredProfilePath(paths.configDir, opts.profilePath) ??
-    (configExists
-      ? resolveConfiguredProfilePath(paths.configDir, loadCliConfig(paths.configPath).profilePath)
+    (parsedCfg !== null
+      ? resolveConfiguredProfilePath(paths.configDir, parsedCfg.profilePath)
       : undefined);
   if (configuredProfilePath !== undefined) {
     const profileCheck = validateProfileFileReadOnly(configuredProfilePath);
@@ -238,6 +242,48 @@ export async function runDoctor(opts: {
         ? `Valid profile at ${configuredProfilePath} (parties=${String(profileCheck.profile.data.lexicon.parties.length)})`
         : `Invalid profile at ${configuredProfilePath}: ${profileCheck.error}`,
     });
+  }
+
+  const slackEnvPath = getChannelEnvFilePath(paths.configDir);
+  let slackEnvPresent = false;
+  try {
+    lstatSync(slackEnvPath);
+    slackEnvPresent = true;
+  } catch {
+    slackEnvPresent = false;
+  }
+  const slackEnabled = parsedCfg?.channels.slack?.enabled === true;
+  if (slackEnvPresent || slackEnabled) {
+    try {
+      const fileKeys = slackEnvPresent ? Object.keys(parseChannelSecretEnvFile(slackEnvPath)) : [];
+      const resolvedEnv = buildChannelsWorkerEnv(paths.configDir, process.env);
+      const missingRefs: string[] = [];
+      if (slackEnabled && parsedCfg?.channels.slack !== undefined) {
+        const s = parsedCfg.channels.slack;
+        const botVar = s.botTokenRef.slice(4);
+        const appVar = s.appTokenRef.slice(4);
+        if ((resolvedEnv[botVar] ?? '').trim().length === 0) missingRefs.push(botVar);
+        if (parsedCfg.enableExternalInbound === true && (resolvedEnv[appVar] ?? '').trim().length === 0) {
+          missingRefs.push(appVar);
+        }
+      }
+      const userVar = parsedCfg?.channels.slack?.userTokenRef?.slice(4);
+      const hasUserToken = userVar !== undefined && (resolvedEnv[userVar] ?? '').trim().length > 0;
+      checks.push({
+        name: 'channel_env_file',
+        ok: missingRefs.length === 0,
+        detail:
+          missingRefs.length === 0
+            ? `Channel credentials ready (${slackEnvPresent ? `0600 ${slackEnvPath} keys=[${fileKeys.join(',')}]` : 'process.env'}${slackEnabled ? `, mode=${hasUserToken ? 'dual-token' : 'bot-only'}` : ''})`
+            : `Missing required Slack env var(s): ${missingRefs.join(', ')} (place in 0600 ${slackEnvPath} or process env)`,
+      });
+    } catch (err) {
+      checks.push({
+        name: 'channel_env_file',
+        ok: false,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   const dataDirExists = existsSync(paths.dataDir);

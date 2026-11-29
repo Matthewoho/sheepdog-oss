@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -334,4 +335,109 @@ export function buildScrubbedDaemonEnv(
     clean[key] = val;
   }
   return clean;
+}
+
+const CHANNEL_ENV_KEY_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+export function isAllowedChannelEnvKey(key: string): boolean {
+  return (
+    CHANNEL_ENV_KEY_RE.test(key) &&
+    SCRUBBED_ENV_PREFIXES.some((pfx) => key.startsWith(pfx))
+  );
+}
+
+/**
+ * Loads an optional `0600` regular channel-secret env file (e.g. `<configDir>/slack.env`).
+ * - Rejects symlinks, non-regular files, group/other-readable permissions, and any non-channel keys
+ *   (prevents `PATH` / `NODE_OPTIONS` / `DYLD_*` injection into `sd2-channels`).
+ * - NEVER leaks secret values in error messages.
+ */
+export function parseChannelSecretEnvFile(envPath: string): Record<string, string> {
+  const st = lstatSync(envPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Refused channel env file '${envPath}': must be a regular non-symlink file`);
+  }
+  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+    const modeOctal = (st.mode & 0o777).toString(8).padStart(4, '0');
+    throw new Error(
+      `Refused insecure channel env file '${envPath}': mode ${modeOctal} exposes secrets to group/other (expected 0600)`,
+    );
+  }
+  const raw = readFileSync(envPath, 'utf8');
+  const out: Record<string, string> = {};
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = (lines[i] ?? '').trim();
+    if (line.length === 0 || line.startsWith('#')) continue;
+    const body = line.startsWith('export ') ? line.slice(7).trim() : line;
+    const eq = body.indexOf('=');
+    if (eq <= 0) {
+      throw new Error(`Invalid syntax at ${envPath}:${String(i + 1)}: expected KEY=VALUE`);
+    }
+    const key = body.slice(0, eq).trim();
+    if (!isAllowedChannelEnvKey(key)) {
+      throw new Error(
+        `Refused disallowed key '${key}' at ${envPath}:${String(i + 1)}: only channel credential variables are permitted`,
+      );
+    }
+    let val = body.slice(eq + 1).trim();
+    if (
+      val.length >= 2 &&
+      ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (val.length > 0) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function getChannelEnvFilePath(configDir: string): string {
+  return join(configDir, 'slack.env');
+}
+
+function isEnoentError(err: unknown): boolean {
+  if (err === null || typeof err !== 'object') return false;
+  return Reflect.get(err, 'code') === 'ENOENT';
+}
+
+/**
+ * Builds the environment passed EXCLUSIVELY to `sd2-channels` (`sd2d` and `sd2-orchestrator`
+ * always receive `buildScrubbedDaemonEnv`). Loads `<configDir>/slack.env` when present without
+ * overriding explicitly set process environment variables.
+ */
+export function buildChannelsWorkerEnv(
+  configDir: string | undefined,
+  baseEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(baseEnv)) {
+    const val = baseEnv[key];
+    if (val !== undefined) {
+      out[key] = val;
+    }
+  }
+  if (configDir !== undefined) {
+    const envPath = getChannelEnvFilePath(configDir);
+    let loaded: Record<string, string> | null = null;
+    try {
+      loaded = parseChannelSecretEnvFile(envPath);
+    } catch (err) {
+      if (!isEnoentError(err)) {
+        throw err;
+      }
+    }
+    if (loaded !== null) {
+      for (const key of Object.keys(loaded)) {
+        const val = loaded[key];
+        const existing = out[key];
+        if (val !== undefined && (existing === undefined || existing.trim().length === 0)) {
+          out[key] = val;
+        }
+      }
+    }
+  }
+  return out;
 }

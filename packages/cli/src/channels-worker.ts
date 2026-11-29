@@ -286,7 +286,15 @@ async function main(): Promise<void> {
               registry.register(plugin);
               if (cfg.enableExternalInbound && appToken !== undefined) {
                 externalInboundCandidates.push(plugin);
+              } else if (cfg.enableExternalInbound && appToken === undefined) {
+                process.stderr.write(
+                  `${JSON.stringify({ level: 'warn', event: 'slack_missing_credentials', missing: 'appToken', hint: 'Configure SHEEPDOG2_SLACK_APP_TOKEN (xapp-...) via env or 0600 <configDir>/slack.env for Socket Mode inbound' })}\n`,
+                );
               }
+            } else {
+              process.stderr.write(
+                `${JSON.stringify({ level: 'warn', event: 'slack_missing_credentials', missing: 'botToken', hint: 'Configure SHEEPDOG2_SLACK_BOT_TOKEN (xoxb-...) via env or 0600 <configDir>/slack.env' })}\n`,
+              );
             }
           }
         }

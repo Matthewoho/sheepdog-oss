@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
+  buildChannelsWorkerEnv,
   buildScrubbedDaemonEnv,
   extractInternalSlackUserIds,
   loadConfiguredProfile,
@@ -236,11 +237,12 @@ export async function startSupervisedRuntime(
     const daemonReady = await waitForReadyLine(daemonChild, 'sd2d');
     const sockPath = typeof daemonReady.sockPath === 'string' ? daemonReady.sockPath : '';
 
-    // Process #2: sd2-channels (receives ONLY least-privilege system:channel token via stdin!)
+    // Process #2: sd2-channels (receives ONLY least-privilege system:channel token via stdin +
+    // optional 0600 <configDir>/slack.env credentials, strictly isolated from sd2d & orchestrator!)
     channelsChild = spawn(process.execPath, [channelsScript], {
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env },
+      env: buildChannelsWorkerEnv(options.configDir, process.env),
     });
     channelsChild.stdin.write(
       `${JSON.stringify({
