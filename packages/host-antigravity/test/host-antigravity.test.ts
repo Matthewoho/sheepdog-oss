@@ -658,4 +658,117 @@ describe('@sheepdog/host-antigravity', () => {
       await ls.close();
     }
   });
+
+  it('recognizes Antigravity send-message SYSTEM_MESSAGE envelope and ignores mid-turn PLANNER_RESPONSE with tool_calls', async () => {
+    const root = makeTempDir('sd2-ag-sysmsg-');
+    const appDataDir = join(root, 'app');
+    const convId = 'conv-sysmsg-live-1';
+    const logDir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    const logFile = join(logDir, 'transcript.jsonl');
+
+    // 1. Model quoting marker in PLANNER_RESPONSE or GENERIC MUST STILL be rejected (M8)
+    writeFileSync(
+      logFile,
+      `${JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: '[sd2:delivery=del-fake-1]' })}\n`,
+      'utf8',
+    );
+    expect(verifyAntigravityTranscript(appDataDir, convId, '[sd2:delivery=del-fake-1]')).toBe('absent');
+
+    // 2. Real Antigravity `agentapi send-message` writes `<SYSTEM_MESSAGE>` envelope -> MUST be recognized
+    const marker = '[sd2:delivery=del-sysmsg-1]';
+    const sysEntry = {
+      step_index: 10,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T01:00:02Z sender=system content=${marker}\nhello\n</SYSTEM_MESSAGE>`,
+    };
+    const midTurnToolCall = {
+      step_index: 11,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      tool_calls: [{ name: 'call_mcp_tool', args: { ToolName: 'sheepdog_rules_read' } }],
+    };
+    writeFileSync(
+      logFile,
+      `${JSON.stringify(sysEntry)}\n${JSON.stringify(midTurnToolCall)}\n`,
+      'utf8',
+    );
+    expect(verifyAntigravityTranscript(appDataDir, convId, marker)).toBe('present');
+
+    // 3. Dispatch on async_wait_transcript MUST NOT settle early on mid-turn tool_calls, and MUST settle once terminal PLANNER_RESPONSE arrives!
+    const ls = await startLoopbackServer();
+    try {
+      const cachePath = join(root, 'env.json');
+      const host = new AntigravityDesktopHost({
+        envCachePath: cachePath,
+        appDataDir,
+        basePath: process.env.PATH ?? '/usr/bin:/bin',
+        homeDir: root,
+        transcriptPollIntervalMs: 25,
+        extraArgs: ['--scenario', 'async_wait_transcript'],
+        discoverEnv: () =>
+          Promise.resolve({
+            ANTIGRAVITY_AGENTAPI_EXE: FAKE_AGENTAPI,
+            ANTIGRAVITY_LS_ADDRESS: ls.address,
+            ANTIGRAVITY_CSRF_TOKEN: 'live-csrf-sysmsg',
+            ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+          }),
+      });
+      // Replace fake transcript with SYSTEM_MESSAGE + mid-turn tool_calls right after dispatch returns
+      const run = await host.dispatch(
+        {
+          deliveryId: 'del-sysmsg-2',
+          partyId: 'triage',
+          prompt: '[sd2:delivery=del-sysmsg-2]\nping',
+          marker: '[sd2:delivery=del-sysmsg-2]',
+          hostSessionRef: convId,
+          mode: 'turn',
+          managedEnv: {},
+        },
+        new AbortController().signal,
+      );
+      await run.accepted;
+      // Rewrite transcript_full.jsonl to have ONLY SYSTEM_MESSAGE + mid-turn PLANNER_RESPONSE with tool_calls
+      const fullLog = join(logDir, 'transcript_full.jsonl');
+      const sysEntry2 = {
+        step_index: 12,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=system content=[sd2:delivery=del-sysmsg-2]\nping\n</SYSTEM_MESSAGE>`,
+      };
+      writeFileSync(
+        fullLog,
+        `${JSON.stringify(sysEntry2)}\n${JSON.stringify(midTurnToolCall)}\n`,
+        'utf8',
+      );
+      let settledEarly = false;
+      void run.finished.then(() => {
+        settledEarly = true;
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      expect(settledEarly).toBe(false);
+
+      // Now append terminal PLANNER_RESPONSE (no tool_calls) -> MUST settle cleanly!
+      const finalResp = {
+        step_index: 13,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'All done',
+      };
+      writeFileSync(
+        fullLog,
+        `${JSON.stringify(sysEntry2)}\n${JSON.stringify(midTurnToolCall)}\n${JSON.stringify(finalResp)}\n`,
+        'utf8',
+      );
+      const fin = await run.finished;
+      expect(fin.outcome).toBe('completed');
+    } finally {
+      await ls.close();
+    }
+  });
 });

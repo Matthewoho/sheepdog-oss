@@ -955,4 +955,29 @@ describe('Spec 007 Wave 2a/2b T1 Falsification & Slack Dual-Token Parity', () =>
       await new Promise<void>((r) => srv.close(() => r()));
     }
   });
+
+  it('treats channel_not_found / not_in_channel on bot ack reactions as graceful no-op instead of failed_permanent', async () => {
+    const srv = createServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'channel_not_found' }));
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const addr = srv.address();
+      const port = addr !== null && typeof addr === 'object' ? addr.port : 0;
+      const plugin = createSlackChannelPlugin({
+        botToken: 'xoxb-bot-token',
+        apiBaseUrl: `http://127.0.0.1:${String(port)}/api`,
+      });
+      await expect(
+        plugin.addReaction!({ externalChannelId: 'D0PERSONAL1', externalMessageId: '1700000000.000001' }, 'eyes'),
+      ).resolves.toBeUndefined();
+      await expect(
+        plugin.removeReaction!({ externalChannelId: 'D0PERSONAL1', externalMessageId: '1700000000.000001' }, 'eyes'),
+      ).resolves.toBeUndefined();
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
 });

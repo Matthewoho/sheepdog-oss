@@ -617,6 +617,17 @@ export class SheepdogOrchestrator {
     await this.deliveryRunner.recoverDispatchedDeliveries((d) =>
       this.resolveHostKindForParty(d.targetParty, state),
     );
+
+    // Recover any `started` deliveries from before restart that already committed a receipt
+    // on fire-and-forget hosts (`!ownsProcess`), so sessions are never left permanently locked.
+    for (const del of listDeliveries(state)) {
+      if (del.status !== 'started' || del.receipt === undefined) continue;
+      const hostKind = this.resolveHostKindForParty(del.targetParty, state);
+      const host = this.hosts.get(hostKind);
+      if (host !== undefined && !host.capabilities.ownsProcess) {
+        await this.deliveryRunner.finishActiveRunOnReceipt(del.id).catch(() => undefined);
+      }
+    }
   }
 
   /**
@@ -848,6 +859,13 @@ export class SheepdogOrchestrator {
     if (ev.type === 'delivery.reported') {
       const { state } = await this.fetchKernelState();
       const del = getDelivery(state, ev.payload.deliveryId);
+      if (del !== undefined) {
+        const hostKind = this.resolveHostKindForParty(del.targetParty, state);
+        const host = this.hosts.get(hostKind);
+        if (del.status === 'started' && host !== undefined && !host.capabilities.ownsProcess) {
+          await this.deliveryRunner.finishActiveRunOnReceipt(del.id).catch(() => undefined);
+        }
+      }
       if (del?.itemId !== undefined) {
         this.store.resolveOwnerEchoesForItem(del.itemId, this.clock());
         // U-046: Remove `:eyes:` reaction when the session completes/reports on the attached Slack signals

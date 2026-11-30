@@ -926,4 +926,162 @@ describe('Spec 007 Wave 1 Orchestrator Crash Recovery & T1 Falsification (W1a/W1
       await daemon.stop();
     }
   });
+
+  it('settles fire-and-forget (!ownsProcess) deliveries immediately on delivery.reported and recovers stuck receipted deliveries on restart', async () => {
+    const dataDir = makeTempDir('sd2-orch-receipt-settle-');
+    let now = 1_735_710_000_000;
+    const profile = makeTestProfile();
+    const daemon = await startGatedDaemon({
+      dataDir,
+      clock: () => now,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      gate: {
+        profile,
+        profileStateDir: dataDir,
+        approvalChannelIds: ['web:control', 'slack:DOWNERBOT1'],
+      },
+    });
+
+    try {
+      const adminTok = addToken(dataDir, 'system:admin').token;
+      const chTok = addToken(dataDir, 'system:channel').token;
+      const orchTok = addToken(dataDir, 'system:orchestrator').token;
+      const hostTok = addToken(dataDir, 'system:host-antigravity').token;
+      const adminClient = new SheepdogClient({ dataDir, token: adminTok });
+      const chClient = new SheepdogClient({ dataDir, token: chTok });
+      const orchClient = new SheepdogClient({ dataDir, token: orchTok });
+      const hostClient = new SheepdogClient({ dataDir, token: hostTok });
+
+      await bootstrapProfile(adminClient, profile);
+      await chClient.audienceUpsert({
+        channelId: 'slack:DOWNERBOT1',
+        channelKind: 'dm',
+        hasExternalOrg: false,
+        memberCount: 2,
+        ownerOnly: true,
+        isOwnerBotDm: true,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: 3_600_000,
+      });
+
+      const body1 = 'First ping to worker-a';
+      await chClient.signalIngest(
+        {
+          id: 'sig-settle-1',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: 'slack:DCOLSETTLE:1.1',
+              source: 'slack',
+              sourceId: 'DCOLSETTLE:1.1',
+              channel: { id: 'slack:DCOLSETTLE', kind: 'dm', dmPeer: 'other' },
+              sender: { ref: 'U_COL_1', kind: 'human' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(body1),
+              bodyBytes: Buffer.byteLength(body1),
+            },
+          },
+        },
+        body1,
+      );
+
+      const dispatched: DispatchRequest[] = [];
+      const hosts = new Map<HostKind, HostPlugin>([
+        ['antigravity-desktop', createFakeHost(dispatched)],
+      ]);
+      const orch = new SheepdogOrchestrator({
+        dataDir,
+        client: orchClient,
+        profile,
+        hosts,
+        ownerBotDmChannelId: 'slack:DOWNERBOT1',
+        clock: () => now,
+      });
+      await orch.initialize();
+      await orch.stepOnce();
+      await orch.stepOnce();
+
+      expect(dispatched).toHaveLength(1);
+      const del1Id = dispatched[0]!.deliveryId;
+
+      // Queue second message while first is still active (`started`, never resolving `run.finished`).
+      now += 1_000;
+      const body2 = 'Second ping waiting for lock';
+      await chClient.signalIngest(
+        {
+          id: 'sig-settle-2',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: 'slack:DCOLSETTLE:2.1',
+              source: 'slack',
+              sourceId: 'DCOLSETTLE:2.1',
+              channel: { id: 'slack:DCOLSETTLE', kind: 'dm', dmPeer: 'other' },
+              sender: { ref: 'U_COL_1', kind: 'human' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(body2),
+              bodyBytes: Buffer.byteLength(body2),
+            },
+          },
+        },
+        body2,
+      );
+      await orch.stepOnce();
+      expect(dispatched).toHaveLength(1);
+
+      // Session submits sheepdog_receipt -> live event MUST settle del1 immediately and unblock del2!
+      await hostClient.gateReceipt({
+        deliveryId: del1Id,
+        sessionId: 'fake-sess-worker-a',
+        outcome: 'done',
+        note: 'Handled first ping',
+      });
+      await orch.stepOnce();
+      await orch.stepOnce();
+
+      const stateMid = StateSchema.parse((await orchClient.queryState()).state);
+      const d1Mid = listDeliveries(stateMid).find((d) => d.id === del1Id);
+      expect(d1Mid?.status).toBe('finished');
+      expect(d1Mid?.finishKind).toBe('completed');
+      expect(dispatched).toHaveLength(2);
+      const del2Id = dispatched[1]!.deliveryId;
+
+      // Stop orchestrator BEFORE del2 receipt is processed, commit receipt while orch is down,
+      // then boot a fresh orchestrator -> initialize() MUST recover del2 from `started` to `finished`!
+      await orch.stop();
+      await hostClient.gateReceipt({
+        deliveryId: del2Id,
+        sessionId: 'fake-sess-worker-a',
+        outcome: 'done',
+        note: 'Handled second ping before restart',
+      });
+
+      const orch2 = new SheepdogOrchestrator({
+        dataDir,
+        client: orchClient,
+        profile,
+        hosts,
+        ownerBotDmChannelId: 'slack:DOWNERBOT1',
+        clock: () => now,
+      });
+      await orch2.initialize();
+
+      const stateAfterRestart = StateSchema.parse((await orchClient.queryState()).state);
+      const d2After = listDeliveries(stateAfterRestart).find((d) => d.id === del2Id);
+      expect(d2After?.status).toBe('finished');
+      expect(d2After?.finishKind).toBe('completed');
+
+      await orch2.stop();
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

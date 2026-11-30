@@ -53,12 +53,39 @@ export function getAntigravityTranscriptCandidates(
 }
 
 /**
- * Verifies whether `marker` was actually delivered as a USER_INPUT entry in an Antigravity
- * conversation transcript.
+ * Returns true if a transcript JSONL line is an authoritative Antigravity delivery input containing `marker`:
+ * - `agentapi new-conversation` writes `type === 'USER_INPUT'` (`source !== 'MODEL' && source !== 'SYSTEM'`).
+ * - `agentapi send-message` writes `type === 'SYSTEM_MESSAGE'` (`source === 'SYSTEM'`) wrapped in
+ *   Antigravity's `<SYSTEM_MESSAGE>` / `[Message] ... sender=system ... content=...` envelope.
  *
- * CRITICAL (M8): Strictly scans ONLY `type === 'USER_INPUT'` entries (and rejects MODEL/SYSTEM
- * sources). Assistant replies (`PLANNER_RESPONSE`), tool outputs (`GENERIC`), and system messages
- * quoting a delivery marker are NEVER treated as proof of delivery.
+ * CRITICAL (M8): Assistant replies (`PLANNER_RESPONSE`), tool outputs (`GENERIC`), and `source === 'MODEL'`
+ * entries are ALWAYS rejected so a model quoting a delivery marker can NEVER spoof delivery proof.
+ */
+export function isAntigravityDeliveryEnvelope(
+  parsed: Record<string, unknown>,
+  marker: string,
+): boolean {
+  const entryType = readStrProp(parsed, 'type');
+  const source = readStrProp(parsed, 'source');
+  if (source === 'MODEL') {
+    return false;
+  }
+  if (entryType === 'USER_INPUT' && source !== 'SYSTEM') {
+    return extractUserText(parsed).includes(marker);
+  }
+  if (entryType === 'SYSTEM_MESSAGE' && source === 'SYSTEM') {
+    const text = extractUserText(parsed);
+    return (
+      text.includes(marker) &&
+      (text.includes('<SYSTEM_MESSAGE>') || text.includes('[Message]'))
+    );
+  }
+  return false;
+}
+
+/**
+ * Verifies whether `marker` was actually delivered as an authoritative input entry in an Antigravity
+ * conversation transcript.
  */
 export function verifyAntigravityTranscript(
   appDataDir: string,
@@ -93,17 +120,7 @@ export function verifyAntigravityTranscript(
       }
       if (!isRecord(parsed)) continue;
 
-      const entryType = readStrProp(parsed, 'type');
-      const source = readStrProp(parsed, 'source');
-      if (entryType !== 'USER_INPUT') {
-        continue;
-      }
-      if (source === 'MODEL' || source === 'SYSTEM') {
-        continue;
-      }
-
-      const text = extractUserText(parsed);
-      if (text.includes(marker)) {
+      if (isAntigravityDeliveryEnvelope(parsed, marker)) {
         return 'present';
       }
     }

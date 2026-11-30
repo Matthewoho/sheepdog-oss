@@ -1073,7 +1073,16 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
       );
       if (getBool(res.data, 'ok') !== true) {
         const errCode = getStr(res.data, 'error') ?? 'unknown_error';
-        if (errCode === 'already_reacted') return;
+        // Non-blocking bot ack reactions cannot apply to `xoxp-`-only personal DMs or private
+        // channels where the bot is not a member; treat cleanly as no-op instead of `failed_permanent`.
+        if (
+          errCode === 'already_reacted' ||
+          errCode === 'channel_not_found' ||
+          errCode === 'not_in_channel' ||
+          errCode === 'message_not_found'
+        ) {
+          return;
+        }
         throw classifySlackApiError('reactions.add', errCode);
       }
     },
@@ -1095,7 +1104,14 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
       );
       if (getBool(res.data, 'ok') !== true) {
         const errCode = getStr(res.data, 'error') ?? 'unknown_error';
-        if (errCode === 'no_reaction') return;
+        if (
+          errCode === 'no_reaction' ||
+          errCode === 'channel_not_found' ||
+          errCode === 'not_in_channel' ||
+          errCode === 'message_not_found'
+        ) {
+          return;
+        }
         throw classifySlackApiError('reactions.remove', errCode);
       }
     },

@@ -10,6 +10,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createConnection } from 'node:net';
@@ -32,6 +33,7 @@ import {
 } from './mcp-probe.js';
 import {
   getAntigravityTranscriptCandidates,
+  isAntigravityDeliveryEnvelope,
   verifyAntigravityTranscript,
 } from './transcript.js';
 
@@ -383,6 +385,18 @@ function parseAgentApiStdout(
   };
 }
 
+function getTranscriptStatKey(appDataDir: string, conversationId: string): string | null {
+  const candidates = getAntigravityTranscriptCandidates(appDataDir, conversationId);
+  const target = candidates.find((p) => existsSync(p));
+  if (target === undefined) return null;
+  try {
+    const st = statSync(target);
+    return `${target}:${String(st.size)}:${String(st.mtimeMs)}`;
+  } catch {
+    return null;
+  }
+}
+
 function hasPlannerDoneAfterMarker(
   appDataDir: string,
   conversationId: string,
@@ -393,7 +407,7 @@ function hasPlannerDoneAfterMarker(
   if (target === undefined) return false;
   try {
     const lines = readFileSync(target, 'utf8').split('\n');
-    let sawUserMarker = false;
+    let sawDeliveryMarker = false;
     for (const line of lines) {
       const trimmed = line.trim();
       if (trimmed.length === 0) continue;
@@ -404,18 +418,19 @@ function hasPlannerDoneAfterMarker(
         continue;
       }
       if (!isRecord(obj)) continue;
-      const entryType = readStrProp(obj, 'type');
-      const source = readStrProp(obj, 'source');
-      if (entryType === 'USER_INPUT' && source !== 'MODEL' && source !== 'SYSTEM') {
-        const content = readStrProp(obj, 'content') ?? readStrProp(obj, 'text') ?? '';
-        if (content.includes(marker)) {
-          sawUserMarker = true;
-        }
+      if (isAntigravityDeliveryEnvelope(obj, marker)) {
+        sawDeliveryMarker = true;
         continue;
       }
-      if (sawUserMarker && entryType === 'PLANNER_RESPONSE') {
+      const entryType = readStrProp(obj, 'type');
+      if (sawDeliveryMarker && entryType === 'PLANNER_RESPONSE') {
         const status = readStrProp(obj, 'status');
-        if (status === 'DONE' || status === 'ERROR') {
+        const toolCalls: unknown = Reflect.get(obj, 'tool_calls');
+        const hasPendingToolCalls = Array.isArray(toolCalls) && toolCalls.length > 0;
+        // Intermediate tool-calling steps also emit `PLANNER_RESPONSE` with `status: "DONE"`
+        // plus non-empty `tool_calls`. Only a terminal `PLANNER_RESPONSE` with NO `tool_calls`
+        // (or `status === 'ERROR'`) indicates the turn has actually ended.
+        if (status === 'ERROR' || (status === 'DONE' && !hasPendingToolCalls)) {
           return true;
         }
       }
@@ -462,7 +477,7 @@ export class AntigravityDesktopHost implements HostPlugin {
       this.mcpProbe = options.mcpProbe;
     }
     this.waitForTranscriptCompletion = options.waitForTranscriptCompletion ?? true;
-    this.transcriptPollIntervalMs = options.transcriptPollIntervalMs ?? 50;
+    this.transcriptPollIntervalMs = options.transcriptPollIntervalMs ?? 1000;
     this.extraArgs = options.extraArgs ?? [];
     this.clock = options.clock ?? (() => Date.now());
   }
@@ -693,7 +708,13 @@ export class AntigravityDesktopHost implements HostPlugin {
     } else if (hasPlannerDoneAfterMarker(appDataDir, resolvedSessionRef, req.marker)) {
       finishOnce({ outcome: 'completed' });
     } else {
+      let lastStatKey = getTranscriptStatKey(appDataDir, resolvedSessionRef);
       pollTimer = setInterval(() => {
+        const nextStatKey = getTranscriptStatKey(appDataDir, resolvedSessionRef);
+        if (nextStatKey === null || nextStatKey === lastStatKey) {
+          return;
+        }
+        lastStatKey = nextStatKey;
         if (hasPlannerDoneAfterMarker(appDataDir, resolvedSessionRef, req.marker)) {
           finishOnce({ outcome: 'completed' });
         }

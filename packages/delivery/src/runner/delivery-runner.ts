@@ -692,14 +692,44 @@ export class DeliveryRunner {
   }
 
   /**
+   * Settles a fire-and-forget (`!ownsProcess`, e.g. `antigravity-desktop`) active delivery
+   * immediately once the session commits a valid receipt (`delivery.reported`), preventing
+   * a finished turn from holding the session lock while waiting for transcript polling.
+   */
+  async finishActiveRunOnReceipt(deliveryId: DeliveryId): Promise<boolean> {
+    const rec = this.activeRuns.get(deliveryId);
+    const host = rec !== undefined ? this.hosts.get(rec.hostKind) : undefined;
+    if (rec !== undefined && host !== undefined && host.capabilities.ownsProcess) {
+      return false;
+    }
+    const curState = await this.fetchKernelState().catch(() => null);
+    const curDel = curState !== null ? getDelivery(curState, deliveryId) : undefined;
+    if (curDel === undefined || curDel.status !== 'started' || curDel.receipt === undefined) {
+      return false;
+    }
+    await this.submitSystemCommand(this.nextCmdId('finish-receipt', deliveryId), 'delivery.finish', {
+      deliveryId,
+      finishKind: 'completed',
+    }).catch(() => undefined);
+    if (rec !== undefined) {
+      rec.controller.abort();
+      await rec.run.cancel({ hard: false }).catch(() => undefined);
+      this.cleanupActiveRun(rec.deliveryId, rec.hostSessionRef);
+    }
+    return true;
+  }
+
+  /**
    * Handles a committed kernel event (cancels active host Runs immediately on `item.stopped`
-   * or `delivery.cancelled` — P1-6).
+   * or `delivery.cancelled` — P1-6; settles fire-and-forget hosts immediately on `delivery.reported`).
    */
   async handleCommittedEvent(event: Event): Promise<void> {
     if (event.type === 'item.stopped') {
       await this.cancelRunsForItem(event.payload.itemId, true);
     } else if (event.type === 'delivery.cancelled') {
       await this.cancelRun(event.payload.deliveryId, true);
+    } else if (event.type === 'delivery.reported') {
+      await this.finishActiveRunOnReceipt(event.payload.deliveryId);
     }
   }
 
