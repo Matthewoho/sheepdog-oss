@@ -1,9 +1,22 @@
 export {
+  LARK_DEFAULT_REPLY_SUFFIX,
   LARK_ELEMENT_ID_RE,
+  LARK_MORE_PANEL_TITLE,
   buildLarkCardV2,
   buildLarkCardV2Resolved,
+  buildLarkCompactReplyCard,
+  buildLarkMorePanel,
+  formatBeijingTime,
   formatLarkElementId,
+  sortLarkActionButtons,
+  splitLarkMoreBody,
 } from './card.js';
+export {
+  extractLarkImageKeys,
+  parseLarkMessageContent,
+  type LarkRawMention,
+  type ParsedLarkContent,
+} from './content.js';
 export {
   DEFAULT_FRAGMENT_MAX_AGE_MS,
   DEFAULT_FRAGMENT_MAX_BYTES,
@@ -20,6 +33,8 @@ export {
 } from './pbbp2.js';
 export {
   LARK_CAPABILITIES,
+  LARK_DEFAULT_MEDIA_MAX_BYTES,
+  LARK_PINNED_INDEX_RENEW_MS,
   LARK_UUID_IDEMPOTENCY_WINDOW_MS,
   LARK_UUID_MAX_CHARS,
   createExperimentalLarkWsTransport,
@@ -27,9 +42,28 @@ export {
   formatLarkUuid,
   normalizeLarkEventPayload,
   parseLarkUserCount,
+  shouldRenewLarkPinnedIndex,
   type LarkChannelOptions,
+  type LarkDownloadedMediaAttachment,
   type LarkEventTransport,
+  type LarkInboundMode,
+  type NormalizeLarkEventOptions,
 } from './plugin.js';
+export {
+  LARK_SAFE_ID_RE,
+  createLarkCliUserTransport,
+  isSafeLarkId,
+  parseLarkCliJsonOutput,
+  type LarkChatMembers,
+  type LarkCliUserTransportOptions,
+  type LarkDownloadImageResult,
+  type LarkIdPrefix,
+  type LarkReactionRecord,
+  type LarkUserMessage,
+  type LarkUserMessageMention,
+  type LarkUserSendResult,
+  type LarkUserTransport,
+} from './user-transport.js';
 export {
   decryptLarkWebhookPayload,
   parseLarkWebhookEvent,

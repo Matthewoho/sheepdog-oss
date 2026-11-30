@@ -13,7 +13,11 @@ import {
   createShadowBlockedPlugin,
   drainSpoolBatch,
 } from '@sheepdog/channel/runtime';
-import { LARK_CAPABILITIES, createLarkChannelPlugin } from '@sheepdog/channel-lark';
+import {
+  LARK_CAPABILITIES,
+  createLarkChannelPlugin,
+  createLarkCliUserTransport,
+} from '@sheepdog/channel-lark';
 import {
   SLACK_CAPABILITIES,
   createSlackChannelPlugin,
@@ -333,20 +337,61 @@ async function main(): Promise<void> {
             const appSecret = resolveEnvRef(larkCfg.appSecretRef, redactor);
             const encryptKey = resolveEnvRef(larkCfg.encryptKeyRef, redactor);
             const verificationToken = resolveEnvRef(larkCfg.verificationTokenRef, redactor);
-            if (appId !== undefined && appSecret !== undefined) {
+            const inboundMode = larkCfg.inboundMode ?? 'bot_ws_only';
+            const userTransport =
+              larkCfg.userTransport === 'lark-cli'
+                ? createLarkCliUserTransport({
+                    ...(larkCfg.larkCliBinary !== undefined ? { binary: larkCfg.larkCliBinary } : {}),
+                    redactor,
+                  })
+                : undefined;
+            const hasBotCreds = appId !== undefined && appSecret !== undefined;
+            const canRunUserPollShadow =
+              inboundMode === 'user_poll_shadow' && userTransport !== undefined;
+            if (hasBotCreds || canRunUserPollShadow) {
+              const larkSpoolRef = spool;
               const plugin = createLarkChannelPlugin({
-                appId,
-                appSecret,
+                appId: appId ?? 'shadow_user_poll_only',
+                appSecret: appSecret ?? 'shadow_user_poll_only',
                 ...(encryptKey !== undefined ? { encryptKey } : {}),
                 ...(verificationToken !== undefined ? { verificationToken } : {}),
                 ...(larkCfg.apiBaseUrl !== undefined ? { apiBaseUrl: larkCfg.apiBaseUrl } : {}),
+                ...(larkCfg.ownerOpenId !== undefined ? { ownerOpenId: larkCfg.ownerOpenId } : {}),
+                ...(larkCfg.ownerBotDmChannelId !== undefined
+                  ? { ownerBotDmChannelId: larkCfg.ownerBotDmChannelId }
+                  : {}),
+                ...(larkCfg.topicGroupChannelId !== undefined
+                  ? { topicGroupChannelId: larkCfg.topicGroupChannelId }
+                  : {}),
+                ...(userTransport !== undefined ? { userTransport } : {}),
+                inboundMode,
+                pollIntervalMs: (larkCfg.pollIntervalSeconds ?? 25) * 1_000,
+                overlapMs: (larkCfg.overlapSeconds ?? 180) * 1_000,
+                ignoreMutedChats: larkCfg.ignoreMutedChats !== false,
+                ...(larkCfg.replySuffix !== undefined ? { replySuffix: larkCfg.replySuffix } : {}),
+                mediaDir: join(homedir(), '.cache', 'sheepdog-media'),
+                mediaMaxBytes: larkCfg.mediaMaxBytes ?? 20 * 1024 * 1024,
+                getWatermark: () => larkSpoolRef.getCursor('lark:watermark'),
+                setWatermark: (iso: string) => larkSpoolRef.setCursor('lark:watermark', iso),
+                onMediaDownloaded: (signalId, attachment) => {
+                  try {
+                    const mediaIndexPath = join(cfg.dataDir, 'media-attachments.jsonl');
+                    appendFileSync(
+                      mediaIndexPath,
+                      `${JSON.stringify({ signalId, attachment, at: Date.now() })}\n`,
+                      { encoding: 'utf8', mode: 0o600 },
+                    );
+                  } catch (err) {
+                    process.stderr.write(
+                      `${JSON.stringify({ level: 'warn', event: 'media_index_write_failed', signalId, error: redactor.redact(err instanceof Error ? err.message : String(err)) })}\n`,
+                    );
+                  }
+                },
                 redactor,
               });
               registry.register(plugin);
-              if (
-                cfg.enableExternalInbound &&
-                (larkCfg.inboundMode ?? 'bot_ws_only') !== 'user_poll_shadow'
-              ) {
+              if (cfg.enableExternalInbound) {
+                // Note: createLarkChannelPlugin strictly enforces I-008-5 (0 pbbp2 WS connections in `user_poll_shadow`).
                 externalInboundCandidates.push(plugin);
               }
             } else {

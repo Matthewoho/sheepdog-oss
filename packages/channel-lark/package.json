@@ -18,6 +18,7 @@
     "test": "pnpm build && vitest run"
   },
   "dependencies": {
-    "@sheepdog/channel": "workspace:*"
+    "@sheepdog/channel": "workspace:*",
+    "@sheepdog/process-utils": "workspace:*"
   }
 }

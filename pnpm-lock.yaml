@@ -57,6 +57,9 @@ importers:
       '@sheepdog/channel':
         specifier: workspace:*
         version: link:../channel
+      '@sheepdog/process-utils':
+        specifier: workspace:*
+        version: link:../process-utils
 
   packages/channel-slack:
     dependencies:

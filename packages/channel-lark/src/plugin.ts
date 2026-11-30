@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { basename } from 'node:path';
 import {
   ChannelDeliveryError,
   parseCanonicalChannelId,
@@ -12,11 +13,19 @@ import {
   type ChannelMessageRef,
   type ChannelPlugin,
   type ChannelProbeResult,
+  type ChannelReactionOptions,
   type ChannelSendResult,
   type OutboundMessage,
 } from '@sheepdog/channel';
 import { SecretRedactor } from '@sheepdog/channel/runtime';
-import { buildLarkCardV2, buildLarkCardV2Resolved } from './card.js';
+import {
+  LARK_DEFAULT_REPLY_SUFFIX,
+  buildLarkCardV2,
+  buildLarkCardV2Resolved,
+  buildLarkCompactReplyCard,
+  formatBeijingTime,
+} from './card.js';
+import { parseLarkMessageContent, type LarkRawMention } from './content.js';
 import {
   PBBP2_METHOD_CONTROL,
   PBBP2_METHOD_DATA,
@@ -26,10 +35,33 @@ import {
   decodePbbp2Frame,
   getPbbp2Header,
 } from './pbbp2.js';
+import { isSafeLarkId, type LarkUserMessage, type LarkUserTransport } from './user-transport.js';
 
 /** 50-minute safety margin inside Lark's 1-hour `uuid` deduplication window (Spec 006 §3.4 / §3.7). */
 export const LARK_UUID_IDEMPOTENCY_WINDOW_MS = 3_000_000;
 export const LARK_UUID_MAX_CHARS = 50;
+
+/** 13-day renewal threshold before Feishu's hard 14-day card PATCH wall (Spec 008 Wave 2 / I-008-7). */
+export const LARK_PINNED_INDEX_RENEW_MS = 13 * 24 * 60 * 60 * 1000;
+
+export const LARK_DEFAULT_MEDIA_MAX_BYTES = 20 * 1024 * 1024;
+
+const MAX_TRACKED_SELF_IDS = 5_000;
+const MAX_TRACKED_POLL_MESSAGES = 500;
+const MAX_TRACKED_SEEN_REACTIONS = 2_000;
+const MAX_TRACKED_MEDIA_DOWNLOADS = 2_000;
+const CHAT_LIST_CACHE_TTL_MS = 300_000;
+
+/**
+ * Returns true when a pinned hub index card is >= 13 days old and should be renewed + re-pinned
+ * before hitting Feishu's 14-day PATCH expiry wall.
+ */
+export function shouldRenewLarkPinnedIndex(
+  createdAtMs: number,
+  nowMs: number = Date.now(),
+): boolean {
+  return nowMs - createdAtMs >= LARK_PINNED_INDEX_RENEW_MS;
+}
 
 /**
  * Produces a collision-free Lark `uuid` within the 50-char API limit (leaving room for `_txt` fallback).
@@ -64,6 +96,28 @@ const LARK_CARD_FALLBACK_CODES = new Set<number>([
   300317,
 ]);
 
+/** Lark business error codes indicating a card PATCH expired (>14d) or target cannot be patched -> fallback to reply. */
+const LARK_PATCH_FALLBACK_CODES = new Set<number>([
+  230099,
+  230072,
+  230011,
+]);
+
+/** Lark reaction codes treated as idempotent no-op (deleted message, bot not in chat, no permission, already reacted). */
+const LARK_REACTION_NOOP_CODES = new Set<number>([
+  231001,
+  231002,
+  231003,
+  230002,
+  230011,
+]);
+
+/** Lark pin codes indicating message is already pinned (idempotent no-op). */
+const LARK_PIN_ALREADY_CODES = new Set<number>([
+  232001,
+  232003,
+]);
+
 const LARK_AUTH_CODES = new Set<number>([
   99991663,
   99991664,
@@ -83,9 +137,28 @@ const LARK_PERMANENT_CODES = new Set<number>([
   231003,
 ]);
 
+export type LarkInboundMode = 'dual' | 'bot_ws_only' | 'user_poll_shadow';
+
+export interface LarkDownloadedMediaAttachment {
+  readonly name: string;
+  readonly localPath: string;
+  readonly mimeType: string;
+  readonly bytes: number;
+}
+
 export interface LarkEventTransport {
   start(sink: ChannelInboundSink, signal: AbortSignal): Promise<void>;
   stop(): Promise<void>;
+}
+
+export interface NormalizeLarkEventOptions {
+  readonly appId?: string;
+  readonly ownerBotDmChannelId?: string;
+  readonly topicGroupChannelId?: string;
+  readonly replySuffix?: string;
+  readonly sentUserMessageIds?: ReadonlySet<string>;
+  readonly selfAckReactionIds?: ReadonlySet<string>;
+  readonly fromBotWs?: boolean;
 }
 
 export interface LarkChannelOptions {
@@ -101,6 +174,25 @@ export interface LarkChannelOptions {
   readonly audienceTtlMs?: number;
   readonly requestTimeoutMs?: number;
   readonly eventTransport?: LarkEventTransport;
+  /** Spec 008 Wave 1 & Wave 2 options */
+  readonly ownerOpenId?: string;
+  readonly ownerBotDmChannelId?: string;
+  readonly topicGroupChannelId?: string;
+  readonly userTransport?: LarkUserTransport;
+  readonly inboundMode?: LarkInboundMode;
+  readonly pollIntervalMs?: number;
+  readonly overlapMs?: number;
+  readonly reactionPollIntervalMs?: number;
+  readonly ignoreMutedChats?: boolean;
+  readonly replySuffix?: string;
+  readonly mediaDir?: string;
+  readonly mediaMaxBytes?: number;
+  readonly onMediaDownloaded?: (
+    signalId: string,
+    attachment: LarkDownloadedMediaAttachment,
+  ) => void;
+  readonly getWatermark?: () => string | null;
+  readonly setWatermark?: (iso: string) => void;
 }
 
 function getObj(v: unknown): object | null {
@@ -123,6 +215,44 @@ function getNum(o: object | null, k: string): number | undefined {
   if (o === null || !Object.hasOwn(o, k)) return undefined;
   const v: unknown = Reflect.get(o, k);
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+function getArr(o: object | null, k: string): readonly unknown[] | undefined {
+  if (o === null || !Object.hasOwn(o, k)) return undefined;
+  const v: unknown = Reflect.get(o, k);
+  return Array.isArray(v) ? v : undefined;
+}
+
+function stripLarkPrefix(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  return trimmed.startsWith('lark:') ? trimmed.slice('lark:'.length) : trimmed;
+}
+
+function addBoundedSet(set: Set<string>, value: string, cap: number): void {
+  if (value.length === 0) return;
+  if (set.has(value)) {
+    set.delete(value);
+  }
+  set.add(value);
+  while (set.size > cap) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+    else break;
+  }
+}
+
+function setBoundedMap<V>(map: Map<string, V>, key: string, value: V, cap: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > cap) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+    else break;
+  }
 }
 
 /**
@@ -152,7 +282,7 @@ function isPreSendNetworkError(err: unknown): boolean {
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
   return new Promise((resolveSleep) => {
     const timer = setTimeout(() => {
       signal.removeEventListener('abort', onAbort);
@@ -175,26 +305,94 @@ function wsBinaryToUint8Array(data: unknown): Uint8Array | null {
   return null;
 }
 
-function extractLarkMessageText(msgType: string | undefined, contentRaw: string | undefined): string {
-  if (contentRaw === undefined) return '';
-  if (msgType === 'text') {
-    try {
-      const parsed: unknown = JSON.parse(contentRaw);
-      const obj = getObj(parsed);
-      const txt = getStr(obj, 'text');
-      if (txt !== undefined) return txt;
-    } catch {
-      // fall through
-    }
-  }
-  return contentRaw;
-}
-
 function parseLarkTimestampMs(raw: string | undefined, fallback: number): number {
   if (raw === undefined || !/^\d+$/.test(raw)) return fallback;
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n <= 0) return fallback;
   return n < 10_000_000_000 ? n * 1000 : n;
+}
+
+function mapLarkMsgTypeToContentType(
+  msgType: string | undefined,
+): 'text' | 'rich' | 'card' | 'file' | 'media' | 'other' {
+  switch ((msgType ?? '').trim().toLowerCase()) {
+    case 'text':
+      return 'text';
+    case 'post':
+    case 'merge_forward':
+      return 'rich';
+    case 'interactive':
+      return 'card';
+    case 'file':
+      return 'file';
+    case 'image':
+    case 'audio':
+    case 'media':
+      return 'media';
+    default:
+      return 'other';
+  }
+}
+
+function classifyLarkChannelKind(
+  chatType: string | undefined,
+  chatId: string,
+  topicGroupExternalId: string | undefined,
+): ChannelAudienceKind {
+  if (chatType === 'p2p') return 'dm';
+  if (chatType === 'topic' || (topicGroupExternalId !== undefined && chatId === topicGroupExternalId)) {
+    return 'topic_group';
+  }
+  return 'group';
+}
+
+function isReactionNoopErrorText(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    text.includes('231003') ||
+    text.includes('231002') ||
+    text.includes('231001') ||
+    text.includes('230002') ||
+    text.includes('230011') ||
+    lower.includes('already') ||
+    lower.includes('not in chat') ||
+    lower.includes('has no permission') ||
+    lower.includes('message not found') ||
+    lower.includes('deleted') ||
+    lower.includes('recalled')
+  );
+}
+
+function isPatchExpiredMessage(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('14 day') ||
+    lower.includes('expired') ||
+    lower.includes('exceed') ||
+    lower.includes('too old') ||
+    lower.includes('cannot be updated') ||
+    lower.includes('not support update')
+  );
+}
+
+function extractRawMentionsFromEvent(msgObj: object): readonly LarkRawMention[] {
+  const rawArr = getArr(msgObj, 'mentions');
+  if (rawArr === undefined) return [];
+  const out: LarkRawMention[] = [];
+  for (const item of rawArr) {
+    const obj = getObj(item);
+    if (obj === null) continue;
+    const key = getStr(obj, 'key');
+    const idObj = getObj(Reflect.get(obj, 'id'));
+    const id = getStr(idObj, 'open_id') ?? getStr(obj, 'id');
+    const name = getStr(obj, 'name');
+    out.push({
+      ...(key !== undefined ? { key } : {}),
+      ...(id !== undefined ? { id } : {}),
+      ...(name !== undefined ? { name } : {}),
+    });
+  }
+  return out;
 }
 
 /**
@@ -205,13 +403,19 @@ export function normalizeLarkEventPayload(
   payloadObj: object,
   selfBotOpenId: string | undefined,
   now: number = Date.now(),
+  opts?: NormalizeLarkEventOptions,
 ): {
   readonly event: ChannelInboundEvent | null;
   readonly isCardAction: boolean;
+  readonly imageKeys?: readonly string[];
 } {
   const headerObj = getObj(Reflect.get(payloadObj, 'header'));
   const eventType = getStr(headerObj, 'event_type') ?? getStr(payloadObj, 'type');
   const eventObj = getObj(Reflect.get(payloadObj, 'event'));
+
+  const ownerBotDmExt = stripLarkPrefix(opts?.ownerBotDmChannelId);
+  const topicGroupExt = stripLarkPrefix(opts?.topicGroupChannelId);
+  const replySuffix = opts?.replySuffix ?? LARK_DEFAULT_REPLY_SUFFIX;
 
   if (eventType === 'card.action.trigger' && eventObj !== null) {
     const operatorObj = getObj(Reflect.get(eventObj, 'operator'));
@@ -255,7 +459,7 @@ export function normalizeLarkEventPayload(
     eventObj !== null
   ) {
     const chatId = getStr(eventObj, 'chat_id');
-    if (chatId === undefined || !/^oc_[A-Za-z0-9_-]{4,64}$/.test(chatId)) {
+    if (chatId === undefined || !isSafeLarkId(chatId, 'oc')) {
       return { event: null, isCardAction: false };
     }
     return {
@@ -272,7 +476,7 @@ export function normalizeLarkEventPayload(
   if (eventType === 'im.message.recalled_v1' && eventObj !== null) {
     const chatId = getStr(eventObj, 'chat_id');
     const msgId = getStr(eventObj, 'message_id');
-    if (chatId === undefined || msgId === undefined || !/^oc_[A-Za-z0-9_-]{4,64}$/.test(chatId)) {
+    if (chatId === undefined || msgId === undefined || !isSafeLarkId(chatId, 'oc')) {
       return { event: null, isCardAction: false };
     }
     return {
@@ -288,6 +492,78 @@ export function normalizeLarkEventPayload(
     };
   }
 
+  if (eventType === 'im.message.reaction.created_v1' && eventObj !== null) {
+    const msgId = getStr(eventObj, 'message_id');
+    const reactionTypeObj = getObj(Reflect.get(eventObj, 'reaction_type'));
+    const emojiType = getStr(reactionTypeObj, 'emoji_type');
+    const reactionId = getStr(eventObj, 'reaction_id');
+    const operatorType = getStr(eventObj, 'operator_type');
+    const userIdObj = getObj(Reflect.get(eventObj, 'user_id'));
+    const senderOpenId =
+      getStr(userIdObj, 'open_id') ??
+      getStr(eventObj, 'app_id') ??
+      '';
+    const chatId = getStr(eventObj, 'chat_id') ?? getStr(eventObj, 'open_chat_id');
+
+    if (
+      msgId === undefined ||
+      emojiType === undefined ||
+      emojiType.length === 0 ||
+      senderOpenId.length === 0
+    ) {
+      return { event: null, isCardAction: false };
+    }
+    // Suppress self-added reactions (REG-045) and self-bot reactions
+    if (reactionId !== undefined && opts?.selfAckReactionIds?.has(reactionId) === true) {
+      return { event: null, isCardAction: false };
+    }
+    if (
+      (selfBotOpenId !== undefined && senderOpenId === selfBotOpenId) ||
+      (opts?.appId !== undefined &&
+        (senderOpenId === opts.appId || (operatorType === 'app' && getStr(eventObj, 'app_id') === opts.appId)))
+    ) {
+      return { event: null, isCardAction: false };
+    }
+
+    const chatType = getStr(eventObj, 'chat_type');
+    const channelKind: ChannelAudienceKind =
+      chatId !== undefined && isSafeLarkId(chatId, 'oc')
+        ? classifyLarkChannelKind(chatType, chatId, topicGroupExt)
+        : 'group';
+    const dmPeer: 'self_bot' | 'other' | undefined =
+      channelKind === 'dm'
+        ? ownerBotDmExt !== undefined
+          ? chatId === ownerBotDmExt
+            ? 'self_bot'
+            : 'other'
+          : opts?.fromBotWs === true
+            ? 'self_bot'
+            : 'other'
+        : undefined;
+
+    return {
+      isCardAction: false,
+      event: {
+        type: 'reaction_added',
+        platform: 'lark',
+        sourceId:
+          reactionId !== undefined && reactionId.length > 0
+            ? `react:${msgId}:${reactionId}`
+            : `react:${msgId}:${senderOpenId}:${emojiType}`,
+        channelId: chatId !== undefined && isSafeLarkId(chatId, 'oc') ? `lark:${chatId}` : `lark:${msgId}`,
+        channelKind,
+        ...(dmPeer !== undefined ? { dmPeer } : {}),
+        senderRef: senderOpenId,
+        reaction: emojiType,
+        targetMessageId: msgId,
+        reactedAt: parseLarkTimestampMs(
+          getStr(eventObj, 'action_time') ?? getStr(headerObj, 'create_time'),
+          now,
+        ),
+      },
+    };
+  }
+
   if (eventType === 'im.message.receive_v1' && eventObj !== null) {
     const msgObj = getObj(Reflect.get(eventObj, 'message'));
     const senderObj = getObj(Reflect.get(eventObj, 'sender'));
@@ -296,34 +572,67 @@ export function normalizeLarkEventPayload(
 
     const chatId = getStr(msgObj, 'chat_id');
     const msgId = getStr(msgObj, 'message_id');
-    if (chatId === undefined || msgId === undefined || !/^oc_[A-Za-z0-9_-]{4,64}$/.test(chatId)) {
+    if (chatId === undefined || msgId === undefined || !isSafeLarkId(chatId, 'oc')) {
       return { event: null, isCardAction: false };
     }
 
     const chatType = getStr(msgObj, 'chat_type');
-    const channelKind: ChannelAudienceKind = chatType === 'p2p' ? 'dm' : 'group';
-    const senderOpenId = getStr(senderIdObj, 'open_id') ?? 'unknown';
+    const channelKind = classifyLarkChannelKind(chatType, chatId, topicGroupExt);
+    const dmPeer: 'self_bot' | 'other' | undefined =
+      channelKind === 'dm'
+        ? ownerBotDmExt !== undefined
+          ? chatId === ownerBotDmExt
+            ? 'self_bot'
+            : 'other'
+          : opts?.fromBotWs === true
+            ? 'self_bot'
+            : 'other'
+        : undefined;
+
+    const senderOpenId =
+      getStr(senderIdObj, 'open_id') ??
+      getStr(senderIdObj, 'app_id') ??
+      getStr(senderObj, 'id') ??
+      'unknown';
+    const senderAppId = getStr(senderObj, 'app_id') ?? getStr(senderIdObj, 'app_id');
     const senderType = getStr(senderObj, 'sender_type');
-    const isSelf = selfBotOpenId !== undefined && senderOpenId === selfBotOpenId;
+
     const msgType = getStr(msgObj, 'message_type');
-    const body = extractLarkMessageText(msgType, getStr(msgObj, 'content'));
+    const rawMentions = extractRawMentionsFromEvent(msgObj);
+    const parsedContent = parseLarkMessageContent(msgType, getStr(msgObj, 'content'), rawMentions);
+
+    // I-008-4: Dual-key self-bot (bot open_id OR app_id) + self-agent user-reply detection
+    const isSelf =
+      (selfBotOpenId !== undefined && senderOpenId === selfBotOpenId) ||
+      (opts?.appId !== undefined &&
+        (senderOpenId === opts.appId || senderAppId === opts.appId)) ||
+      opts?.sentUserMessageIds?.has(msgId) === true ||
+      (replySuffix.length > 0 && parsedContent.text.includes(replySuffix));
+
     const threadId = getStr(msgObj, 'thread_id');
+    const rootId = getStr(msgObj, 'root_id');
     const parentId = getStr(msgObj, 'parent_id');
+    const contentType = mapLarkMsgTypeToContentType(msgType);
 
     return {
       isCardAction: false,
+      ...(parsedContent.imageKeys.length > 0 ? { imageKeys: parsedContent.imageKeys } : {}),
       event: {
         type: 'message_upsert',
         platform: 'lark',
         sourceId: msgId,
         channelId: `lark:${chatId}`,
         channelKind,
+        ...(dmPeer !== undefined ? { dmPeer } : {}),
         senderRef: senderOpenId,
         senderKind: senderType === 'app' || senderType === 'bot' ? 'bot' : 'human',
         isSelfBot: isSelf,
         sentAt: parseLarkTimestampMs(getStr(msgObj, 'create_time'), now),
-        body,
+        body: parsedContent.text,
+        contentType,
+        ...(parsedContent.mentions.length > 0 ? { mentions: parsedContent.mentions } : {}),
         ...(threadId !== undefined && threadId.length > 0 ? { threadExternalId: threadId } : {}),
+        ...(rootId !== undefined && rootId.length > 0 ? { rootExternalId: rootId } : {}),
         ...(parentId !== undefined && parentId.length > 0 ? { replyToExternalId: parentId } : {}),
       },
     };
@@ -344,6 +653,11 @@ export function createExperimentalLarkWsTransport(options: {
   readonly appSecret: string;
   readonly wsEndpointUrl: string;
   readonly getSelfBotOpenId: () => string | undefined;
+  readonly getNormalizeOptions?: () => NormalizeLarkEventOptions;
+  readonly onMessageSpooled?: (
+    ev: Extract<ChannelInboundEvent, { type: 'message_upsert' }>,
+    imageKeys: readonly string[],
+  ) => void;
   readonly redactor: SecretRedactor;
   readonly defaultPingIntervalSec?: number;
   readonly reconnectBaseDelayMs?: number;
@@ -491,7 +805,6 @@ export function createExperimentalLarkWsTransport(options: {
                   if (frame.method === PBBP2_METHOD_CONTROL) {
                     const ctrlType = getPbbp2Header(frame, 'type');
                     if (ctrlType === 'pong' && frame.payload !== undefined && frame.payload.byteLength > 0) {
-                      // Server may update ClientConfig.PingInterval in pong payload JSON
                       try {
                         const pongJson: unknown = JSON.parse(Buffer.from(frame.payload).toString('utf8'));
                         const pongObj = getObj(pongJson);
@@ -517,7 +830,6 @@ export function createExperimentalLarkWsTransport(options: {
 
                   const assembled = assembler.feed(frame);
                   if (assembled === null) {
-                    // Waiting for remaining fragments; ACK only once last fragment arrives!
                     return;
                   }
 
@@ -530,14 +842,32 @@ export function createExperimentalLarkWsTransport(options: {
                   }
 
                   let ackData: Record<string, unknown> = { ok: true };
+                  let spooledMsg: {
+                    readonly ev: Extract<ChannelInboundEvent, { type: 'message_upsert' }>;
+                    readonly imageKeys: readonly string[];
+                  } | null = null;
+
                   if (eventPayload !== null) {
+                    const normOpts: NormalizeLarkEventOptions = {
+                      ...(options.getNormalizeOptions?.() ?? {}),
+                      appId: options.appId,
+                      fromBotWs: true,
+                    };
                     const normalized = normalizeLarkEventPayload(
                       eventPayload,
                       options.getSelfBotOpenId(),
+                      Date.now(),
+                      normOpts,
                     );
                     if (normalized.event !== null) {
                       // Spool-Before-ACK: commit to channel-spool.db BEFORE sending pbbp2 ACK!
                       await sink.onEvent(normalized.event);
+                      if (normalized.event.type === 'message_upsert') {
+                        spooledMsg = {
+                          ev: normalized.event,
+                          imageKeys: normalized.imageKeys ?? [],
+                        };
+                      }
                     }
                     if (normalized.isCardAction) {
                       ackData = { toast: { type: 'info', content: 'Processing...' } };
@@ -547,6 +877,11 @@ export function createExperimentalLarkWsTransport(options: {
                   if (ws.readyState === globalThis.WebSocket.OPEN) {
                     const ackBytes = buildPbbp2AckFrame(frame, ackData, Date.now() - t0);
                     ws.send(ackBytes);
+                  }
+
+                  // Trigger post-ACK async media download AFTER pbbp2 ACK!
+                  if (spooledMsg !== null) {
+                    options.onMessageSpooled?.(spooledMsg.ev, spooledMsg.imageKeys);
                   }
                 })().catch(() => {
                   // Spool/decode failed -> do NOT ACK; close so server redelivers!
@@ -615,14 +950,21 @@ export function createExperimentalLarkWsTransport(options: {
   };
 }
 
+interface TrackedMessageMeta {
+  readonly chatId: string;
+  readonly channelKind: ChannelAudienceKind;
+  readonly dmPeer?: 'self_bot' | 'other';
+}
+
 /**
- * Lark / Feishu ChannelPlugin:
+ * Lark / Feishu Dual-Identity ChannelPlugin (Spec 006 + Spec 008 Wave 1 & Wave 2):
  * - Zero third-party SDK / protobuf / `ws` dependencies
- * - Pluggable `LarkEventTransport` (defaults to experimental native proto2 `pbbp2` WS)
- * - Card v2 (`schema: "2.0"`, `behaviors`, `element_id` `^[a-z][a-z0-9_]{0,19}$`)
- * - Plain-text fallback ONLY on explicit card-rejection codes (NEVER on timeout/5xx!)
- * - 50-minute `uuid` idempotency window (`<= 50` chars)
- * - Strict string/number `user_count` parsing and `topic_group` classification
+ * - Bot WS (`pbbp2`) + 25s User incremental poller (`LarkUserTransport`) with strict `user_poll_shadow` WS isolation (I-008-5)
+ * - Dual-key self-bot (`botOpenId` + `appId`) & self-agent `[🐕Sheepdog Reply]` echo suppression (I-008-4)
+ * - Rich content parsing (`text`/`post`/`interactive`/`image`/`file`/`audio`/`media`/`merge_forward`) & async image download (I-008-6)
+ * - Compact Card v2 replies + `---more---` `collapsible_panel` + `U-051` auto identity routing + 14-day PATCH fallback (I-008-7)
+ * - Fail-Closed Topic Group `ownerOnly` member guard (I-008-8)
+ * - `Get` reaction `reaction_id` tracking & `REG-045` false-owner-reaction elimination (I-008-9)
  */
 export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlugin {
   const apiBase = (options.apiBaseUrl ?? 'https://open.feishu.cn').replace(/\/+$/, '');
@@ -634,11 +976,89 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
   redactor.register(options.verificationToken);
 
   const internalOpenIds = new Set(options.internalOpenIds ?? []);
+  if (options.ownerOpenId !== undefined && options.ownerOpenId.length > 0) {
+    internalOpenIds.add(options.ownerOpenId);
+  }
   const audienceTtlMs = options.audienceTtlMs ?? 300_000;
   const requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
+  const inboundMode: LarkInboundMode = options.inboundMode ?? 'bot_ws_only';
+  const pollIntervalMs = options.pollIntervalMs ?? 25_000;
+  const overlapMs = options.overlapMs ?? 180_000;
+  const reactionPollIntervalMs = options.reactionPollIntervalMs ?? 300_000;
+  const ignoreMutedChats = options.ignoreMutedChats ?? true;
+  const replySuffix = options.replySuffix ?? LARK_DEFAULT_REPLY_SUFFIX;
+  const mediaMaxBytes = options.mediaMaxBytes ?? LARK_DEFAULT_MEDIA_MAX_BYTES;
+  const ownerBotDmExt = stripLarkPrefix(options.ownerBotDmChannelId);
+  const topicGroupExt = stripLarkPrefix(options.topicGroupChannelId);
 
   let cachedToken: { readonly token: string; readonly expiresAt: number } | null = null;
   let selfBotOpenId: string | undefined;
+  let discoveredBotAppId: string | undefined = options.appId;
+
+  const sentUserMessageIds = new Set<string>();
+  const selfAckReactionIds = new Set<string>();
+  const mutedChatIds = new Set<string>();
+  const botChatIds = new Set<string>();
+  let botChatIdsLoaded = false;
+  let lastChatListRefreshAt = 0;
+  const knownChatTypes = new Map<string, string>();
+  const recentPolledMessages = new Map<string, TrackedMessageMeta>();
+  const seenPolledReactions = new Set<string>();
+  const scheduledImageDownloads = new Set<string>();
+  const activeMediaDownloads = new Set<Promise<void>>();
+
+  let wsStarted = false;
+  let pollerAbort: AbortController | null = null;
+  let pollerLoop: Promise<void> | null = null;
+
+  function scheduleAsyncImageDownloads(
+    channelId: string,
+    messageId: string,
+    imageKeys: readonly string[],
+  ): void {
+    const mediaDir = options.mediaDir;
+    const userTransport = options.userTransport;
+    if (mediaDir === undefined || userTransport === undefined || imageKeys.length === 0) {
+      return;
+    }
+    if (!isSafeLarkId(messageId, 'om')) {
+      return;
+    }
+    const signalId = `lark:${channelId}:${messageId}`;
+    for (const imgKey of imageKeys) {
+      if (!isSafeLarkId(imgKey, 'img')) continue;
+      const dedup = `${messageId}:${imgKey}`;
+      if (scheduledImageDownloads.has(dedup)) continue;
+      addBoundedSet(scheduledImageDownloads, dedup, MAX_TRACKED_MEDIA_DOWNLOADS);
+      const task = userTransport
+        .downloadImage(messageId, imgKey, mediaDir, mediaMaxBytes)
+        .then((res) => {
+          if (res.ok) {
+            options.onMediaDownloaded?.(signalId, {
+              name: basename(res.localPath),
+              localPath: res.localPath,
+              mimeType: res.mimeType,
+              bytes: res.bytes,
+            });
+          }
+        })
+        .catch(() => undefined);
+      activeMediaDownloads.add(task);
+      void task.finally(() => activeMediaDownloads.delete(task));
+    }
+  }
+
+  function buildNormalizeOptions(): NormalizeLarkEventOptions {
+    return {
+      appId: discoveredBotAppId ?? options.appId,
+      ...(ownerBotDmExt !== undefined ? { ownerBotDmChannelId: ownerBotDmExt } : {}),
+      ...(topicGroupExt !== undefined ? { topicGroupChannelId: topicGroupExt } : {}),
+      replySuffix,
+      sentUserMessageIds,
+      selfAckReactionIds,
+      fromBotWs: true,
+    };
+  }
 
   const transport =
     options.eventTransport ??
@@ -647,6 +1067,28 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
       appSecret: options.appSecret,
       wsEndpointUrl,
       getSelfBotOpenId: () => selfBotOpenId,
+      getNormalizeOptions: buildNormalizeOptions,
+      onMessageSpooled: (ev, imageKeys) => {
+        const extChat = stripLarkPrefix(ev.channelId);
+        if (extChat !== undefined) {
+          knownChatTypes.set(extChat, ev.channelKind === 'dm' ? 'p2p' : ev.channelKind);
+          if (!ev.isSelfBot && isSafeLarkId(ev.sourceId, 'om')) {
+            setBoundedMap(
+              recentPolledMessages,
+              ev.sourceId,
+              {
+                chatId: extChat,
+                channelKind: ev.channelKind,
+                ...(ev.dmPeer !== undefined ? { dmPeer: ev.dmPeer } : {}),
+              },
+              MAX_TRACKED_POLL_MESSAGES,
+            );
+          }
+        }
+        if (!ev.isSelfBot && imageKeys.length > 0) {
+          scheduleAsyncImageDownloads(ev.channelId, ev.sourceId, imageKeys);
+        }
+      },
       redactor,
     });
 
@@ -757,7 +1199,386 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
     return new ChannelDeliveryError('ambiguous', `Lark ${label} error (${String(code)}): ${msg}`);
   }
 
-  return {
+  async function refreshChatLists(force = false): Promise<void> {
+    const userTransport = options.userTransport;
+    if (userTransport === undefined) return;
+    const now = Date.now();
+    if (!force && botChatIdsLoaded && now - lastChatListRefreshAt < CHAT_LIST_CACHE_TTL_MS) {
+      return;
+    }
+    try {
+      const botIds = await userTransport.listBotChatIds();
+      botChatIds.clear();
+      for (const id of botIds) botChatIds.add(id);
+      botChatIdsLoaded = true;
+    } catch {
+      // keep previous botChatIds on transient failure
+    }
+    if (ignoreMutedChats) {
+      try {
+        const muted = await userTransport.listMutedChatIds();
+        mutedChatIds.clear();
+        for (const id of muted) mutedChatIds.add(id);
+      } catch {
+        // keep previous mutedChatIds on transient failure
+      }
+    }
+    lastChatListRefreshAt = Date.now();
+  }
+
+  function isSelfEchoUserMessage(msg: LarkUserMessage, parsedText: string): boolean {
+    if (selfBotOpenId !== undefined && msg.senderId === selfBotOpenId) return true;
+    if (msg.senderId === options.appId) return true;
+    if (discoveredBotAppId !== undefined && msg.senderId === discoveredBotAppId) return true;
+    if (sentUserMessageIds.has(msg.messageId)) return true;
+    if (
+      replySuffix.length > 0 &&
+      (parsedText.includes(replySuffix) || msg.content.includes(replySuffix))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function parseInitialWatermarkMs(): number {
+    const stored = options.getWatermark?.();
+    if (stored !== null && stored !== undefined && stored.trim().length > 0) {
+      const trimmed = stored.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const n = Number(trimmed);
+        if (Number.isSafeInteger(n) && n > 0) {
+          return n < 10_000_000_000 ? n * 1000 : n;
+        }
+      }
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+    return Date.now();
+  }
+
+  function startUserPoller(sink: ChannelInboundSink, parentSignal: AbortSignal): void {
+    const userTransport = options.userTransport;
+    if (userTransport === undefined) return;
+    const ac = new AbortController();
+    pollerAbort = ac;
+    const onParentAbort = (): void => ac.abort();
+    if (parentSignal.aborted) {
+      ac.abort();
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
+    pollerLoop = (async () => {
+      try {
+        const cliAppId = await userTransport.getBotAppId().catch(() => undefined);
+        if (cliAppId !== undefined && cliAppId.length > 0) {
+          discoveredBotAppId = cliAppId;
+        }
+
+        let watermarkMs = parseInitialWatermarkMs();
+        let lastReactionPollAt = 0;
+
+        while (!ac.signal.aborted) {
+          await refreshChatLists(false);
+
+          const startMs = Math.max(0, watermarkMs - overlapMs);
+          const startIso = new Date(startMs).toISOString();
+
+          try {
+            const searchRes = await userTransport.searchMessagesSince(startIso);
+            let maxSeenMs = watermarkMs;
+
+            for (const msg of searchRes.messages) {
+              if (ac.signal.aborted) break;
+              if (msg.deleted === true) continue;
+              if (!isSafeLarkId(msg.chatId, 'oc')) continue;
+              if (ignoreMutedChats && mutedChatIds.has(msg.chatId)) continue;
+
+              const rawMentions: LarkRawMention[] = msg.mentions.map((m) => ({
+                ...(m.key !== undefined ? { key: m.key } : {}),
+                id: m.isAll ? 'all' : m.id,
+                name: m.name,
+              }));
+              const parsedContent = parseLarkMessageContent(msg.msgType, msg.content, rawMentions);
+
+              // I-008-4: Skip dual-key self-bot & self-agent user replies cleanly (real owner messages pass through!)
+              if (isSelfEchoUserMessage(msg, parsedContent.text)) {
+                if (msg.createTimeMs > maxSeenMs) maxSeenMs = msg.createTimeMs;
+                continue;
+              }
+
+              const channelKind = classifyLarkChannelKind(msg.chatType, msg.chatId, topicGroupExt);
+              knownChatTypes.set(msg.chatId, msg.chatType || (channelKind === 'dm' ? 'p2p' : channelKind));
+              const dmPeer: 'self_bot' | 'other' | undefined =
+                channelKind === 'dm'
+                  ? ownerBotDmExt !== undefined && msg.chatId === ownerBotDmExt
+                    ? 'self_bot'
+                    : 'other'
+                  : undefined;
+
+              const mentionList = [...parsedContent.mentions];
+              for (const m of msg.mentions) {
+                const target = m.isAll ? 'all' : m.id;
+                if (target.length > 0 && !mentionList.includes(target)) {
+                  mentionList.push(target);
+                }
+              }
+
+              const ev: ChannelInboundEvent = {
+                type: 'message_upsert',
+                platform: 'lark',
+                sourceId: msg.messageId,
+                channelId: `lark:${msg.chatId}`,
+                channelKind,
+                ...(dmPeer !== undefined ? { dmPeer } : {}),
+                senderRef: msg.senderId || 'unknown',
+                senderKind:
+                  msg.senderType === 'app' || msg.senderType === 'bot' ? 'bot' : 'human',
+                isSelfBot: false,
+                sentAt: msg.createTimeMs,
+                body: parsedContent.text,
+                contentType: mapLarkMsgTypeToContentType(msg.msgType),
+                ...(mentionList.length > 0 ? { mentions: mentionList } : {}),
+                ...(msg.threadId !== undefined && msg.threadId.length > 0
+                  ? { threadExternalId: msg.threadId }
+                  : {}),
+                ...(msg.rootId !== undefined && msg.rootId.length > 0
+                  ? { rootExternalId: msg.rootId }
+                  : {}),
+                ...(msg.replyTo !== undefined && msg.replyTo.length > 0
+                  ? { replyToExternalId: msg.replyTo }
+                  : {}),
+              };
+
+              await sink.onEvent(ev);
+
+              if (isSafeLarkId(msg.messageId, 'om')) {
+                setBoundedMap(
+                  recentPolledMessages,
+                  msg.messageId,
+                  {
+                    chatId: msg.chatId,
+                    channelKind,
+                    ...(dmPeer !== undefined ? { dmPeer } : {}),
+                  },
+                  MAX_TRACKED_POLL_MESSAGES,
+                );
+              }
+
+              if (parsedContent.imageKeys.length > 0) {
+                scheduleAsyncImageDownloads(ev.channelId, ev.sourceId, parsedContent.imageKeys);
+              }
+
+              if (msg.createTimeMs > maxSeenMs) {
+                maxSeenMs = msg.createTimeMs;
+              }
+            }
+
+            // U-009: Freeze watermark when search returned partial results!
+            if (!searchRes.partial && maxSeenMs > watermarkMs) {
+              watermarkMs = maxSeenMs;
+              options.setWatermark?.(new Date(watermarkMs).toISOString());
+            }
+          } catch {
+            // Transient poll failure -> freeze watermark and retry on next cycle
+          }
+
+          // Periodic reaction polling (REG-045: strictly filters selfAckReactionIds & self-bot!)
+          const now = Date.now();
+          if (
+            !ac.signal.aborted &&
+            recentPolledMessages.size > 0 &&
+            now - lastReactionPollAt >= reactionPollIntervalMs
+          ) {
+            lastReactionPollAt = now;
+            const recentIds = [...recentPolledMessages.keys()].slice(-100);
+            try {
+              const reactMap = await userTransport.batchQueryReactions(recentIds);
+              for (const [mid, reactions] of reactMap.entries()) {
+                if (ac.signal.aborted) break;
+                const meta = recentPolledMessages.get(mid);
+                if (meta === undefined) continue;
+                for (const rec of reactions) {
+                  // REG-045 structural fix: NEVER emit reactions we added ourselves!
+                  if (rec.reactionId.length > 0 && selfAckReactionIds.has(rec.reactionId)) {
+                    continue;
+                  }
+                  if (
+                    (selfBotOpenId !== undefined && rec.operatorId === selfBotOpenId) ||
+                    rec.operatorId === options.appId ||
+                    (discoveredBotAppId !== undefined && rec.operatorId === discoveredBotAppId)
+                  ) {
+                    continue;
+                  }
+                  const dedupKey =
+                    rec.reactionId.length > 0
+                      ? `${mid}:${rec.reactionId}`
+                      : `${mid}:${rec.operatorId}:${rec.emojiType}`;
+                  if (seenPolledReactions.has(dedupKey)) continue;
+                  addBoundedSet(seenPolledReactions, dedupKey, MAX_TRACKED_SEEN_REACTIONS);
+
+                  await sink.onEvent({
+                    type: 'reaction_added',
+                    platform: 'lark',
+                    sourceId:
+                      rec.reactionId.length > 0
+                        ? `react:${mid}:${rec.reactionId}`
+                        : `react:${mid}:${rec.operatorId}:${rec.emojiType}`,
+                    channelId: `lark:${meta.chatId}`,
+                    channelKind: meta.channelKind,
+                    ...(meta.dmPeer !== undefined ? { dmPeer: meta.dmPeer } : {}),
+                    senderRef: rec.operatorId || 'unknown',
+                    reaction: rec.emojiType,
+                    targetMessageId: mid,
+                    reactedAt: Date.now(),
+                  });
+                }
+              }
+            } catch {
+              // Ignore transient reaction poll errors
+            }
+          }
+
+          if (!ac.signal.aborted) {
+            await sleepAbortable(pollIntervalMs, ac.signal);
+          }
+        }
+      } finally {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    })();
+  }
+
+  async function shouldRouteReplyViaUser(message: OutboundMessage): Promise<boolean> {
+    // Hard safety rule (U-051 / I-008-2): owner DM, Topic Group Hub, ask, approval_card, report, notice ALWAYS use Bot TAT!
+    if (message.kind !== 'reply') {
+      return false;
+    }
+    if (ownerBotDmExt !== undefined && message.externalChannelId === ownerBotDmExt) {
+      return false;
+    }
+    if (topicGroupExt !== undefined && message.externalChannelId === topicGroupExt) {
+      return false;
+    }
+
+    const mode = message.identityMode ?? 'auto';
+    if (mode === 'bot') {
+      return false;
+    }
+    if (mode === 'user') {
+      if (options.userTransport === undefined) {
+        throw new ChannelDeliveryError(
+          'permanent',
+          'identityMode=user requested but Lark userTransport is not configured',
+        );
+      }
+      return true;
+    }
+
+    // mode === 'auto'
+    if (options.userTransport === undefined) {
+      return false;
+    }
+    if (!botChatIdsLoaded) {
+      await refreshChatLists(true);
+    }
+    const isPersonalDm =
+      knownChatTypes.get(message.externalChannelId) === 'p2p' &&
+      message.externalChannelId !== ownerBotDmExt;
+    const botAbsent = botChatIdsLoaded && !botChatIds.has(message.externalChannelId);
+    return isPersonalDm || botAbsent;
+  }
+
+  async function fetchPaginatedChatHumanMembers(
+    externalChatId: string,
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly ok: true;
+    readonly humanMemberIds: ReadonlySet<string>;
+    readonly hasUnauthorizedBot: boolean;
+  } | { readonly ok: false }> {
+    const humanMemberIds = new Set<string>();
+    let hasUnauthorizedBot = false;
+    let pageToken: string | undefined;
+
+    for (let page = 0; page < 20; page += 1) {
+      const qs = new URLSearchParams({
+        member_id_type: 'open_id',
+        page_size: '100',
+      });
+      if (pageToken !== undefined && pageToken.length > 0) {
+        qs.set('page_token', pageToken);
+      }
+      let res: { readonly httpStatus: number; readonly data: object };
+      try {
+        res = await fetchJson(
+          `${apiBase}/open-apis/im/v1/chats/${encodeURIComponent(externalChatId)}/members?${qs.toString()}`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          'im.chats.members.get',
+          signal,
+        );
+      } catch {
+        return { ok: false };
+      }
+
+      const code = getNum(res.data, 'code') ?? -1;
+      if (code !== 0) {
+        return { ok: false };
+      }
+      const dataObj = getObj(Reflect.get(res.data, 'data'));
+      if (dataObj === null) {
+        return { ok: false };
+      }
+      const items = getArr(dataObj, 'items');
+      if (items === undefined) {
+        return { ok: false };
+      }
+
+      for (const rawItem of items) {
+        const item = getObj(rawItem);
+        if (item === null) continue;
+        const memberId = getStr(item, 'member_id') ?? getStr(item, 'open_id');
+        const memberType = (getStr(item, 'member_type') ?? '').toLowerCase();
+        if (memberId === undefined || memberId.length === 0) continue;
+        if (memberType === 'bot' || memberType === 'app' || memberId.startsWith('cli_')) {
+          if (
+            memberId !== options.appId &&
+            memberId !== discoveredBotAppId &&
+            memberId !== selfBotOpenId
+          ) {
+            hasUnauthorizedBot = true;
+          }
+          continue;
+        }
+        if (selfBotOpenId !== undefined && memberId === selfBotOpenId) {
+          continue;
+        }
+        humanMemberIds.add(memberId);
+      }
+
+      const hasMore = getBool(dataObj, 'has_more') === true;
+      const nextToken = getStr(dataObj, 'page_token');
+      if (!hasMore) {
+        return { ok: true, humanMemberIds, hasUnauthorizedBot };
+      }
+      if (nextToken === undefined || nextToken.length === 0) {
+        // Fail-Closed: has_more=true without page_token cannot prove ownerOnly
+        return { ok: false };
+      }
+      pageToken = nextToken;
+    }
+
+    // Fail-Closed: exceeded page cap while has_more remained true
+    return { ok: false };
+  }
+
+  const plugin: ChannelPlugin = {
     platform: 'lark',
     capabilities: LARK_CAPABILITIES,
 
@@ -798,16 +1619,54 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
       }
     },
 
+    async resolveOwnerBotDm(signal?: AbortSignal): Promise<ChannelAudienceFact | null> {
+      if (ownerBotDmExt === undefined) return null;
+      return plugin.fetchAudience?.(`lark:${ownerBotDmExt}`, signal) ?? null;
+    },
+
     async send(message: OutboundMessage, signal?: AbortSignal): Promise<ChannelSendResult> {
-      const token = await getTenantAccessToken(signal);
       const uuid = formatLarkUuid(message.idempotencyKey);
-      const useCard =
-        message.kind === 'approval_card' ||
-        (message.actionButtons !== undefined && message.actionButtons.length > 0);
       const isReply = message.replyToExternalId !== undefined && message.replyToExternalId.length > 0;
-      const endpoint = isReply
-        ? `${apiBase}/open-apis/im/v1/messages/${encodeURIComponent(message.replyToExternalId)}/reply`
-        : `${apiBase}/open-apis/im/v1/messages?receive_id_type=chat_id`;
+
+      // U-051: Route colleague replies via User transport when configured & applicable
+      if (await shouldRouteReplyViaUser(message)) {
+        const userTransport = options.userTransport;
+        if (userTransport === undefined) {
+          throw new ChannelDeliveryError('permanent', 'Lark userTransport is not configured');
+        }
+        const compactCardJson = JSON.stringify(buildLarkCompactReplyCard(message, replySuffix));
+        try {
+          const sent =
+            isReply && message.replyToExternalId !== undefined
+              ? await userTransport.replyAsUser(message.replyToExternalId, {
+                  cardJson: compactCardJson,
+                  idempotencyKey: uuid,
+                  ...(message.threadExternalId !== undefined ? { replyInThread: true } : {}),
+                })
+              : await userTransport.sendAsUser(message.externalChannelId, {
+                  cardJson: compactCardJson,
+                  idempotencyKey: uuid,
+                });
+          addBoundedSet(sentUserMessageIds, sent.messageId, MAX_TRACKED_SELF_IDS);
+          return {
+            externalChannelId: sent.chatId ?? message.externalChannelId,
+            externalMessageId: sent.messageId,
+            ...(sent.threadId !== undefined ? { externalThreadId: sent.threadId } : {}),
+          };
+        } catch (err) {
+          if (err instanceof ChannelDeliveryError) throw err;
+          throw new ChannelDeliveryError(
+            'ambiguous',
+            `Lark user send failed: ${redactor.redactError(err)}`,
+          );
+        }
+      }
+
+      const token = await getTenantAccessToken(signal);
+      const endpoint =
+        isReply && message.replyToExternalId !== undefined
+          ? `${apiBase}/open-apis/im/v1/messages/${encodeURIComponent(message.replyToExternalId)}/reply`
+          : `${apiBase}/open-apis/im/v1/messages?receive_id_type=chat_id`;
 
       const sendRaw = async (
         msgType: 'interactive' | 'text',
@@ -861,45 +1720,46 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
           .slice(0, 4000),
       });
 
-      if (useCard) {
-        const cardContent = JSON.stringify(buildLarkCardV2(message));
-        const res = await sendRaw('interactive', cardContent, uuid);
-        if (res.code === 0) {
-          if (res.messageId === undefined) {
-            throw new ChannelDeliveryError('ambiguous', 'Lark send succeeded without data.message_id');
+      const cardObj =
+        message.kind === 'reply'
+          ? buildLarkCompactReplyCard(message, replySuffix)
+          : buildLarkCardV2(message);
+      const cardContent = JSON.stringify(cardObj);
+
+      const res = await sendRaw('interactive', cardContent, uuid);
+      if (res.code === 0) {
+        if (res.messageId === undefined) {
+          throw new ChannelDeliveryError('ambiguous', 'Lark send succeeded without data.message_id');
+        }
+        if (message.kind === 'reply') {
+          addBoundedSet(sentUserMessageIds, res.messageId, MAX_TRACKED_SELF_IDS);
+        }
+        return {
+          externalChannelId: message.externalChannelId,
+          externalMessageId: res.messageId,
+          ...(res.threadId !== undefined ? { externalThreadId: res.threadId } : {}),
+        };
+      }
+
+      // Spec 006 §3.7: Fall back to plain text ONLY on explicit card-rejection business codes (NEVER on timeout/5xx!)
+      if (LARK_CARD_FALLBACK_CODES.has(res.code)) {
+        const fallbackUuid = `${uuid.slice(0, LARK_UUID_MAX_CHARS - 4)}_txt`;
+        const fbRes = await sendRaw('text', plainContent, fallbackUuid);
+        if (fbRes.code === 0 && fbRes.messageId !== undefined) {
+          if (message.kind === 'reply') {
+            addBoundedSet(sentUserMessageIds, fbRes.messageId, MAX_TRACKED_SELF_IDS);
           }
           return {
             externalChannelId: message.externalChannelId,
-            externalMessageId: res.messageId,
-            ...(res.threadId !== undefined ? { externalThreadId: res.threadId } : {}),
+            externalMessageId: fbRes.messageId,
+            ...(fbRes.threadId !== undefined ? { externalThreadId: fbRes.threadId } : {}),
+            degradedToPlainText: true,
           };
         }
-        // Spec 006 §3.7: Fall back to plain text ONLY on explicit card-rejection business codes (NEVER on timeout/5xx!)
-        if (LARK_CARD_FALLBACK_CODES.has(res.code)) {
-          const fallbackUuid = `${uuid.slice(0, LARK_UUID_MAX_CHARS - 4)}_txt`;
-          const fbRes = await sendRaw('text', plainContent, fallbackUuid);
-          if (fbRes.code === 0 && fbRes.messageId !== undefined) {
-            return {
-              externalChannelId: message.externalChannelId,
-              externalMessageId: fbRes.messageId,
-              ...(fbRes.threadId !== undefined ? { externalThreadId: fbRes.threadId } : {}),
-              degradedToPlainText: true,
-            };
-          }
-          throw classifyLarkCode('im.messages.send_fallback', fbRes.code, fbRes.msg);
-        }
-        throw classifyLarkCode('im.messages.send', res.code, res.msg);
+        throw classifyLarkCode('im.messages.send_fallback', fbRes.code, fbRes.msg);
       }
 
-      const textRes = await sendRaw('text', plainContent, uuid);
-      if (textRes.code !== 0 || textRes.messageId === undefined) {
-        throw classifyLarkCode('im.messages.send', textRes.code, textRes.msg);
-      }
-      return {
-        externalChannelId: message.externalChannelId,
-        externalMessageId: textRes.messageId,
-        ...(textRes.threadId !== undefined ? { externalThreadId: textRes.threadId } : {}),
-      };
+      throw classifyLarkCode('im.messages.send', res.code, res.msg);
     },
 
     async updateMessage(
@@ -923,16 +1783,163 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
         signal,
       );
       const code = getNum(res.data, 'code') ?? -1;
-      if (code !== 0) {
-        throw classifyLarkCode('im.messages.patch', code, getStr(res.data, 'msg') ?? 'unknown');
+      if (code === 0) {
+        return;
       }
+
+      const msg = getStr(res.data, 'msg') ?? 'unknown';
+
+      // I-008-7: 14-day PATCH expiry / card-patch-rejected fallback -> post concise reply update so outbox never wedges!
+      if (LARK_PATCH_FALLBACK_CODES.has(code) || isPatchExpiredMessage(msg)) {
+        const safeStatus = sanitizeCardText(update.statusLabel);
+        const safeSummary =
+          update.summary !== undefined
+            ? sanitizeCardText(update.summary).split(/\r?\n/)[0]?.trim()
+            : update.title !== undefined
+              ? sanitizeCardText(update.title)
+              : undefined;
+        const timeText = formatBeijingTime(update.resolvedAt ?? Date.now());
+        const fallbackLines = [
+          [
+            `[${safeStatus}]`,
+            safeSummary,
+            update.targetChannelId !== undefined ? `(${sanitizeCardText(update.targetChannelId)})` : undefined,
+            timeText,
+          ]
+            .filter((s): s is string => s !== undefined && s.length > 0)
+            .join(' '),
+          sanitizeCardText(update.body),
+        ]
+          .filter((s) => s.length > 0)
+          .join('\n')
+          .slice(0, 4000);
+
+        const fbUuid = formatLarkUuid(
+          `patch_fb:${ref.externalMessageId}:${safeStatus}:${String(update.resolvedAt ?? 0)}`,
+        );
+        const replyRes = await fetchJson(
+          `${apiBase}/open-apis/im/v1/messages/${encodeURIComponent(ref.externalMessageId)}/reply`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json; charset=utf-8',
+            },
+            body: JSON.stringify({
+              msg_type: 'text',
+              content: JSON.stringify({ text: fallbackLines }),
+              uuid: fbUuid,
+              ...(ref.externalThreadId !== undefined ? { reply_in_thread: true } : {}),
+            }),
+          },
+          'im.messages.patch_fallback_reply',
+          signal,
+        );
+        const replyCode = getNum(replyRes.data, 'code') ?? -1;
+        if (replyCode === 0) {
+          return;
+        }
+        // If target message itself was deleted, fall back to concise channel message
+        if (ref.externalChannelId.length > 0 && (replyCode === 230011 || replyCode === 231003)) {
+          const chRes = await fetchJson(
+            `${apiBase}/open-apis/im/v1/messages?receive_id_type=chat_id`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json; charset=utf-8',
+              },
+              body: JSON.stringify({
+                receive_id: ref.externalChannelId,
+                msg_type: 'text',
+                content: JSON.stringify({ text: fallbackLines }),
+                uuid: formatLarkUuid(`patch_ch:${ref.externalMessageId}:${safeStatus}`),
+              }),
+            },
+            'im.messages.patch_fallback_chat',
+            signal,
+          );
+          if ((getNum(chRes.data, 'code') ?? -1) === 0) {
+            return;
+          }
+        }
+      }
+
+      throw classifyLarkCode('im.messages.patch', code, msg);
+    },
+
+    async pinMessage(ref: ChannelMessageRef, signal?: AbortSignal): Promise<void> {
+      const token = await getTenantAccessToken(signal);
+      const res = await fetchJson(
+        `${apiBase}/open-apis/im/v1/pins`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json; charset=utf-8',
+          },
+          body: JSON.stringify({ message_id: ref.externalMessageId }),
+        },
+        'im.pins.create',
+        signal,
+      );
+      const code = getNum(res.data, 'code') ?? -1;
+      if (code === 0) return;
+      const msg = getStr(res.data, 'msg') ?? 'unknown';
+      if (LARK_PIN_ALREADY_CODES.has(code) || msg.toLowerCase().includes('already')) {
+        return;
+      }
+      throw classifyLarkCode('im.pins.create', code, msg);
     },
 
     async addReaction(
       ref: ChannelMessageRef,
       emoji: string,
       signal?: AbortSignal,
-    ): Promise<void> {
+      reactionOptions?: ChannelReactionOptions,
+    ): Promise<string> {
+      // Ensure message is tracked for subsequent reaction polling if applicable
+      if (isSafeLarkId(ref.externalMessageId, 'om') && isSafeLarkId(ref.externalChannelId, 'oc')) {
+        if (!recentPolledMessages.has(ref.externalMessageId)) {
+          const chKind = classifyLarkChannelKind(
+            knownChatTypes.get(ref.externalChannelId),
+            ref.externalChannelId,
+            topicGroupExt,
+          );
+          setBoundedMap(
+            recentPolledMessages,
+            ref.externalMessageId,
+            {
+              chatId: ref.externalChannelId,
+              channelKind: chKind,
+            },
+            MAX_TRACKED_POLL_MESSAGES,
+          );
+        }
+      }
+
+      if (reactionOptions?.identityMode === 'user') {
+        if (options.userTransport === undefined) {
+          throw new ChannelDeliveryError(
+            'permanent',
+            'identityMode=user requested for addReaction but Lark userTransport is not configured',
+          );
+        }
+        try {
+          const rid = await options.userTransport.addReactionAsUser(ref.externalMessageId, emoji);
+          if (rid.length > 0) {
+            addBoundedSet(selfAckReactionIds, rid, MAX_TRACKED_SELF_IDS);
+          }
+          return rid;
+        } catch (err) {
+          const errText = redactor.redactError(err);
+          if (isReactionNoopErrorText(errText)) {
+            return '';
+          }
+          throw new ChannelDeliveryError('ambiguous', `Lark user addReaction failed: ${errText}`);
+        }
+      }
+
       const token = await getTenantAccessToken(signal);
       const res = await fetchJson(
         `${apiBase}/open-apis/im/v1/messages/${encodeURIComponent(ref.externalMessageId)}/reactions`,
@@ -944,13 +1951,77 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
           },
           body: JSON.stringify({ reaction_type: { emoji_type: emoji } }),
         },
-        'im.messages.reactions',
+        'im.messages.reactions.create',
         signal,
       );
       const code = getNum(res.data, 'code') ?? -1;
-      if (code !== 0) {
-        throw classifyLarkCode('im.messages.reactions', code, getStr(res.data, 'msg') ?? 'unknown');
+      const msg = getStr(res.data, 'msg') ?? 'unknown';
+      if (code === 0) {
+        const dataObj = getObj(Reflect.get(res.data, 'data'));
+        const rid = getStr(dataObj, 'reaction_id') ?? '';
+        if (rid.length > 0) {
+          addBoundedSet(selfAckReactionIds, rid, MAX_TRACKED_SELF_IDS);
+        }
+        return rid;
       }
+      if (LARK_REACTION_NOOP_CODES.has(code) || isReactionNoopErrorText(msg)) {
+        return '';
+      }
+      throw classifyLarkCode('im.messages.reactions.create', code, msg);
+    },
+
+    async removeReaction(
+      ref: ChannelMessageRef,
+      _emoji: string,
+      signal?: AbortSignal,
+      reactionId?: string,
+      reactionOptions?: ChannelReactionOptions,
+    ): Promise<void> {
+      const effectiveReactionId = reactionId ?? reactionOptions?.reactionId;
+      if (effectiveReactionId === undefined || effectiveReactionId.length === 0) {
+        return;
+      }
+
+      if (reactionOptions?.identityMode === 'user') {
+        if (options.userTransport === undefined) {
+          throw new ChannelDeliveryError(
+            'permanent',
+            'identityMode=user requested for removeReaction but Lark userTransport is not configured',
+          );
+        }
+        try {
+          await options.userTransport.removeReactionAsUser(
+            ref.externalMessageId,
+            effectiveReactionId,
+          );
+          return;
+        } catch (err) {
+          const errText = redactor.redactError(err);
+          if (isReactionNoopErrorText(errText)) {
+            return;
+          }
+          throw new ChannelDeliveryError('ambiguous', `Lark user removeReaction failed: ${errText}`);
+        }
+      }
+
+      const token = await getTenantAccessToken(signal);
+      const res = await fetchJson(
+        `${apiBase}/open-apis/im/v1/messages/${encodeURIComponent(ref.externalMessageId)}/reactions/${encodeURIComponent(effectiveReactionId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        },
+        'im.messages.reactions.delete',
+        signal,
+      );
+      const code = getNum(res.data, 'code') ?? -1;
+      const msg = getStr(res.data, 'msg') ?? 'unknown';
+      if (code === 0 || LARK_REACTION_NOOP_CODES.has(code) || isReactionNoopErrorText(msg)) {
+        return;
+      }
+      throw classifyLarkCode('im.messages.reactions.delete', code, msg);
     },
 
     async fetchAudience(
@@ -962,31 +2033,73 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
         return null;
       }
 
-      const token = await getTenantAccessToken(signal);
-      const res = await fetchJson(
-        `${apiBase}/open-apis/im/v1/chats/${encodeURIComponent(parsed.externalId)}`,
-        {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${token}` },
-        },
-        'im.chats.get',
-        signal,
-      );
+      const isConfiguredOwnerDm = ownerBotDmExt !== undefined && parsed.externalId === ownerBotDmExt;
+      const isConfiguredTopicHub = topicGroupExt !== undefined && parsed.externalId === topicGroupExt;
+      const now = Date.now();
+
+      const failClosedHubFact = (): ChannelAudienceFact => ({
+        channelId: parsed.canonical,
+        channelKind: 'topic_group',
+        hasExternalOrg: true,
+        memberCount: 999,
+        ownerOnly: false,
+        isOwnerBotDm: false,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: audienceTtlMs,
+      });
+
+      let token: string;
+      let res: { readonly httpStatus: number; readonly data: object };
+      try {
+        token = await getTenantAccessToken(signal);
+        res = await fetchJson(
+          `${apiBase}/open-apis/im/v1/chats/${encodeURIComponent(parsed.externalId)}`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+          },
+          'im.chats.get',
+          signal,
+        );
+      } catch (err) {
+        if (isConfiguredTopicHub) {
+          return failClosedHubFact();
+        }
+        throw err;
+      }
+
       const code = getNum(res.data, 'code') ?? -1;
       if (code !== 0) {
-        return null;
+        return isConfiguredTopicHub ? failClosedHubFact() : null;
       }
       const dataObj = getObj(Reflect.get(res.data, 'data'));
       if (dataObj === null) {
-        return null;
+        return isConfiguredTopicHub ? failClosedHubFact() : null;
       }
 
       const chatMode = getStr(dataObj, 'chat_mode');
       const groupMsgType = getStr(dataObj, 'group_message_type');
       const externalOpt = getBool(dataObj, 'external');
-      const now = Date.now();
+      if (chatMode !== undefined) {
+        knownChatTypes.set(parsed.externalId, chatMode);
+      }
 
-      if (chatMode === 'p2p') {
+      if (chatMode === 'p2p' || isConfiguredOwnerDm) {
+        if (isConfiguredOwnerDm) {
+          const isExternal = externalOpt === true;
+          return {
+            channelId: parsed.canonical,
+            channelKind: 'dm',
+            hasExternalOrg: isExternal,
+            memberCount: 2,
+            ownerOnly: !isExternal,
+            isOwnerBotDm: true,
+            checkedWithTokenKind: 'bot',
+            observedAt: now,
+            ttlMs: audienceTtlMs,
+          };
+        }
         const peerOpenId = getStr(dataObj, 'owner_id');
         const peerInternal = peerOpenId !== undefined && internalOpenIds.has(peerOpenId);
         return {
@@ -994,6 +2107,9 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
           channelKind: 'dm',
           hasExternalOrg: externalOpt === true || !peerInternal,
           memberCount: 2,
+          ownerOnly: false,
+          isOwnerBotDm: false,
+          checkedWithTokenKind: 'bot',
           observedAt: now,
           ttlMs: audienceTtlMs,
         };
@@ -1001,16 +2117,58 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
 
       // Fail closed if Feishu omitted the boolean `external` flag on a group chat!
       if (externalOpt === undefined) {
-        return null;
+        return isConfiguredTopicHub ? failClosedHubFact() : null;
       }
 
       const userCount = parseLarkUserCount(Reflect.get(dataObj, 'user_count'));
       if (userCount === null) {
-        return null;
+        return isConfiguredTopicHub ? failClosedHubFact() : null;
       }
 
       const channelKind: ChannelAudienceKind =
-        chatMode === 'topic' || groupMsgType === 'thread' ? 'topic_group' : 'group';
+        chatMode === 'topic' || groupMsgType === 'thread' || isConfiguredTopicHub
+          ? 'topic_group'
+          : 'group';
+
+      // I-008-8: Topic Group / Hub Fail-Closed member guard
+      if (
+        (channelKind === 'topic_group' || isConfiguredTopicHub) &&
+        options.ownerOpenId !== undefined &&
+        options.ownerOpenId.length > 0
+      ) {
+        const membersRes = await fetchPaginatedChatHumanMembers(parsed.externalId, token, signal);
+        if (!membersRes.ok) {
+          return {
+            channelId: parsed.canonical,
+            channelKind,
+            hasExternalOrg: externalOpt,
+            memberCount: userCount,
+            ownerOnly: false,
+            isOwnerBotDm: false,
+            checkedWithTokenKind: 'bot',
+            observedAt: now,
+            ttlMs: audienceTtlMs,
+          };
+        }
+
+        const ownerOnly =
+          !externalOpt &&
+          !membersRes.hasUnauthorizedBot &&
+          membersRes.humanMemberIds.size === 1 &&
+          membersRes.humanMemberIds.has(options.ownerOpenId);
+
+        return {
+          channelId: parsed.canonical,
+          channelKind,
+          hasExternalOrg: externalOpt,
+          memberCount: membersRes.humanMemberIds.size,
+          ownerOnly,
+          isOwnerBotDm: false,
+          checkedWithTokenKind: 'bot',
+          observedAt: now,
+          ttlMs: audienceTtlMs,
+        };
+      }
 
       return {
         channelId: parsed.canonical,
@@ -1023,14 +2181,44 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): ChannelPlu
     },
 
     async startInbound(sink: ChannelInboundSink, signal: AbortSignal): Promise<void> {
-      if (selfBotOpenId === undefined) {
-        await this.probe(signal);
+      // CRITICAL I-008-5: `user_poll_shadow` NEVER starts pbbp2 WS (zero WS attempts, never steals events from live v1)!
+      if (inboundMode === 'user_poll_shadow') {
+        if (options.userTransport !== undefined) {
+          startUserPoller(sink, signal);
+        }
+        return;
       }
+
+      if (selfBotOpenId === undefined) {
+        await plugin.probe(signal);
+      }
+
       await transport.start(sink, signal);
+      wsStarted = true;
+
+      if (inboundMode === 'dual' && options.userTransport !== undefined) {
+        startUserPoller(sink, signal);
+      }
     },
 
     async stopInbound(): Promise<void> {
-      await transport.stop();
+      if (pollerAbort !== null) {
+        pollerAbort.abort();
+        pollerAbort = null;
+      }
+      if (pollerLoop !== null) {
+        await pollerLoop.catch(() => undefined);
+        pollerLoop = null;
+      }
+      if (wsStarted) {
+        wsStarted = false;
+        await transport.stop();
+      }
+      if (activeMediaDownloads.size > 0) {
+        await Promise.allSettled([...activeMediaDownloads]);
+      }
     },
   };
+
+  return plugin;
 }
