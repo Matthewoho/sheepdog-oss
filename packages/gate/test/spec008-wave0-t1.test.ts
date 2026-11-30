@@ -588,4 +588,233 @@ describe('Spec 008 Wave 0 Gate Invariants (I-008-1, I-008-2, I-008-9 / W0-L1 & W
     ).toBe(true);
     expect(directAskRow?.actionButtons?.map((b) => b.optionId)).toEqual(['A', 'B']);
   });
+
+  it('Audit P1-4, P2-1 & Goal 2: resolves item platform from live signals, guards user identity in say.submit & action.execute, and localizes zh-CN cards', async () => {
+    const dataDir = makeTempDir('sd2-audit-p14-p21-zh-');
+    const now = 1_765_200_000_000;
+    const profile = makeMultiPlatformProfile();
+
+    const daemon = await startGatedDaemon({
+      dataDir,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      clock: () => now,
+      gate: {
+        profile,
+        profileStateDir: dataDir,
+        locale: 'zh-CN',
+        approvalChannelIds: ['web:control', 'lark:oc_test_owner_dm_zh', 'slack:D0SLACKOWNERZH'],
+      },
+    });
+    daemons.push(daemon);
+
+    const adminClient = new SheepdogClient({ dataDir, token: addToken(dataDir, 'system:admin').token });
+    const chClient = new SheepdogClient({ dataDir, token: addToken(dataDir, 'system:channel').token });
+    const workerClient = new SheepdogClient({ dataDir, token: addToken(dataDir, 'party:worker').token });
+
+    const plan = compileProfileSyncCommands(initialState(), profile, 0);
+    expect(plan.ok).toBe(true);
+    if (plan.ok) {
+      for (const cmd of plan.commands) {
+        await adminClient.submit({ id: cmd.id, type: cmd.type, actor: 'system', payload: cmd.payload });
+      }
+    }
+
+    // Seed Slack DM FIRST (so primary default would be Slack), and Lark DM SECOND
+    await chClient.audienceUpsert({
+      channelId: 'slack:D0SLACKOWNERZH',
+      channelKind: 'dm',
+      hasExternalOrg: false,
+      memberCount: 2,
+      ownerOnly: true,
+      isOwnerBotDm: true,
+      checkedWithTokenKind: 'bot',
+      observedAt: now,
+      ttlMs: 3_600_000,
+    });
+    await chClient.audienceUpsert({
+      channelId: 'lark:oc_test_owner_dm_zh',
+      channelKind: 'dm',
+      hasExternalOrg: false,
+      memberCount: 2,
+      ownerOnly: true,
+      isOwnerBotDm: true,
+      checkedWithTokenKind: 'bot',
+      observedAt: now + 50,
+      ttlMs: 3_600_000,
+    });
+    await chClient.audienceUpsert({
+      channelId: 'lark:oc_test_ext_grp_zh',
+      channelKind: 'group',
+      hasExternalOrg: true,
+      memberCount: 5,
+      ownerOnly: false,
+      isOwnerBotDm: false,
+      checkedWithTokenKind: 'bot',
+      observedAt: now + 100,
+      ttlMs: 3_600_000,
+    });
+
+    // Bind session + open item with OPAQUE itemId (does NOT contain ':lark:'!), then attach a real Lark signal!
+    const larkSigText = 'Can you check the staging API logs?';
+    await chClient.signalIngest(
+      {
+        id: 'ing-opaque-lark-sig',
+        type: 'signal.record',
+        actor: 'system',
+        payload: {
+          skeleton: {
+            signalId: 'sig:opaque-lark-1',
+            source: 'lark',
+            sourceId: 'lark:oc_test_ext_grp_zh:om_test_opaque_1',
+            channel: { id: 'lark:oc_test_ext_grp_zh', kind: 'group' },
+            sender: { ref: 'ou_test_peer_0001', kind: 'human' },
+            sentAt: now + 120,
+            refs: { mentions: [] },
+            contentType: 'text',
+            bodyHash: sha256(larkSigText),
+            bodyBytes: Buffer.byteLength(larkSigText),
+          },
+        },
+      },
+      larkSigText,
+    );
+
+    const { sessionId, deliveryId, itemId } = await setupActiveWorkerDelivery(
+      adminClient,
+      workerClient,
+      'opaque-plat',
+    );
+    await adminClient.submit({
+      id: 'attach-opaque-lark-sig',
+      type: 'item.attachSignal',
+      actor: 'system',
+      payload: { itemId, signal: 'sig:opaque-lark-1' },
+    });
+
+    // 1. P1-4: Owner-directed ask with omitted channelId MUST follow live signal platform (Lark!), NOT default Slack!
+    const larkRoutedAsk = await workerClient.saySubmit({
+      requestId: 'req-p14-opaque-ask',
+      sessionId,
+      deliveryId,
+      kind: 'ask',
+      summary: '请确认日志清理方案',
+      body: '已定位异常请求，是否现在重启服务？\nA. 同意重启\nB. 暂不重启',
+      audience: { channelKind: 'internal' },
+      startCard: true,
+      options: [
+        { id: 'A', label: 'A. 同意重启' },
+        { id: 'B', label: 'B. 暂不重启' },
+      ],
+    });
+    expect(larkRoutedAsk.status).toBe('queued');
+    const outboxAfterAsk = await chClient.outboxInspect({ limit: 50 });
+    const askRow = outboxAfterAsk.entries.find((e) => e.outboxId === larkRoutedAsk.outboxId);
+    expect(askRow?.channelId).toBe('lark:oc_test_owner_dm_zh');
+    // Goal 2 zh-CN: stop button on startCard localized to '停止'
+    expect(askRow?.actionButtons?.some((b) => b.actionKind === 'stop' && b.label === '停止')).toBe(true);
+
+    // 2. P2-1 (part A): say.submit(kind='reply', identity='user') with omitted channelId MUST be denied up front
+    const userNoChannel = await workerClient.saySubmit({
+      requestId: 'req-p21-no-ch',
+      sessionId,
+      deliveryId,
+      kind: 'reply',
+      identity: 'user',
+      body: 'Trying user identity without channelId',
+      audience: { channelKind: 'dm' },
+    });
+    expect(userNoChannel.status).toBe('denied');
+    expect(userNoChannel.reason).toBe('user_identity_requires_channel_id');
+
+    // 3. Goal 2 zh-CN approval card + P2-1 (part B) dynamic ownerOnly re-check in action.execute
+    // Submit reply with identity='user' to external group -> triggers pending_approval card in zh-CN
+    const extReply = await workerClient.saySubmit({
+      requestId: 'req-p21-ext-user-reply',
+      sessionId,
+      deliveryId,
+      kind: 'reply',
+      identity: 'user',
+      body: 'We checked staging logs and will patch shortly.',
+      audience: { channelKind: 'group', channelId: 'lark:oc_test_ext_grp_zh' },
+    });
+    expect(extReply.status).toBe('pending_approval');
+
+    const outboxAfterExt = await chClient.outboxInspect({ limit: 100 });
+    const apprCard = outboxAfterExt.entries.find(
+      (e) => e.kind === 'approval_card' && e.channelId === 'lark:oc_test_owner_dm_zh',
+    );
+    expect(apprCard).toBeDefined();
+    const apprPayload: unknown = JSON.parse(apprCard!.payloadJson);
+    expect(Reflect.get(apprPayload as object, 'title')).toBe('待确认代回');
+    expect(String(Reflect.get(apprPayload as object, 'audienceLabel'))).toContain('群聊');
+    expect(String(Reflect.get(apprPayload as object, 'audienceLabel'))).toContain('含外部组织');
+    const approveBtn = apprCard?.actionButtons?.find((b) => b.actionKind === 'approve');
+    const denyBtn = apprCard?.actionButtons?.find((b) => b.actionKind === 'deny');
+    expect(approveBtn?.label).toBe('批准本次');
+    expect(denyBtn?.label).toBe('拒绝');
+
+    // Now flip lark:oc_test_ext_grp_zh into an ownerOnly Hub BEFORE owner approves!
+    await chClient.audienceUpsert({
+      channelId: 'lark:oc_test_ext_grp_zh',
+      channelKind: 'topic_group',
+      hasExternalOrg: false,
+      memberCount: 2,
+      ownerOnly: true,
+      isOwnerBotDm: false,
+      checkedWithTokenKind: 'bot',
+      observedAt: now + 500,
+      ttlMs: 3_600_000,
+    });
+
+    const blockedExec = await chClient.actionExecute({
+      tokenId: approveBtn!.tokenId!,
+      senderSource: 'lark',
+      senderRef: 'ou_test_owner_0001',
+      externalChannelId: 'oc_test_owner_dm_zh',
+      externalMessageId: 'om_test_card_p21_1',
+    });
+    expect(blockedExec.outcome).toBe('approved_but_blocked');
+    expect(blockedExec.summary).toContain('主人已批准，但执行被拦截');
+
+    // 4. Goal 2 zh-CN: Approve a valid external bot-identity reply -> zh-CN resolution summary
+    await chClient.audienceUpsert({
+      channelId: 'lark:oc_test_ext_grp_ok',
+      channelKind: 'group',
+      hasExternalOrg: true,
+      memberCount: 4,
+      ownerOnly: false,
+      isOwnerBotDm: false,
+      checkedWithTokenKind: 'bot',
+      observedAt: now + 600,
+      ttlMs: 3_600_000,
+    });
+    const okExtReply = await workerClient.saySubmit({
+      requestId: 'req-zh-ok-ext',
+      sessionId,
+      deliveryId,
+      kind: 'reply',
+      body: 'Staging check completed cleanly.',
+      audience: { channelKind: 'group', channelId: 'lark:oc_test_ext_grp_ok' },
+    });
+    expect(okExtReply.status).toBe('pending_approval');
+    const outboxAfterOkExt = await chClient.outboxInspect({ limit: 100 });
+    const okApprCard = outboxAfterOkExt.entries.find(
+      (e) =>
+        e.kind === 'approval_card' &&
+        e.channelId === 'lark:oc_test_owner_dm_zh' &&
+        e.outboxId !== apprCard!.outboxId,
+    );
+    const okApproveBtn = okApprCard?.actionButtons?.find((b) => b.actionKind === 'approve');
+    expect(okApproveBtn?.tokenId).toBeDefined();
+    const okExec = await chClient.actionExecute({
+      tokenId: okApproveBtn!.tokenId!,
+      senderSource: 'lark',
+      senderRef: 'ou_test_owner_0001',
+      externalChannelId: 'oc_test_owner_dm_zh',
+      externalMessageId: 'om_test_card_zh_ok',
+    });
+    expect(okExec.outcome).toBe('approved');
+    expect(okExec.summary).toBe('主人已批准，正在投递');
+  });
 });

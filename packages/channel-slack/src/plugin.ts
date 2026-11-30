@@ -1,5 +1,6 @@
 import {
   ChannelDeliveryError,
+  getSheepdogMessages,
   parseCanonicalChannelId,
   type ChannelAudienceFact,
   type ChannelCapabilities,
@@ -12,6 +13,7 @@ import {
   type ChannelSendResult,
   type ChannelSignalAttachment,
   type OutboundMessage,
+  type SheepdogLocale,
 } from '@sheepdog/channel';
 import { SecretRedactor } from '@sheepdog/channel/runtime';
 import { buildSlackBlocks, buildSlackCardUpdateBlocks } from './blocks.js';
@@ -52,6 +54,7 @@ export interface SlackChannelOptions {
   /** Test-only host allowlist for media download fixtures (empty in production -> strictly `*.slack.com`). */
   readonly allowedMediaHosts?: readonly string[];
   readonly apiBaseUrl?: string;
+  readonly locale?: SheepdogLocale;
   readonly redactor?: SecretRedactor;
   /** Bound internal Slack user IDs so DMs with known internal parties are not flagged external. */
   readonly internalUserIds?: readonly string[];
@@ -433,7 +436,9 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
       const peerUserId = getStr(chObj, 'user');
       if (peerUserId === undefined || peerUserId.length === 0) return undefined;
       const uInfo = await resolveUserInfo(peerUserId, signal);
-      const label = `私聊 · ${uInfo !== null ? uInfo.displayName : peerUserId}`;
+      const label = getSheepdogMessages(options.locale).dmWithPeer(
+        uInfo !== null ? uInfo.displayName : peerUserId,
+      );
       dmPeerLabelCache.set(dmId, { label, expiresAt: now + userInfoCacheTtlMs });
       return label;
     } catch {
@@ -1005,7 +1010,12 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
           : undefined;
       const blockPayload = buildSlackBlocks(
         message,
-        targetChannelLabel !== undefined ? { targetChannelLabel } : undefined,
+        targetChannelLabel !== undefined || options.locale !== undefined
+          ? {
+              ...(targetChannelLabel !== undefined ? { targetChannelLabel } : {}),
+              ...(options.locale !== undefined ? { locale: options.locale } : {}),
+            }
+          : undefined,
       );
       trackOutboundId(message.outboxId);
       const threadTs = message.threadExternalId ?? message.replyToExternalId;
@@ -1074,7 +1084,10 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
       update: ChannelCardUpdate,
       signal?: AbortSignal,
     ): Promise<void> {
-      const rendered = buildSlackCardUpdateBlocks(update);
+      const rendered = buildSlackCardUpdateBlocks(
+        update,
+        options.locale !== undefined ? { locale: options.locale } : undefined,
+      );
       const res = await callSlackApi(
         'chat.update',
         {

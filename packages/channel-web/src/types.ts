@@ -1,4 +1,4 @@
-import type { ChannelActionButton } from '@sheepdog/channel';
+import type { ChannelActionButton, SheepdogLocale } from '@sheepdog/channel';
 
 export interface WebOutboxItemView {
   readonly outboxId: string;
@@ -106,6 +106,7 @@ export interface WebOpsSummaryView {
 
 export interface WebWorkbenchState {
   readonly seq: number;
+  readonly locale?: SheepdogLocale;
   readonly shadowMode: boolean;
   readonly ownerPartyId: string;
   readonly daemonHealthy: boolean;

@@ -81,12 +81,23 @@ export interface PartyPoolConfig {
   readonly reminder?: string;
 }
 
+export type OrchestratorLocale = 'en' | 'zh-CN';
+
+function normalizeOrchestratorLocale(raw?: string | null): OrchestratorLocale {
+  if (typeof raw !== 'string') return 'en';
+  const norm = raw.trim().toLowerCase().replace(/_/g, '-');
+  return norm === 'zh' || norm === 'zh-cn' || norm === 'zh-hans' || norm.startsWith('zh-hans-')
+    ? 'zh-CN'
+    : 'en';
+}
+
 export interface SheepdogOrchestratorOptions {
   readonly dataDir: string;
   readonly client: SheepdogClient;
   readonly profile: CompiledProfile;
   readonly hosts: ReadonlyMap<HostKind, HostPlugin>;
   readonly defaultHostKind?: HostKind;
+  readonly locale?: OrchestratorLocale;
   readonly loopsDir?: string;
   readonly lambDir?: string;
   readonly ownerBotDmChannelId?: string | null;
@@ -214,6 +225,7 @@ export class SheepdogOrchestrator {
   private readonly client: SheepdogClient;
   private readonly hosts: ReadonlyMap<HostKind, HostPlugin>;
   private readonly defaultHostKind: HostKind;
+  private readonly locale: OrchestratorLocale;
   private readonly partyConfigs: ReadonlyMap<PartyId, PartyPoolConfig>;
   private readonly maxNewSessionsPerDay: number;
   private readonly quietHours: QuietHoursConfig;
@@ -250,6 +262,10 @@ export class SheepdogOrchestrator {
 
   private readonly activeDispatchSessions = new Set<string>();
   private readonly startCardRootIds = new Set<string>();
+  private readonly ackReactionMetaBySignal = new Map<
+    string,
+    { readonly reactionId?: string; readonly identityMode?: 'bot' | 'user' }
+  >();
   private readonly activeLambPgids = new Map<string, number>();
 
   private abortController: AbortController | null = null;
@@ -269,6 +285,7 @@ export class SheepdogOrchestrator {
     this.defaultHostKind =
       options.defaultHostKind ??
       (options.hosts.keys().next().value ?? 'antigravity-desktop');
+    this.locale = normalizeOrchestratorLocale(options.locale);
     this.partyConfigs = options.partyConfigs ?? new Map();
     this.maxNewSessionsPerDay = options.maxNewSessionsPerDay ?? 10;
     this.quietHours = options.quietHours ?? DEFAULT_QUIET_HOURS;
@@ -335,10 +352,15 @@ export class SheepdogOrchestrator {
         hooks: {
           buildSnapshot: async (_loopId, inputs) => this.buildLoopProbeSnapshot(inputs),
           onHashDrift: async (manifest, reason) => {
+            const isZh = this.locale === 'zh-CN';
             await this.emitOwnerAlert(
               `loop-hash:${manifest.id}:${manifest.dirSha256.slice(0, 12)}`,
-              `Loop Paused (${manifest.id})`,
-              `Loop '${manifest.id}' paused (${reason}). Verify changes and run: sd2 loop approve ${manifest.id}`,
+              isZh
+                ? `定时任务已暂停（${manifest.id}）`
+                : `Loop Paused (${manifest.id})`,
+              isZh
+                ? `定时任务「${manifest.id}」已暂停（${reason}）。核对变更后请运行：sd2 loop approve ${manifest.id}`
+                : `Loop '${manifest.id}' paused (${reason}). Verify changes and run: sd2 loop approve ${manifest.id}`,
               { channelId: this.resolveNoticeTargetChannel(true, undefined, manifest.id) },
             );
           },
@@ -478,9 +500,10 @@ export class SheepdogOrchestrator {
       .filter((it) => it.status === 'open' && !excluded.has(it.id))
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
       .slice(0, 20);
+    const isZh = this.locale === 'zh-CN';
     const lines =
       openItems.length === 0
-        ? ['当前无活跃聚合台事项。']
+        ? [isZh ? '当前无活跃聚合台事项。' : 'No active Hub items.']
         : openItems.map(
             (it, idx) =>
               `T-${String(idx + 1)} [${it.id}] ${it.title} (${it.responsible}${it.stop !== undefined ? ' STOPPED' : ''})`,
@@ -492,7 +515,7 @@ export class SheepdogOrchestrator {
         channelId: hubCh,
         upsertKey: 'hub:pinned_index',
         pinInChannel: true,
-        title: 'Sheepdog Hub 聚合台索引',
+        title: isZh ? 'Sheepdog Hub 聚合台索引' : 'Sheepdog Hub Index',
         body: lines.join('\n'),
         cardTone: 'blue',
       });
@@ -542,7 +565,10 @@ export class SheepdogOrchestrator {
         channelId: hubCh,
         upsertKey: `hub:item:${item.id}`,
         title: `${tNum} [${item.id}] ${item.title.slice(0, 80)}`,
-        body: `负责席位: ${item.responsible} | 状态: ${item.status}${item.stop !== undefined ? ' (STOPPED)' : ''}\n${statusNote}`,
+        body:
+          this.locale === 'zh-CN'
+            ? `负责席位: ${item.responsible} | 状态: ${item.status}${item.stop !== undefined ? ' (已停止)' : ''}\n${statusNote}`
+            : `Seat: ${item.responsible} | Status: ${item.status}${item.stop !== undefined ? ' (STOPPED)' : ''}\n${statusNote}`,
         cardTone: item.stop !== undefined ? 'orange' : 'blue',
       });
     } catch {
@@ -611,47 +637,107 @@ export class SheepdogOrchestrator {
     return 'web:control';
   }
 
-  private async lookupStoredReactionId(
+  private resolveLarkAckIdentityMode(skeleton: SignalSkeleton): 'bot' | 'user' {
+    if (skeleton.source !== 'lark') {
+      return 'bot';
+    }
+    const chId = skeleton.channel.id;
+    // I-008-2: Never use 'user' identity on owner Bot DM or verified ownerOnly Hub
+    if (this.isOwnerBotDmChannel(chId) || this.verifiedOwnerOnlyHubIds.has(chId)) {
+      return 'bot';
+    }
+    // I-008-9: Colleague p2p DM (`dmPeer !== 'self_bot'`) is always bot-absent -> use 'user'
+    if (skeleton.channel.kind === 'dm' && skeleton.channel.dmPeer !== 'self_bot') {
+      return 'user';
+    }
+    // Group/topic_group with @owner (`at_me`) or `@all` (`at_all`) -> use 'user' so bot-absent groups still receive Get ack
+    if (skeleton.channel.kind === 'group' || skeleton.channel.kind === 'topic_group') {
+      const ownerParty = this.profile.data.lexicon.parties.find(
+        (p) => p.id === this.profile.data.persona.ownerPartyId,
+      );
+      const ownerLarkRefs = new Set<string>(
+        (ownerParty?.senderRefs ?? [])
+          .filter((r) => r.source === 'lark')
+          .map((r) => r.ref),
+      );
+      const isAtMeOrAtAll = skeleton.refs.mentions.some(
+        (m) => m === 'all' || m === '@_all' || ownerLarkRefs.has(m),
+      );
+      if (isAtMeOrAtAll) {
+        return 'user';
+      }
+    }
+    return 'bot';
+  }
+
+  private persistAckReactionIdentityMode(signalId: SignalId, identityMode: 'bot' | 'user'): void {
+    const existing = this.ackReactionMetaBySignal.get(signalId);
+    this.ackReactionMetaBySignal.set(signalId, {
+      ...(existing?.reactionId !== undefined ? { reactionId: existing.reactionId } : {}),
+      identityMode,
+    });
+    this.store.setMeta(`ack_react_mode:${signalId}`, identityMode);
+  }
+
+  private async lookupStoredAckReaction(
     signalId: SignalId,
     rawSourceId: string | undefined,
     channelId: string | undefined,
-  ): Promise<string | undefined> {
+  ): Promise<{ readonly reactionId?: string; readonly identityMode?: 'bot' | 'user' }> {
+    const cached = this.ackReactionMetaBySignal.get(signalId);
+    const storedModeRaw = this.store.getMeta(`ack_react_mode:${signalId}`);
+    let identityMode: 'bot' | 'user' | undefined =
+      cached?.identityMode ??
+      (storedModeRaw === 'user' || storedModeRaw === 'bot' ? storedModeRaw : undefined);
+    let reactionId: string | undefined = cached?.reactionId;
+
     try {
       const inspect = await this.client.outboxInspect({ limit: 200 });
       const candidates = new Set<string>([`react:ack:${signalId}`, `react:eyes:${signalId}`]);
-      const match = inspect.entries.find(
-        (e) => candidates.has(e.outboxId) && e.externalMessageId !== null,
-      );
-      if (match === undefined || match.externalMessageId === null) {
-        return undefined;
+      const match = inspect.entries.find((e) => candidates.has(e.outboxId));
+      if (match !== undefined) {
+        if (match.reactionOpJson !== null && match.reactionOpJson !== undefined) {
+          try {
+            const parsedOp: unknown = JSON.parse(match.reactionOpJson);
+            if (parsedOp !== null && typeof parsedOp === 'object') {
+              const modeVal: unknown = Reflect.get(parsedOp, 'identityMode');
+              if (modeVal === 'user' || modeVal === 'bot') {
+                identityMode = modeVal;
+              }
+            }
+          } catch {
+            // ignore malformed reactionOpJson
+          }
+        }
+        if (match.externalMessageId !== null && match.externalMessageId.startsWith('reaction:')) {
+          const stripped = match.externalMessageId.slice('reaction:'.length).trim();
+          let targetMessageTs = rawSourceId ?? '';
+          if (channelId !== undefined && targetMessageTs.startsWith(`${channelId}:`)) {
+            targetMessageTs = targetMessageTs.slice(channelId.length + 1);
+          }
+          if (stripped.length > 0 && stripped !== targetMessageTs) {
+            reactionId = stripped;
+          }
+        }
       }
-      const extId = match.externalMessageId;
-      if (!extId.startsWith('reaction:')) {
-        return undefined;
-      }
-      const stripped = extId.slice('reaction:'.length).trim();
-      if (stripped.length === 0) return undefined;
-      let targetMessageTs = rawSourceId ?? '';
-      if (channelId !== undefined && targetMessageTs.startsWith(`${channelId}:`)) {
-        targetMessageTs = targetMessageTs.slice(channelId.length + 1);
-      }
-      if (stripped === targetMessageTs) {
-        return undefined;
-      }
-      return stripped;
     } catch {
-      return undefined;
+      // use cached/persisted fallback
     }
+
+    return {
+      ...(reactionId !== undefined ? { reactionId } : {}),
+      ...(identityMode !== undefined ? { identityMode } : {}),
+    };
   }
 
   private async removeAckReactionForSignal(sigId: SignalId, state: State): Promise<void> {
     const sig = getSignal(state, sigId);
     const reactSpec = getPlatformReactionSpec(sig?.source);
     if (sig === undefined || reactSpec === null) return;
-    const reactionId =
+    const stored =
       sig.source === 'lark'
-        ? await this.lookupStoredReactionId(sigId, sig.sourceId, sig.channel?.id)
-        : undefined;
+        ? await this.lookupStoredAckReaction(sigId, sig.sourceId, sig.channel?.id)
+        : {};
     try {
       await this.client.noticeSubmit({
         mode: 'reaction',
@@ -659,7 +745,8 @@ export class SheepdogOrchestrator {
         signalId: sigId,
         action: 'remove',
         emoji: reactSpec.ackEmoji,
-        ...(reactionId !== undefined ? { reactionId } : {}),
+        ...(stored.reactionId !== undefined ? { reactionId: stored.reactionId } : {}),
+        ...(stored.identityMode !== undefined ? { identityMode: stored.identityMode } : {}),
       });
     } catch {
       // Non-fatal if bot cannot modify reaction
@@ -856,12 +943,41 @@ export class SheepdogOrchestrator {
     const { state } = await this.fetchKernelState();
     this.sessionIndex = rebuildSessionIndexFromState(state);
 
-    // Load latest outbox start-cards to populate startCardRootIds (U-104)
+    // Load latest outbox start-cards (U-104) & ack reaction identity/ID metadata across restarts (I-008-9)
     try {
       const inspect = await this.client.outboxInspect({ limit: 200 });
       for (const entry of inspect.entries) {
         if (entry.startCard === true && entry.externalMessageId !== null) {
           this.startCardRootIds.add(entry.externalMessageId);
+        }
+        if (entry.outboxId.startsWith('react:ack:') && !entry.outboxId.startsWith('react:ack:rm:')) {
+          const sigId = entry.outboxId.slice('react:ack:'.length);
+          let identityMode: 'bot' | 'user' | undefined;
+          if (entry.reactionOpJson !== null && entry.reactionOpJson !== undefined) {
+            try {
+              const parsedOp: unknown = JSON.parse(entry.reactionOpJson);
+              if (parsedOp !== null && typeof parsedOp === 'object') {
+                const m: unknown = Reflect.get(parsedOp, 'identityMode');
+                if (m === 'bot' || m === 'user') identityMode = m;
+              }
+            } catch {
+              // ignore malformed json
+            }
+          }
+          const extId = entry.externalMessageId;
+          const reactionId =
+            extId !== null && extId.startsWith('reaction:')
+              ? extId.slice('reaction:'.length).trim() || undefined
+              : undefined;
+          if (sigId.length > 0 && (identityMode !== undefined || reactionId !== undefined)) {
+            this.ackReactionMetaBySignal.set(sigId, {
+              ...(reactionId !== undefined ? { reactionId } : {}),
+              ...(identityMode !== undefined ? { identityMode } : {}),
+            });
+            if (identityMode !== undefined) {
+              this.store.setMeta(`ack_react_mode:${sigId}`, identityMode);
+            }
+          }
         }
       }
     } catch {
@@ -1027,7 +1143,13 @@ export class SheepdogOrchestrator {
         const { state } = await this.fetchKernelState();
         const opened = getItem(state, ev.payload.itemId);
         if (opened !== undefined) {
-          await this.mirrorItemToVerifiedHub(opened, '新事项已立案并同步到聚合台。', state);
+          await this.mirrorItemToVerifiedHub(
+            opened,
+            this.locale === 'zh-CN'
+              ? '新事项已立案并同步到聚合台。'
+              : 'Item opened and synced to Hub.',
+            state,
+          );
         }
         await this.upsertHubPinnedIndex(
           state,
@@ -1057,7 +1179,9 @@ export class SheepdogOrchestrator {
         if (moved !== undefined) {
           await this.mirrorItemToVerifiedHub(
             moved,
-            `事项已从 ${ev.payload.from} 转交给 ${ev.payload.to}。`,
+            this.locale === 'zh-CN'
+              ? `事项已从 ${ev.payload.from} 转交给 ${ev.payload.to}。`
+              : `Item handed off from ${ev.payload.from} to ${ev.payload.to}.`,
             state,
           );
         }
@@ -1098,7 +1222,11 @@ export class SheepdogOrchestrator {
           }
         }
         if (this.verifiedOwnerOnlyHubIds.size > 0) {
-          await this.mirrorItemToVerifiedHub(closedItem, '事项已结案关闭。', state);
+          await this.mirrorItemToVerifiedHub(
+            closedItem,
+            this.locale === 'zh-CN' ? '事项已结案关闭。' : 'Item closed.',
+            state,
+          );
           await this.upsertHubPinnedIndex(
             state,
             extractSourcePlatformForItem(closedItem, state),
@@ -1450,6 +1578,10 @@ export class SheepdogOrchestrator {
       (plan.kind === 'opened' || plan.kind === 'coalesced' || plan.kind === 'held' || plan.kind === 'delivered')
     ) {
       const isOwnerReply = senderParty === ownerPartyId;
+      const reactionIdentityMode =
+        !isOwnerReply && skeleton.source === 'lark'
+          ? this.resolveLarkAckIdentityMode(skeleton)
+          : undefined;
       try {
         await this.client.noticeSubmit({
           mode: 'reaction',
@@ -1459,7 +1591,11 @@ export class SheepdogOrchestrator {
           signalId: skeleton.signalId,
           action: 'add',
           emoji: isOwnerReply ? inboundReactSpec.ownerDoneEmoji : inboundReactSpec.ackEmoji,
+          ...(reactionIdentityMode !== undefined ? { identityMode: reactionIdentityMode } : {}),
         });
+        if (!isOwnerReply && reactionIdentityMode !== undefined) {
+          this.persistAckReactionIdentityMode(skeleton.signalId, reactionIdentityMode);
+        }
       } catch {
         // Bot may not be in channel (documented U-046 partial degradation)
       }

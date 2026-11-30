@@ -217,5 +217,29 @@ describe('@sheepdog/channel-web security & workbench server', () => {
     });
     expect(msgRes.status).toBe(200);
     expect(messagesSent).toEqual(['hello from owner']);
+    expect(stJson.locale).toBe('en');
+  });
+
+  it('exposes configured locale (zh-CN) on /api/auth/redeem and /api/state', async () => {
+    const { backend } = createMockBackend();
+    const srv = await startWebServer({ port: 0, backend, locale: 'zh-CN' });
+    servers.push(srv);
+
+    const code = srv.bootstrapUrl.split('#code=')[1] ?? '';
+    const redeemRes = await fetch(`${srv.baseUrl}/api/auth/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+    expect(redeemRes.status).toBe(200);
+    const redeemed = (await redeemRes.json()) as { token: string; locale: string };
+    expect(redeemed.locale).toBe('zh-CN');
+
+    const stRes = await fetch(`${srv.baseUrl}/api/state`, {
+      headers: { Authorization: `Bearer ${redeemed.token}` },
+    });
+    expect(stRes.status).toBe(200);
+    const stJson = (await stRes.json()) as WebWorkbenchState;
+    expect(stJson.locale).toBe('zh-CN');
   });
 });

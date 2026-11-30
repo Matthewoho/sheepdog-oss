@@ -100,6 +100,7 @@ export interface ChannelCardUpdate {
   readonly resolvedAt?: number;
   readonly cardTone?: 'amber' | 'blue' | 'neutral';
   readonly resolved?: boolean;
+  readonly pinInChannel?: boolean;
   readonly actionButtons?: readonly ChannelActionButton[];
 }
 
@@ -257,6 +258,8 @@ export interface ChannelPlugin {
     ref: ChannelMessageRef,
     signal?: AbortSignal,
   ): Promise<void>;
+  /** Returns true when a pinned/upserted card is near platform PATCH expiry and should be sent fresh + re-pinned. */
+  shouldRenewPinnedMessage?(createdAtMs: number, nowMs?: number): boolean;
   resolveOwnerBotDm?(signal?: AbortSignal): Promise<ChannelAudienceFact | null>;
   fetchAudience?(
     channelId: string,

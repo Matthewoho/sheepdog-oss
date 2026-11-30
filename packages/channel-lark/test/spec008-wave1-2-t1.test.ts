@@ -83,7 +83,13 @@ interface MockBotServerState {
   reactionCreateRequests: Array<{ readonly path: string; readonly body: Record<string, unknown> }>;
   reactionDeletePaths: string[];
   wsEndpointHits: number;
+  totalHttpHits: number;
+  ownerDmChatMode: string;
+  ownerDmExternal: boolean;
+  ownerDmMembers: Array<{ readonly member_id: string; readonly member_type?: string }>;
   topicGroupMembers: Array<{ readonly member_id: string; readonly member_type?: string }>;
+  topicGroupBotCount: number | null;
+  messageChatLookup: Record<string, { readonly chat_id: string; readonly chat_type?: string }>;
   failMembersFetch: boolean;
   patchErrorCodeOnce: number | null;
   pinErrorCodeOnce: number | null;
@@ -110,7 +116,13 @@ async function startMockBotServer(): Promise<{
     reactionCreateRequests: [],
     reactionDeletePaths: [],
     wsEndpointHits: 0,
+    totalHttpHits: 0,
+    ownerDmChatMode: 'p2p',
+    ownerDmExternal: false,
+    ownerDmMembers: [{ member_id: 'ou_test_owner_0001', member_type: 'user' }],
     topicGroupMembers: [{ member_id: 'ou_test_owner_0001', member_type: 'user' }],
+    topicGroupBotCount: 1,
+    messageChatLookup: {},
     failMembersFetch: false,
     patchErrorCodeOnce: null,
     pinErrorCodeOnce: null,
@@ -151,6 +163,7 @@ async function startMockBotServer(): Promise<{
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
+      state.totalHttpHits += 1;
       const fullUrl = req.url ?? '';
       const urlPath = fullUrl.split('?')[0] ?? '';
       const body = await readJson(req);
@@ -249,6 +262,20 @@ async function startMockBotServer(): Promise<{
         reply(200, { code: 0, msg: 'ok' });
         return;
       }
+      if (urlPath.startsWith('/open-apis/im/v1/messages/') && req.method === 'GET') {
+        const mid = urlPath.slice('/open-apis/im/v1/messages/'.length);
+        const lookedUp = state.messageChatLookup[mid];
+        if (lookedUp !== undefined) {
+          reply(200, {
+            code: 0,
+            msg: 'ok',
+            data: { items: [{ message_id: mid, ...lookedUp }] },
+          });
+          return;
+        }
+        reply(200, { code: 230011, msg: 'message not found' });
+        return;
+      }
       if (
         urlPath.startsWith('/open-apis/im/v1/chats/') &&
         urlPath.endsWith('/members') &&
@@ -258,10 +285,13 @@ async function startMockBotServer(): Promise<{
           reply(500, { code: 500, msg: 'members_unavailable' });
           return;
         }
+        const chatId = urlPath.slice('/open-apis/im/v1/chats/'.length, -'/members'.length);
+        const items =
+          chatId === 'oc_test_owner_dm_01' ? state.ownerDmMembers : state.topicGroupMembers;
         reply(200, {
           code: 0,
           data: {
-            items: state.topicGroupMembers,
+            items,
             has_more: false,
             page_token: '',
           },
@@ -273,7 +303,12 @@ async function startMockBotServer(): Promise<{
         if (chatId === 'oc_test_owner_dm_01') {
           reply(200, {
             code: 0,
-            data: { chat_mode: 'p2p', external: false, owner_id: 'ou_test_owner_0001' },
+            data: {
+              chat_mode: state.ownerDmChatMode,
+              external: state.ownerDmExternal,
+              owner_id: 'ou_test_owner_0001',
+              ...(state.ownerDmChatMode !== 'p2p' ? { user_count: '5' } : {}),
+            },
           });
           return;
         }
@@ -285,6 +320,9 @@ async function startMockBotServer(): Promise<{
               group_message_type: 'thread',
               external: false,
               user_count: String(state.topicGroupMembers.length),
+              ...(state.topicGroupBotCount !== null
+                ? { bot_count: String(state.topicGroupBotCount) }
+                : {}),
             },
           });
           return;
@@ -727,7 +765,7 @@ if (args.includes('hang-test')) {
     const cliTransport = createLarkCliUserTransport({
       binary: fakeCliPath,
       timeoutMs: 250,
-      downloadTimeoutMs: 2000,
+      downloadTimeoutMs: 5000,
       retries: 1,
       redactor,
     });
@@ -1221,9 +1259,13 @@ if (args.includes('hang-test')) {
       apiBaseUrl: mock.baseUrl,
       ownerOpenId: 'ou_test_owner_0001',
       userTransport,
-      inboundMode: 'user_poll_shadow',
+      inboundMode: 'dual',
       pollIntervalMs: 30,
       reactionPollIntervalMs: 10,
+      eventTransport: {
+        start: () => Promise.resolve(),
+        stop: () => Promise.resolve(),
+      },
     });
 
     const events: ChannelInboundEvent[] = [];
@@ -1327,6 +1369,438 @@ if (args.includes('hang-test')) {
       ).resolves.toBeUndefined();
     } finally {
       await plugin.stopInbound!();
+      await mock.close();
+    }
+  });
+
+  it('Audit P0-1/P0-2/P0-3: verifies p2p + sole owner member for ownerBotDm, enforces zero-HTTP/zero-outbound in user_poll_shadow, and guards Topic Group on bot_count + bot events + hubMirrorsHalted', async () => {
+    const mock = await startMockBotServer();
+    try {
+      const revokedReasons: string[] = [];
+      const plugin = createLarkChannelPlugin({
+        appId: 'cli_test_app_0001',
+        appSecret: 'lark_fake_secret_0001',
+        apiBaseUrl: mock.baseUrl,
+        ownerOpenId: 'ou_test_owner_0001',
+        ownerBotDmChannelId: 'oc_test_owner_dm_01',
+        topicGroupChannelId: 'oc_test_topic_hub_01',
+        onHubOwnerOnlyRevoked: (_ch, reason) => revokedReasons.push(reason),
+      });
+
+      // P0-1a: Misconfigured ownerBotDmChannelId pointing at a group chat MUST fail closed (isOwnerBotDm: false)!
+      mock.state.ownerDmChatMode = 'group';
+      const misconfiguredGroupDm = await plugin.fetchAudience!('lark:oc_test_owner_dm_01');
+      expect(misconfiguredGroupDm).toMatchObject({
+        channelKind: 'group',
+        isOwnerBotDm: false,
+        ownerOnly: false,
+      });
+
+      // P0-1b: p2p DM with wrong human member MUST fail closed (isOwnerBotDm: false)!
+      mock.state.ownerDmChatMode = 'p2p';
+      mock.state.ownerDmMembers = [{ member_id: 'ou_test_stranger_99', member_type: 'user' }];
+      const wrongPeerDm = await plugin.fetchAudience!('lark:oc_test_owner_dm_01');
+      expect(wrongPeerDm).toMatchObject({
+        channelKind: 'dm',
+        isOwnerBotDm: false,
+        ownerOnly: false,
+      });
+
+      // P0-1c: Verified p2p DM with sole owner human member passes!
+      mock.state.ownerDmMembers = [{ member_id: 'ou_test_owner_0001', member_type: 'user' }];
+      const validOwnerDm = await plugin.fetchAudience!('lark:oc_test_owner_dm_01');
+      expect(validOwnerDm).toMatchObject({
+        channelKind: 'dm',
+        isOwnerBotDm: true,
+        ownerOnly: true,
+      });
+
+      // P0-3a: Topic Group with bot_count > 1 (unauthorized bot) MUST fail closed, set hubMirrorsHalted, & block send/updateMessage!
+      mock.state.topicGroupBotCount = 2;
+      const twoBots = await plugin.fetchAudience!('lark:oc_test_topic_hub_01');
+      expect(twoBots).toMatchObject({ channelKind: 'topic_group', ownerOnly: false });
+      expect(plugin.isHubMirroringHalted()).toBe(true);
+      expect(revokedReasons.length).toBeGreaterThanOrEqual(1);
+
+      await expect(
+        plugin.send({
+          outboxId: 'ob_hub_blocked_1',
+          kind: 'notice',
+          channelId: 'lark:oc_test_topic_hub_01',
+          externalChannelId: 'oc_test_topic_hub_01',
+          idempotencyKey: 'idem_hub_blocked_1',
+          body: 'Should be halted',
+        }),
+      ).rejects.toThrow(/hub_owner_only_revoked/);
+
+      await expect(
+        plugin.updateMessage!(
+          { externalChannelId: 'oc_test_topic_hub_01', externalMessageId: 'om_hub_card_1' },
+          { statusLabel: 'Updated', body: 'Should be halted' },
+        ),
+      ).rejects.toThrow(/hub_owner_only_revoked/);
+
+      // P0-3b: Missing bot_count also fails closed!
+      mock.state.topicGroupBotCount = null;
+      const missingBotCount = await plugin.fetchAudience!('lark:oc_test_topic_hub_01');
+      expect(missingBotCount?.ownerOnly).toBe(false);
+      expect(plugin.isHubMirroringHalted()).toBe(true);
+
+      // P0-3c: Once unauthorized bot leaves (bot_count=1), fetchAudience recovers & clears hubMirrorsHalted!
+      mock.state.topicGroupBotCount = 1;
+      const recovered = await plugin.fetchAudience!('lark:oc_test_topic_hub_01');
+      expect(recovered?.ownerOnly).toBe(true);
+      expect(plugin.isHubMirroringHalted()).toBe(false);
+
+      // P0-3d: Bot member add/delete events normalize to audience_changed!
+      for (const evtType of ['im.chat.member.bot.added_v1', 'im.chat.member.bot.deleted_v1']) {
+        const res = normalizeLarkEventPayload(
+          {
+            header: { event_type: evtType, create_time: '1750000100000' },
+            event: { chat_id: 'oc_test_topic_hub_01' },
+          },
+          'ou_test_self_bot_0001',
+        );
+        expect(res.event).toEqual({
+          type: 'audience_changed',
+          platform: 'lark',
+          channelId: 'lark:oc_test_topic_hub_01',
+          observedAt: 1750000100000,
+        });
+      }
+
+      // P0-2: user_poll_shadow makes ZERO HTTP calls in fetchAudience and hard-rejects all outbound methods!
+      const hitsBeforeShadow = mock.state.totalHttpHits;
+      const shadowPlugin = createLarkChannelPlugin({
+        appId: 'cli_test_app_0001',
+        appSecret: 'lark_fake_secret_0001',
+        apiBaseUrl: mock.baseUrl,
+        inboundMode: 'user_poll_shadow',
+      });
+      expect(await shadowPlugin.fetchAudience!('lark:oc_test_owner_dm_01')).toBeNull();
+      await expect(
+        shadowPlugin.send({
+          outboxId: 'ob_sh_1',
+          kind: 'reply',
+          channelId: 'lark:oc_test_group_01',
+          externalChannelId: 'oc_test_group_01',
+          idempotencyKey: 'idem_sh_1',
+          body: 'blocked',
+        }),
+      ).rejects.toThrow(/lark_user_poll_shadow_outbound_blocked/);
+      await expect(
+        shadowPlugin.updateMessage!(
+          { externalChannelId: 'oc_test_group_01', externalMessageId: 'om_sh_1' },
+          { statusLabel: 'Updated', body: 'blocked' },
+        ),
+      ).rejects.toThrow(/lark_user_poll_shadow_outbound_blocked/);
+      await expect(
+        shadowPlugin.pinMessage!({ externalChannelId: 'oc_test_group_01', externalMessageId: 'om_sh_1' }),
+      ).rejects.toThrow(/lark_user_poll_shadow_outbound_blocked/);
+      await expect(
+        shadowPlugin.addReaction!(
+          { externalChannelId: 'oc_test_group_01', externalMessageId: 'om_sh_1' },
+          'Get',
+        ),
+      ).rejects.toThrow(/lark_user_poll_shadow_outbound_blocked/);
+      await expect(
+        shadowPlugin.removeReaction!(
+          { externalChannelId: 'oc_test_group_01', externalMessageId: 'om_sh_1' },
+          'Get',
+          undefined,
+          'rid_1',
+        ),
+      ).rejects.toThrow(/lark_user_poll_shadow_outbound_blocked/);
+      expect(mock.state.totalHttpHits).toBe(hitsBeforeShadow);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it('Audit P1-1/P1-2/P1-3/P1-4/P1-5 & P2-2/P2-3: WS reaction chat resolution, persistent selfAckReactionIds, pinned PATCH expiry throw, tightened replySuffix, fromBotWs dmPeer order, approval_card metadata + i18n, and CLI hardening', async () => {
+    const mock = await startMockBotServer();
+    try {
+      // P1-1a: WS reaction without chat_id NEVER fabricates `lark:om_...` (returns null + unresolvedReactionMessageId)
+      const unresolved = normalizeLarkEventPayload(
+        {
+          header: { event_type: 'im.message.reaction.created_v1', create_time: '1750000200000' },
+          event: {
+            message_id: 'om_unknown_msg_001',
+            reaction_id: 'rid_ws_001',
+            reaction_type: { emoji_type: 'THUMBSUP' },
+            user_id: { open_id: 'ou_test_owner_0001' },
+          },
+        },
+        'ou_test_self_bot_0001',
+        1750000200000,
+        { fromBotWs: true },
+      );
+      expect(unresolved.event).toBeNull();
+      expect(unresolved.unresolvedReactionMessageId).toBe('om_unknown_msg_001');
+
+      // P1-1b: When resolveMessageMeta resolves chatId, reaction gets real `lark:oc_...` channelId!
+      const resolved = normalizeLarkEventPayload(
+        {
+          header: { event_type: 'im.message.reaction.created_v1', create_time: '1750000200000' },
+          event: {
+            message_id: 'om_known_msg_001',
+            reaction_id: 'rid_ws_002',
+            reaction_type: { emoji_type: 'THUMBSUP' },
+            user_id: { open_id: 'ou_test_owner_0001' },
+          },
+        },
+        'ou_test_self_bot_0001',
+        1750000200000,
+        {
+          fromBotWs: true,
+          resolveMessageMeta: (mid) =>
+            mid === 'om_known_msg_001'
+              ? { chatId: 'oc_test_group_resolved_01', channelKind: 'group' }
+              : undefined,
+        },
+      );
+      expect(resolved.event).toMatchObject({
+        type: 'reaction_added',
+        channelId: 'lark:oc_test_group_resolved_01',
+        channelKind: 'group',
+        targetMessageId: 'om_known_msg_001',
+      });
+
+      // P1-1c: Persistent selfAckReactionIds survives restart via getSelfAckReactionIds/setSelfAckReactionIds!
+      let persistedSelfAcks: readonly string[] = [];
+      const pluginBeforeRestart = createLarkChannelPlugin({
+        appId: 'cli_test_app_0001',
+        appSecret: 'lark_fake_secret_0001',
+        apiBaseUrl: mock.baseUrl,
+        ownerOpenId: 'ou_test_owner_0001',
+        ownerBotDmChannelId: 'oc_test_owner_dm_01',
+        topicGroupChannelId: 'oc_test_topic_hub_01',
+        getSelfAckReactionIds: () => persistedSelfAcks,
+        setSelfAckReactionIds: (ids) => {
+          persistedSelfAcks = ids;
+        },
+      });
+      const addedBotRid = await pluginBeforeRestart.addReaction!(
+        { externalChannelId: 'oc_test_group_01', externalMessageId: 'om_persist_001' },
+        'Get',
+      );
+      expect(typeof addedBotRid === 'string' && addedBotRid.length > 0).toBe(true);
+      expect(persistedSelfAcks).toContain(addedBotRid);
+
+      // P2-2: Reject identityMode='user' reactions on ownerBotDm & topicGroup!
+      await expect(
+        pluginBeforeRestart.addReaction!(
+          { externalChannelId: 'oc_test_owner_dm_01', externalMessageId: 'om_persist_002' },
+          'Get',
+          undefined,
+          { identityMode: 'user' },
+        ),
+      ).rejects.toThrow(/lark_user_identity_forbidden_channel/);
+      await expect(
+        pluginBeforeRestart.removeReaction!(
+          { externalChannelId: 'oc_test_topic_hub_01', externalMessageId: 'om_persist_003' },
+          'Get',
+          undefined,
+          'rid_1',
+          { identityMode: 'user' },
+        ),
+      ).rejects.toThrow(/lark_user_identity_forbidden_channel/);
+
+      // P1-2: Pinned card PATCH expiry (230099) throws `lark_pinned_card_patch_expired` instead of reply fallback!
+      mock.state.patchErrorCodeOnce = 230099;
+      const sendCountBeforePinnedPatch = mock.state.sendRequests.length;
+      await expect(
+        pluginBeforeRestart.updateMessage!(
+          { externalChannelId: 'oc_test_topic_hub_01', externalMessageId: 'om_pinned_old_14d' },
+          { statusLabel: 'Index', body: 'Updated items', pinInChannel: true },
+        ),
+      ).rejects.toThrow(/lark_pinned_card_patch_expired/);
+      expect(mock.state.sendRequests.length).toBe(sendCountBeforePinnedPatch);
+
+      // P1-3: Colleague quoting `[🐕Sheepdog Reply]` is NEVER dropped; owner mid-text quote isn't dropped; owner suffix/interactive IS dropped!
+      const colleagueQuote = normalizeLarkEventPayload(
+        {
+          header: { event_type: 'im.message.receive_v1', create_time: '1750000300000' },
+          event: {
+            sender: { sender_id: { open_id: 'ou_test_colleague_77' }, sender_type: 'user' },
+            message: {
+              message_id: 'om_col_quote_01',
+              chat_id: 'oc_test_group_01',
+              chat_type: 'group',
+              message_type: 'text',
+              content: JSON.stringify({
+                text: `Why did your bot say ${LARK_DEFAULT_REPLY_SUFFIX} earlier?`,
+              }),
+            },
+          },
+        },
+        'ou_test_self_bot_0001',
+        1750000300000,
+        { ownerOpenId: 'ou_test_owner_0001', fromBotWs: true },
+      );
+      expect(colleagueQuote.event?.type).toBe('message_upsert');
+      if (colleagueQuote.event?.type === 'message_upsert') {
+        expect(colleagueQuote.event.isSelfBot).toBe(false);
+      }
+
+      const ownerMidQuote = normalizeLarkEventPayload(
+        {
+          header: { event_type: 'im.message.receive_v1', create_time: '1750000301000' },
+          event: {
+            sender: { sender_id: { open_id: 'ou_test_owner_0001' }, sender_type: 'user' },
+            message: {
+              message_id: 'om_owner_mid_01',
+              chat_id: 'oc_test_group_01',
+              chat_type: 'group',
+              message_type: 'text',
+              content: JSON.stringify({
+                text: `Please change ${LARK_DEFAULT_REPLY_SUFFIX} wording later`,
+              }),
+            },
+          },
+        },
+        'ou_test_self_bot_0001',
+        1750000301000,
+        { ownerOpenId: 'ou_test_owner_0001', fromBotWs: true },
+      );
+      if (ownerMidQuote.event?.type === 'message_upsert') {
+        expect(ownerMidQuote.event.isSelfBot).toBe(false);
+      }
+
+      const ownerEndSuffix = normalizeLarkEventPayload(
+        {
+          header: { event_type: 'im.message.receive_v1', create_time: '1750000302000' },
+          event: {
+            sender: { sender_id: { open_id: 'ou_test_owner_0001' }, sender_type: 'user' },
+            message: {
+              message_id: 'om_owner_end_01',
+              chat_id: 'oc_test_group_01',
+              chat_type: 'group',
+              message_type: 'text',
+              content: JSON.stringify({
+                text: `Auto reply body\n${LARK_DEFAULT_REPLY_SUFFIX}  `,
+              }),
+            },
+          },
+        },
+        'ou_test_self_bot_0001',
+        1750000302000,
+        { ownerOpenId: 'ou_test_owner_0001', fromBotWs: true },
+      );
+      if (ownerEndSuffix.event?.type === 'message_upsert') {
+        expect(ownerEndSuffix.event.isSelfBot).toBe(true);
+      }
+
+      // P1-4: Colleague-to-bot p2p DM over Bot WS (`fromBotWs: true`) MUST get `dmPeer: 'self_bot'` even when ownerBotDmChannelId differs!
+      const colleagueToBotDm = normalizeLarkEventPayload(
+        {
+          header: { event_type: 'im.message.receive_v1', create_time: '1750000400000' },
+          event: {
+            sender: { sender_id: { open_id: 'ou_test_colleague_88' }, sender_type: 'user' },
+            message: {
+              message_id: 'om_col_bot_dm_01',
+              chat_id: 'oc_test_col_bot_dm_88',
+              chat_type: 'p2p',
+              message_type: 'text',
+              content: JSON.stringify({ text: 'Hi bot' }),
+            },
+          },
+        },
+        'ou_test_self_bot_0001',
+        1750000400000,
+        { ownerBotDmChannelId: 'oc_test_owner_dm_01', fromBotWs: true },
+      );
+      expect(colleagueToBotDm.event).toMatchObject({
+        type: 'message_upsert',
+        channelKind: 'dm',
+        dmPeer: 'self_bot',
+      });
+
+      // P1-5 & Goal 2 i18n: Lark approval_card renders clean localized metadata header in both 'en' and 'zh-CN'!
+      const apprMsg = {
+        outboxId: 'ob_lark_appr_meta_1',
+        kind: 'approval_card' as const,
+        channelId: 'lark:oc_test_owner_dm_01',
+        externalChannelId: 'oc_test_owner_dm_01',
+        idempotencyKey: 'idem_lark_appr_meta_1',
+        title: 'Approval needed: Reply',
+        partyId: 'triage',
+        targetChannelId: 'lark:oc_test_col_dm_01',
+        audienceLabel: 'DM · 2 members',
+        body: 'Draft reply text\n---more---\nExtra context',
+      };
+      const enCard = buildLarkCardV2(apprMsg, { locale: 'en' });
+      const enJson = JSON.stringify(enCard);
+      expect(enJson).toContain('From **triage**');
+      expect(enJson).toContain('To `lark:oc_test_col_dm_01`');
+      expect(enJson).toContain('DM · 2 members');
+      expect(enJson).toContain('More details');
+
+      const zhCard = buildLarkCardV2(
+        { ...apprMsg, title: '待确认代回', audienceLabel: '私聊 · 2 人' },
+        { locale: 'zh-CN' },
+      );
+      const zhJson = JSON.stringify(zhCard);
+      expect(zhJson).toContain('来自 **triage**');
+      expect(zhJson).toContain('发往 `lark:oc_test_col_dm_01`');
+      expect(zhJson).toContain('私聊 · 2 人');
+      expect(zhJson).toContain('展开更多详情');
+
+      const zhResolved = buildLarkCardV2Resolved(
+        { statusLabel: '主人已批准', body: '已投递', targetChannelId: 'lark:oc_test_col_dm_01' },
+        { locale: 'zh-CN' },
+      );
+      expect(JSON.stringify(zhResolved)).toContain('发往: `lark:oc_test_col_dm_01`');
+
+      // P2-3a: AT_TAG_RE supports hyphenated IDs
+      const hyphenMention = parseLarkMessageContent(
+        'text',
+        JSON.stringify({ text: 'Ping <at id="ou_hyphen-user_01">User</at>' }),
+      );
+      expect(hyphenMention.mentions).toContain('ou_hyphen-user_01');
+
+      // P2-3b: user-transport rejects malicious `-` page_token and scrubs SLACK_*/TELEGRAM_* from spawned child env!
+      const cliDir = makeTmp('sd2-lark-cli-hardening-');
+      const envLeakPath = join(cliDir, 'seen-env.json');
+      const fakeBin = join(cliDir, 'fake-lark-cli.mjs');
+      writeFileSync(
+        fakeBin,
+        `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+writeFileSync(${JSON.stringify(envLeakPath)}, JSON.stringify({
+  args,
+  hasSlack: 'SLACK_BOT_TOKEN' in process.env,
+  hasTg: 'TELEGRAM_BOT_TOKEN' in process.env,
+}));
+if (args.includes('+messages-search')) {
+  process.stdout.write(JSON.stringify({ ok: true, data: { messages: [], has_more: true, page_token: '--evil-flag' } }));
+} else {
+  process.stdout.write(JSON.stringify({ ok: true, data: {} }));
+}
+`,
+        { encoding: 'utf8', mode: 0o700 },
+      );
+      chmodSync(fakeBin, 0o700);
+      const cliTr = createLarkCliUserTransport({
+        binary: fakeBin,
+        retries: 1,
+        env: {
+          PATH: process.env.PATH,
+          SLACK_BOT_TOKEN: 'xoxb-must-be-scrubbed',
+          TELEGRAM_BOT_TOKEN: '123456:must-be-scrubbed',
+        },
+      });
+      await expect(cliTr.searchMessagesSince('2026-11-30T00:00:00Z', undefined, 2)).rejects.toThrow(
+        /Invalid Lark pagination page_token/,
+      );
+      const seenEnv = JSON.parse(readFileSync(envLeakPath, 'utf8')) as {
+        hasSlack: boolean;
+        hasTg: boolean;
+      };
+      expect(seenEnv.hasSlack).toBe(false);
+      expect(seenEnv.hasTg).toBe(false);
+    } finally {
       await mock.close();
     }
   });

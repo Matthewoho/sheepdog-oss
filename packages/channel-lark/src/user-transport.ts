@@ -529,6 +529,35 @@ function assertSafeCliTimestamp(ts: string, label: string, redactor: SecretRedac
   }
 }
 
+function assertSafePageToken(token: string, redactor: SecretRedactor): void {
+  if (token.startsWith('-') || /[\r\n\0]/.test(token)) {
+    throw new Error(redactor.redact('Invalid Lark pagination page_token'));
+  }
+}
+
+const SCRUBBED_LARK_CLI_ENV_PREFIXES: readonly string[] = [
+  'SLACK_',
+  'TELEGRAM_',
+  'SHEEPDOG2_SLACK_',
+  'SHEEPDOG2_TELEGRAM_',
+];
+
+function buildScrubbedLarkCliEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const key of Object.keys(sourceEnv)) {
+    const val = sourceEnv[key];
+    if (val === undefined) continue;
+    const upper = key.toUpperCase();
+    if (SCRUBBED_LARK_CLI_ENV_PREFIXES.some((pfx) => upper.startsWith(pfx))) {
+      continue;
+    }
+    clean[key] = val;
+  }
+  return clean;
+}
+
 function delayMs(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -569,7 +598,7 @@ export function createLarkCliUserTransport(
       try {
         spawned = spawnInProcessGroup(binary, argv, {
           ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
-          ...(options.env !== undefined ? { env: options.env } : {}),
+          env: buildScrubbedLarkCliEnv(options.env ?? process.env),
           stdio: ['ignore', 'pipe', 'pipe'],
         });
       } catch (err) {
@@ -720,13 +749,16 @@ export function createLarkCliUserTransport(
     const ids = new Set<string>();
     let pageToken = '';
     for (let page = 0; page < defaultMaxPages; page += 1) {
+      if (pageToken.length > 0) {
+        assertSafePageToken(pageToken, redactor);
+      }
       const args = [
         'im',
         '+chat-list',
         '--page-size',
         '100',
         ...extraArgs,
-        ...(pageToken.length > 0 ? ['--page-token', pageToken] : []),
+        ...(pageToken.length > 0 ? [`--page-token=${pageToken}`] : []),
       ];
       const envelope = await runCliJson(args, { identity });
       const dataObj = getRec(envelope, 'data') ?? envelope;
@@ -777,6 +809,9 @@ export function createLarkCliUserTransport(
       let hasMore = false;
 
       for (let page = 0; page < limit; page += 1) {
+        if (pageToken.length > 0) {
+          assertSafePageToken(pageToken, redactor);
+        }
         const args = [
           'im',
           '+messages-search',
@@ -788,7 +823,7 @@ export function createLarkCliUserTransport(
           '--format',
           'json',
           '--no-reactions',
-          ...(pageToken.length > 0 ? ['--page-token', pageToken] : []),
+          ...(pageToken.length > 0 ? [`--page-token=${pageToken}`] : []),
         ];
         const envelope = await runCliJson(args, { identity: 'user' });
         const dataObj = getRec(envelope, 'data') ?? envelope;
@@ -913,6 +948,9 @@ export function createLarkCliUserTransport(
       const out: LarkUserMessage[] = [];
       let pageToken = '';
       for (let page = 0; page < limit; page += 1) {
+        if (pageToken.length > 0) {
+          assertSafePageToken(pageToken, redactor);
+        }
         const args = [
           'im',
           '+threads-messages-list',
@@ -925,7 +963,7 @@ export function createLarkCliUserTransport(
           '--format',
           'json',
           '--no-reactions',
-          ...(pageToken.length > 0 ? ['--page-token', pageToken] : []),
+          ...(pageToken.length > 0 ? [`--page-token=${pageToken}`] : []),
         ];
         const envelope = await runCliJson(args, { identity: 'user' });
         const dataObj = getRec(envelope, 'data') ?? envelope;

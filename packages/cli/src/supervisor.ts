@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import type { SheepdogLocale } from '@sheepdog/channel';
 import {
   buildChannelsWorkerEnv,
   buildScrubbedDaemonEnv,
@@ -35,6 +36,7 @@ export interface SupervisorOptions {
   /** Optional override for tests; by default rotated fresh per `sd2 up` boot in memory only (Spec 007 P0-A). */
   readonly orchestratorToken?: string;
   readonly ownerPartyId: string;
+  readonly locale?: SheepdogLocale;
   readonly shadowMode: boolean;
   readonly webEnabled: boolean;
   readonly webPort: number;
@@ -219,6 +221,7 @@ export async function startSupervisedRuntime(
       dataDir: options.dataDir,
       ...(options.configDir !== undefined ? { configDir: options.configDir } : {}),
       ...(options.profilePath !== undefined ? { profilePath: options.profilePath } : {}),
+      ...(options.locale !== undefined ? { locale: options.locale } : {}),
       approvalChannelIds: options.approvalChannelIds,
       ...(options.alertChannelIds !== undefined ? { alertChannelIds: options.alertChannelIds } : {}),
       ...(options.loopsDir !== undefined ? { loopsDir: options.loopsDir } : {}),
@@ -252,6 +255,7 @@ export async function startSupervisedRuntime(
         dataDir: options.dataDir,
         channelToken,
         ownerPartyId: options.ownerPartyId,
+        ...(options.locale !== undefined ? { locale: options.locale } : {}),
         shadowMode: options.shadowMode,
         webEnabled: options.webEnabled,
         webPort: options.webPort,
@@ -301,6 +305,7 @@ export async function startSupervisedRuntime(
         `${JSON.stringify({
           dataDir: options.dataDir,
           orchestratorToken,
+          ...(options.locale !== undefined ? { locale: options.locale } : {}),
           ...(options.profilePath !== undefined ? { profilePath: options.profilePath } : {}),
           ...(options.loopsDir !== undefined ? { loopsDir: options.loopsDir } : {}),
           ...(options.lambDir !== undefined ? { lambDir: options.lambDir } : {}),

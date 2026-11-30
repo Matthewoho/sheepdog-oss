@@ -10,6 +10,7 @@ export {
   formatLarkElementId,
   sortLarkActionButtons,
   splitLarkMoreBody,
+  type BuildLarkCardOptions,
 } from './card.js';
 export {
   extractLarkImageKeys,
@@ -44,9 +45,11 @@ export {
   parseLarkUserCount,
   shouldRenewLarkPinnedIndex,
   type LarkChannelOptions,
+  type LarkChannelPlugin,
   type LarkDownloadedMediaAttachment,
   type LarkEventTransport,
   type LarkInboundMode,
+  type LarkTrackedMessageMeta,
   type NormalizeLarkEventOptions,
 } from './plugin.js';
 export {

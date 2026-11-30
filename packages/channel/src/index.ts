@@ -8,6 +8,13 @@ export {
   type ParsedCanonicalChannelId,
 } from './channel-id.js';
 export {
+  DEFAULT_SHEEPDOG_LOCALE,
+  getSheepdogMessages,
+  normalizeSheepdogLocale,
+  type SheepdogLocale,
+  type SheepdogMessages,
+} from './i18n.js';
+export {
   EXTERNAL_CARD_SAFE_CHARS,
   sanitizeCardText,
   truncateCardText,

@@ -1,8 +1,10 @@
 import {
+  getSheepdogMessages,
   sanitizeCardText,
   type ChannelActionButton,
   type ChannelCardUpdate,
   type OutboundMessage,
+  type SheepdogLocale,
 } from '@sheepdog/channel';
 
 /** Lark Card v2 strict `element_id` pattern: starts with lowercase letter, max 20 chars, no colons! */
@@ -10,6 +12,11 @@ export const LARK_ELEMENT_ID_RE = /^[a-z][a-z0-9_]{0,19}$/;
 
 export const LARK_DEFAULT_REPLY_SUFFIX = '[🐕Sheepdog Reply]';
 export const LARK_MORE_PANEL_TITLE = '展开更多详情';
+
+export interface BuildLarkCardOptions {
+  readonly locale?: SheepdogLocale;
+  readonly targetChannelLabel?: string;
+}
 
 const MORE_DELIMITER_RE = /(?:^[ \t]*|[ \t]+)---(?:more|agent-read)---(?:[ \t]*$|[ \t]+)/gm;
 
@@ -154,7 +161,11 @@ export function splitLarkMoreBody(raw: string): {
 /**
  * Builds a native Feishu Card v2 `collapsible_panel` (`expanded: false`) for `---more---` details.
  */
-export function buildLarkMorePanel(detail: string): Record<string, unknown> {
+export function buildLarkMorePanel(
+  detail: string,
+  locale?: SheepdogLocale,
+): Record<string, unknown> {
+  const panelTitle = getSheepdogMessages(locale).moreDetailsPanelTitle;
   return {
     tag: 'collapsible_panel',
     element_id: 'more_panel',
@@ -163,7 +174,7 @@ export function buildLarkMorePanel(detail: string): Record<string, unknown> {
     header: {
       title: {
         tag: 'markdown',
-        content: `<font color='grey'>${LARK_MORE_PANEL_TITLE}</font>`,
+        content: `<font color='grey'>${panelTitle}</font>`,
       },
       padding: '0px',
       icon: {
@@ -269,6 +280,7 @@ function resolveLarkHeaderTemplate(message: OutboundMessage): 'orange' | 'blue' 
 export function buildLarkCompactReplyCard(
   message: OutboundMessage,
   replySuffix: string = LARK_DEFAULT_REPLY_SUFFIX,
+  options?: BuildLarkCardOptions,
 ): Record<string, unknown> {
   const { lead, detail } = splitLarkMoreBody(message.body);
   const elements: Record<string, unknown>[] = [
@@ -279,7 +291,7 @@ export function buildLarkCompactReplyCard(
     },
   ];
   if (detail !== null) {
-    elements.push(buildLarkMorePanel(detail));
+    elements.push(buildLarkMorePanel(detail, options?.locale));
   }
   const cleanSuffix = replySuffix.trim();
   if (cleanSuffix.length > 0 && !message.body.includes(cleanSuffix)) {
@@ -306,14 +318,49 @@ export function buildLarkCompactReplyCard(
 /**
  * Builds Feishu/Lark Interactive Card v2 (`schema: "2.0"`) JSON object for `ask`/`approval_card`/`report`/`notice`.
  * - Header template: `orange` (`ask`/`approval_card`/`amber`), `blue` (`report`/`notice`/`blue`), `grey` (`neutral`).
+ * - Renders clean localized metadata bar (`partyId`, `targetChannelId`, `audienceLabel`) at top of `approval_card`.
  * - Supports `---more---` native `collapsible_panel` splitting (ignoring fenced/inline code).
  * - Deterministic button ordering (`approve` leftmost -> options -> `loop_pause` -> `deny` -> `stop` rightmost).
  * - `element_id` strictly matches `^[a-z][a-z0-9_]{0,19}$` (`btn_0`, `btn_1`, ...).
  */
-export function buildLarkCardV2(message: OutboundMessage): Record<string, unknown> {
+export function buildLarkCardV2(
+  message: OutboundMessage,
+  options?: BuildLarkCardOptions,
+): Record<string, unknown> {
+  const msgs = getSheepdogMessages(options?.locale);
   const safeTitle = sanitizeCardText(message.title ?? message.summary ?? 'Sheepdog');
   const safeSummary = message.summary !== undefined ? sanitizeCardText(message.summary) : undefined;
   const safeNotice = message.notice !== undefined ? sanitizeCardText(message.notice) : undefined;
+
+  const elements: Record<string, unknown>[] = [];
+  if (message.kind === 'approval_card') {
+    const metaParts: string[] = [];
+    if (message.partyId !== undefined && message.partyId.trim().length > 0) {
+      metaParts.push(`${msgs.metaFrom} **${sanitizeCardText(message.partyId.trim())}**`);
+    }
+    if (message.targetChannelId !== undefined && message.targetChannelId.trim().length > 0) {
+      const targetDisplay =
+        options?.targetChannelLabel !== undefined && options.targetChannelLabel.trim().length > 0
+          ? sanitizeCardText(options.targetChannelLabel.trim())
+          : `\`${sanitizeCardText(message.targetChannelId.trim())}\``;
+      metaParts.push(`${msgs.metaTo} ${targetDisplay}`);
+    }
+    if (message.audienceLabel !== undefined && message.audienceLabel.trim().length > 0) {
+      metaParts.push(sanitizeCardText(message.audienceLabel.trim()));
+    }
+    if (metaParts.length > 0) {
+      elements.push({
+        tag: 'markdown',
+        element_id: 'meta_md',
+        content: `<font color='grey'>${metaParts.join('  ·  ')}</font>`,
+        text_size: 'notation',
+      });
+      elements.push({
+        tag: 'hr',
+        element_id: 'meta_hr',
+      });
+    }
+  }
 
   const { lead, detail } = splitLarkMoreBody(message.body);
   const mdLines: string[] = [];
@@ -331,16 +378,14 @@ export function buildLarkCardV2(message: OutboundMessage): Record<string, unknow
     mdLines.push(`*${safeNotice}*`);
   }
 
-  const elements: Record<string, unknown>[] = [
-    {
-      tag: 'markdown',
-      element_id: 'body_md',
-      content: mdLines.join('\n\n'),
-    },
-  ];
+  elements.push({
+    tag: 'markdown',
+    element_id: 'body_md',
+    content: mdLines.join('\n\n'),
+  });
 
   if (detail !== null) {
-    elements.push(buildLarkMorePanel(detail));
+    elements.push(buildLarkMorePanel(detail, options?.locale));
   }
 
   if (
@@ -376,7 +421,11 @@ export function buildLarkCardV2(message: OutboundMessage): Record<string, unknow
  * - Preserves 1-line original summary + target channel + Beijing time (`CST`) + grey header.
  * - Strips all interactive buttons when resolved (`update.resolved !== false`).
  */
-export function buildLarkCardV2Resolved(update: ChannelCardUpdate): Record<string, unknown> {
+export function buildLarkCardV2Resolved(
+  update: ChannelCardUpdate,
+  options?: BuildLarkCardOptions,
+): Record<string, unknown> {
+  const msgs = getSheepdogMessages(options?.locale);
   const safeStatus = sanitizeCardText(update.statusLabel);
   const safeTitle = sanitizeCardText(update.title ?? safeStatus);
   const safeSummary =
@@ -395,7 +444,7 @@ export function buildLarkCardV2Resolved(update: ChannelCardUpdate): Record<strin
   }
   const metaParts: string[] = [`**${safeStatus}**`];
   if (safeTarget !== undefined && safeTarget.length > 0) {
-    metaParts.push(`Target: \`${safeTarget}\``);
+    metaParts.push(`${msgs.metaTo}: \`${safeTarget}\``);
   }
   metaParts.push(timeText);
   lines.push(metaParts.join(' · '));

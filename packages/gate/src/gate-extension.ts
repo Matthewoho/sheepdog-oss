@@ -98,10 +98,13 @@ import {
   collectIntentRiskTags,
   extractJudgedSummary,
   getDefaultIdempotencyWindowMs,
+  getGateMessages,
   isValidCanonicalChannelId,
   prepareApprovalDisplayText,
   resolveAuthorizedOwnerParty,
   type AudienceSnapshot,
+  type GateLocale,
+  type GateLocalizedMessages,
   type LiveAudienceFact,
 } from './approval-helpers.js';
 import {
@@ -153,6 +156,8 @@ export interface GateExtensionOptions {
   readonly askTtlMs?: number;
   /** Retention period for terminal outbox & pending_asks payloads (default 7 days). */
   readonly outboxRetentionMs?: number;
+  /** Display locale for owner-facing approval cards, buttons, and status summaries (default `'en'`). */
+  readonly locale?: GateLocale;
 }
 
 interface ToolCallCacheEntry {
@@ -693,7 +698,33 @@ function formatCardSpecReadablePreview(cardSpec: Record<string, unknown>): strin
   return lines.join('\n');
 }
 
-function extractApprovalCardPresentation(ask: PendingAskRow): {
+function extractItemSourcePlatformPrefix(state: State, itemId: string | undefined): string | null {
+  if (itemId === undefined) return null;
+  const item = getItem(state, itemId);
+  if (item !== undefined) {
+    for (let i = item.signals.length - 1; i >= 0; i -= 1) {
+      const sigId = item.signals[i];
+      if (sigId === undefined) continue;
+      const sig = getSignal(state, sigId);
+      if (sig === undefined) continue;
+      if (sig.source === 'lark' || sig.source === 'slack' || sig.source === 'telegram') {
+        return `${sig.source}:`;
+      }
+      const chId = sig.channel?.id;
+      if (chId !== undefined) {
+        if (chId.startsWith('lark:')) return 'lark:';
+        if (chId.startsWith('slack:')) return 'slack:';
+        if (chId.startsWith('telegram:')) return 'telegram:';
+      }
+    }
+  }
+  return null;
+}
+
+function extractApprovalCardPresentation(
+  ask: PendingAskRow,
+  msgs: GateLocalizedMessages,
+): {
   readonly title: string;
   readonly summary?: string;
   readonly audienceLabel?: string;
@@ -718,15 +749,16 @@ function extractApprovalCardPresentation(ask: PendingAskRow): {
         const ext = Reflect.get(snap, 'hasExternalOrg') === true;
         const members = Reflect.get(snap, 'memberCount');
         if (!auth) {
-          audienceLabel = '未核实受众';
+          audienceLabel = msgs.unverifiedAudience;
         } else {
           const parts: string[] = [];
-          if (kind === 'dm') parts.push('私聊');
-          else if (kind === 'group') parts.push('群聊');
-          else if (kind === 'topic_group') parts.push('话题群');
+          if (kind === 'dm') parts.push(msgs.channelDm);
+          else if (kind === 'group') parts.push(msgs.channelGroup);
+          else if (kind === 'topic_group') parts.push(msgs.channelTopicGroup);
+          else if (kind === 'internal') parts.push(msgs.channelInternal);
           else if (typeof kind === 'string' && kind.length > 0) parts.push(kind);
-          if (typeof members === 'number') parts.push(`${String(members)} 人`);
-          if (ext) parts.push('含外部组织');
+          if (typeof members === 'number') parts.push(msgs.memberCount(members));
+          if (ext) parts.push(msgs.externalOrg);
           audienceLabel = parts.join(' · ');
         }
       }
@@ -741,12 +773,12 @@ function extractApprovalCardPresentation(ask: PendingAskRow): {
     const kindStr = typeof rawKind === 'string' && rawKind.length > 0 ? rawKind : 'message';
     const kindLabel =
       kindStr === 'reply'
-        ? '待确认代回'
+        ? msgs.approvalTitleReply
         : kindStr === 'ask'
-          ? '待确认提问'
+          ? msgs.approvalTitleAsk
           : kindStr === 'report'
-            ? '待确认汇报'
-            : `待确认外发 (${kindStr})`;
+            ? msgs.approvalTitleReport
+            : msgs.approvalTitleOutbound(kindStr);
     const rawSummary = params !== null ? Reflect.get(params, 'summary') : undefined;
     const summary =
       typeof rawSummary === 'string' && rawSummary.trim().length > 0
@@ -768,7 +800,7 @@ function extractApprovalCardPresentation(ask: PendingAskRow): {
       ? `shell in ${rawCwd}`
       : undefined;
   return {
-    title: `待确认操作 · ${toolStr}`,
+    title: msgs.approvalTitleTool(toolStr),
     ...(summary !== undefined ? { summary } : {}),
   };
 }
@@ -861,6 +893,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
   const profileMassReachThreshold = options.massReachThreshold ?? DEFAULT_MASS_REACH_THRESHOLD;
   const askTtlMs = options.askTtlMs ?? DEFAULT_ASK_TTL_MS;
   const outboxRetentionMs = options.outboxRetentionMs ?? DEFAULT_OUTBOX_RETENTION_MS;
+  const msgs = getGateMessages(options.locale);
   const configuredApprovalChannelIds: readonly string[] = Array.from(
     new Set(
       ['web:control', ...(options.approvalChannelIds ?? [])].filter((ch) => {
@@ -1174,7 +1207,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
   ): void => {
     if (outboxStore === null) return;
     const tags = parseJsonStringArray(ask.allowedTagsJson);
-    const presentation = extractApprovalCardPresentation(ask);
+    const presentation = extractApprovalCardPresentation(ask, msgs);
     for (const targetCh of resolveEffectiveApprovalChannels(now)) {
       const isWeb = targetCh === 'web:control';
       const cardOutboxId = `card:${ask.askRef}:${targetCh}`;
@@ -1185,9 +1218,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         canApproveOneOff && (isWeb || !ask.truncatedForExternal);
       const displayText = isWeb ? ask.fullText : ask.previewText;
       const reasonNote = !canApproveOneOff
-        ? '缺少事项绑定，无法在此处放行（仅可拒绝）。'
+        ? msgs.noticeMissingItemBinding
         : !isWeb && ask.truncatedForExternal
-          ? `正文超过 ${String(EXTERNAL_CARD_SAFE_CHARS)} 字已折叠，请到 Web 工作台查看全文后再审批。`
+          ? msgs.noticeContentTruncated(EXTERNAL_CARD_SAFE_CHARS)
           : undefined;
 
       outboxStore.stageOutbox({
@@ -1229,7 +1262,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           askRef: ask.askRef,
           outboxId: cardOutboxId,
           actionKind: 'approve',
-          label: 'Approve once',
+          label: msgs.btnApproveOnce,
           expectedChannelId: targetCh,
           expiresAt: ask.expiresAt,
           createdAt: now,
@@ -1239,7 +1272,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         askRef: ask.askRef,
         outboxId: cardOutboxId,
         actionKind: 'deny',
-        label: 'Deny',
+        label: msgs.btnDeny,
         expectedChannelId: targetCh,
         expiresAt: ask.expiresAt,
         createdAt: now,
@@ -1249,7 +1282,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           askRef: ask.askRef,
           outboxId: cardOutboxId,
           actionKind: 'stop',
-          label: 'Stop item',
+          label: msgs.btnStopItem,
           expectedChannelId: targetCh,
           expiresAt: ask.expiresAt,
           createdAt: now,
@@ -2932,19 +2965,27 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             }
             extractedCardSpecText = cardCheck.extractedText;
           }
-          if (
-            requestedIdentity === 'user' &&
-            p.audience.channelId !== undefined &&
-            isForbiddenUserIdentityChannel(p.audience.channelId, now)
-          ) {
-            const resp: SaySubmitResult = {
-              status: 'denied',
-              accepted: false,
-              reason: 'user_identity_forbidden_channel',
-              guidance:
-                "identity='user' is forbidden on owner DM, Hub, Alert, or control channels.",
-            };
-            return { ok: true, result: resp };
+          if (requestedIdentity === 'user') {
+            if (p.audience.channelId === undefined || p.audience.channelId.trim().length === 0) {
+              const resp: SaySubmitResult = {
+                status: 'denied',
+                accepted: false,
+                reason: 'user_identity_requires_channel_id',
+                guidance:
+                  "identity='user' requires an explicit non-owner audience.channelId.",
+              };
+              return { ok: true, result: resp };
+            }
+            if (isForbiddenUserIdentityChannel(p.audience.channelId, now)) {
+              const resp: SaySubmitResult = {
+                status: 'denied',
+                accepted: false,
+                reason: 'user_identity_forbidden_channel',
+                guidance:
+                  "identity='user' is forbidden on owner DM, Hub, Alert, or control channels.",
+              };
+              return { ok: true, result: resp };
+            }
           }
 
           // U-052 / U-075: pre_send_glance check against latest human text signal in channel
@@ -3112,19 +3153,14 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           }
 
           // Owner-directed `ask` / `report` with omitted `channelId` always targets the owner's own
-          // verified surface (matching item platform if available, else primary owner Bot DM, else `web:control`),
+          // verified surface (matching item platform from live kernel signals if available, else primary owner Bot DM, else `web:control`),
           // so asking/reporting to the owner NEVER gets double-wrapped as an `Unverified audience` approval card!
           const isOwnerDirectedAskOrReport =
             (p.kind === 'ask' || p.kind === 'report') && p.audience.channelId === undefined;
           let resolvedTargetChannelId: string | undefined = p.audience.channelId;
           if (isOwnerDirectedAskOrReport) {
             const ownerDms = outboxStore?.listOwnerBotDmChannelIds() ?? [];
-            const itemPrefix =
-              resolved.itemId !== undefined && resolved.itemId.includes(':lark:')
-                ? 'lark:'
-                : resolved.itemId !== undefined && resolved.itemId.includes(':slack:')
-                  ? 'slack:'
-                  : null;
+            const itemPrefix = extractItemSourcePlatformPrefix(ctx.getState(), resolved.itemId);
             const matchedOwnerDm =
               itemPrefix !== null
                 ? ownerDms.find((ch) => ch.startsWith(itemPrefix))
@@ -3200,9 +3236,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           const sayPayloadObj = {
             kind: p.kind,
             ...(p.kind === 'ask'
-              ? { title: '需要你定' }
+              ? { title: msgs.askTitle }
               : p.kind === 'report'
-                ? { title: '汇报' }
+                ? { title: msgs.reportTitle }
                 : {}),
             summary: p.summary,
             body: p.body,
@@ -3302,7 +3338,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                   targetKind: 'item',
                   targetRef: resolved.itemId,
                   actionKind: 'stop',
-                  label: 'Stop',
+                  label: msgs.btnStop,
                   expectedChannelId: targetCh,
                   expiresAt: promoNow + optTtl,
                   createdAt: promoNow,
@@ -3349,11 +3385,19 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 contentHash: sayContentHash,
                 allowedTagsJson: JSON.stringify(askTags),
                 frozenPayloadJson: JSON.stringify({
-                  params: p,
+                  params: {
+                    ...p,
+                    audience: {
+                      ...p.audience,
+                      ...(resolvedTargetChannelId !== undefined
+                        ? { channelId: resolvedTargetChannelId }
+                        : {}),
+                    },
+                  },
                   intent,
                 }),
                 audienceSnapshotJson,
-                targetChannelId: p.audience.channelId ?? null,
+                targetChannelId: resolvedTargetChannelId ?? null,
                 previewText: display.previewText,
                 fullText: inspectDisplay.fullText,
                 truncatedForExternal,
@@ -4282,8 +4326,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 outcome: 'stopped',
                 outboxId: token.outboxId,
                 clickSignalId,
-                summary: `Stopped by ${ownerPartyId}`,
-                cardStatusLabel: `Stopped by ${ownerPartyId}`,
+                summary: msgs.stoppedSummary(ownerPartyId),
+                cardStatusLabel: msgs.stoppedStatusLabel(ownerPartyId),
                 seq: ctx.getSeq(),
               };
               return { ok: true, result: resp };
@@ -4319,8 +4363,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 outboxId: token.outboxId,
                 clickSignalId,
                 ...(token.optionId !== null ? { optionId: token.optionId } : {}),
-                summary: `Selected '${token.label}' by ${ownerPartyId}`,
-                cardStatusLabel: `Selected: ${token.label}`,
+                summary: msgs.selectedOptionSummary(token.label, ownerPartyId),
+                cardStatusLabel: msgs.selectedOptionStatusLabel(token.label),
                 seq: ctx.getSeq(),
               };
               return { ok: true, result: resp };
@@ -4384,8 +4428,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               ok: true,
               outcome: 'expired',
               askRef: ask.askRef,
-              summary: 'Approval request has expired',
-              cardStatusLabel: 'Expired',
+              summary: msgs.expiredSummary,
+              cardStatusLabel: msgs.expiredStatusLabel,
               seq: ctx.getSeq(),
             };
             return { ok: true, result: resp };
@@ -4397,7 +4441,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               fromStatus: 'open',
               toStatus: 'denied',
               resolvedBy: ownerPartyId,
-              resolutionSummary: `Denied by ${ownerPartyId} via ${p.senderSource}`,
+              resolutionSummary: msgs.deniedSummary(ownerPartyId),
               requireUnexpiredAt: now,
               now,
             });
@@ -4439,8 +4483,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               askRef: ask.askRef,
               outboxId: token.outboxId,
               clickSignalId,
-              summary: `Denied by ${ownerPartyId}`,
-              cardStatusLabel: `Denied by ${ownerPartyId}`,
+              summary: msgs.deniedSummary(ownerPartyId),
+              cardStatusLabel: msgs.deniedStatusLabel(ownerPartyId),
               seq: ctx.getSeq(),
             };
             return { ok: true, result: resp };
@@ -4462,7 +4506,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               fromStatus: 'open',
               toStatus: 'denied',
               resolvedBy: ownerPartyId,
-              resolutionSummary: `Item stopped by ${ownerPartyId} via ${p.senderSource}`,
+              resolutionSummary: msgs.stoppedSummary(ownerPartyId),
               requireUnexpiredAt: now,
               now,
             });
@@ -4515,8 +4559,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               askRef: ask.askRef,
               outboxId: token.outboxId,
               clickSignalId,
-              summary: `Stopped item ${ask.itemId}`,
-              cardStatusLabel: `Stopped by ${ownerPartyId}`,
+              summary: msgs.stoppedSummary(ownerPartyId),
+              cardStatusLabel: msgs.stoppedStatusLabel(ownerPartyId),
               seq: ctx.getSeq(),
             };
             return { ok: true, result: resp };
@@ -4617,8 +4661,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               askRef: ask.askRef,
               outboxId: token.outboxId,
               clickSignalId,
-              summary: `Approved once by ${ownerPartyId}; retry exact tool call to execute`,
-              cardStatusLabel: `Approved by ${ownerPartyId} (awaiting retry)`,
+              summary: msgs.approvedTicketSummary(ownerPartyId),
+              cardStatusLabel: msgs.approvedTicketStatusLabel(ownerPartyId),
               seq: ctx.getSeq(),
             };
             return { ok: true, result: resp };
@@ -4637,7 +4681,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                   toStatus: 'approved_but_blocked',
                   resolvedBy: ownerPartyId,
                   approvedAt: now,
-                  resolutionSummary: `Approved by ${ownerPartyId}, but blocked: ${tightened}`,
+                  resolutionSummary: msgs.approvedButBlockedSummary(tightened),
                   requireUnexpiredAt: now,
                   now,
                 });
@@ -4656,8 +4700,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                   outcome: 'approved_but_blocked',
                   askRef: ask.askRef,
                   outboxId: token.outboxId,
-                  summary: `Approved by owner, but blocked because audience tightened (${tightened})`,
-                  cardStatusLabel: `Blocked (${tightened})`,
+                  summary: msgs.approvedButBlockedSummary(tightened),
+                  cardStatusLabel: msgs.blockedStatusLabel(tightened),
                   seq: ctx.getSeq(),
                 };
                 return { ok: true, result: resp };
@@ -4716,6 +4760,33 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             return { ok: true, result: resp };
           }
 
+          const effectiveApprovedChannelId =
+            frozenSayParams.audience.channelId ?? ask.targetChannelId ?? null;
+          const approvedIdentityMode = frozenSayParams.identity ?? 'auto';
+          if (
+            approvedIdentityMode === 'user' &&
+            (effectiveApprovedChannelId === null ||
+              isForbiddenUserIdentityChannel(effectiveApprovedChannelId, now))
+          ) {
+            const blockReason = 'user_identity_forbidden_channel';
+            outboxStore.updatePendingAskState({
+              askRef: ask.askRef,
+              status: 'approved_but_blocked',
+              resolutionSummary: msgs.approvedButBlockedSummary(blockReason),
+              now: ctx.clock(),
+            });
+            const resp: ActionExecuteResult = {
+              ok: true,
+              outcome: 'approved_but_blocked',
+              askRef: ask.askRef,
+              outboxId: token.outboxId,
+              summary: msgs.approvedButBlockedSummary(blockReason),
+              cardStatusLabel: msgs.blockedStatusLabel(blockReason),
+              seq: ctx.getSeq(),
+            };
+            return { ok: true, result: resp };
+          }
+
           // Brand-new outbox_id & command_id (fixes Spec 006 P0 deletion & UNIQUE collision!)
           const newOutboxId = `ob_appr_${ask.askRef}`;
           const newJudgeCmdId = `cmd_appr_${ask.askRef}`;
@@ -4736,13 +4807,23 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
 
           const approvedPayloadJson = JSON.stringify({
             kind: frozenSayParams.kind,
+            ...(frozenSayParams.kind === 'ask'
+              ? { title: msgs.askTitle }
+              : frozenSayParams.kind === 'report'
+                ? { title: msgs.reportTitle }
+                : {}),
             summary: frozenSayParams.summary,
             body: frozenSayParams.body,
             ...(frozenSayParams.cardSpec !== undefined
               ? { cardSpec: frozenSayParams.cardSpec }
               : {}),
-            audience: frozenSayParams.audience,
-            identity: frozenSayParams.identity ?? 'auto',
+            audience: {
+              ...frozenSayParams.audience,
+              ...(effectiveApprovedChannelId !== null
+                ? { channelId: effectiveApprovedChannelId }
+                : {}),
+            },
+            identity: approvedIdentityMode,
             startCard: frozenSayParams.startCard === true,
             threadKey: frozenSayParams.threadKey,
             options: frozenSayParams.options,
@@ -4761,14 +4842,12 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             ...(ask.deliveryId !== null ? { deliveryId: ask.deliveryId } : {}),
             itemId: ask.itemId,
             kind: frozenSayParams.kind,
-            channelId: frozenSayParams.audience.channelId ?? null,
+            channelId: effectiveApprovedChannelId,
             payloadJson: approvedPayloadJson,
             idempotencyKey: newOutboxId,
-            idempotencyWindowMs: getDefaultIdempotencyWindowMs(
-              frozenSayParams.audience.channelId ?? null,
-            ),
+            idempotencyWindowMs: getDefaultIdempotencyWindowMs(effectiveApprovedChannelId),
             audienceSnapshotJson: ask.audienceSnapshotJson,
-            identityMode: frozenSayParams.identity ?? 'auto',
+            identityMode: approvedIdentityMode,
             threadKey: frozenSayParams.threadKey ?? null,
             startCard: frozenSayParams.startCard === true,
             createdAt: now,
@@ -4844,7 +4923,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             outboxStore.updatePendingAskState({
               askRef: ask.askRef,
               status: 'approved_but_blocked',
-              resolutionSummary: `Approved by ${ownerPartyId}, but blocked: ${batchRes.reason}`,
+              resolutionSummary: msgs.approvedButBlockedSummary(batchRes.reason),
               now: ctx.clock(),
             });
             const resp: ActionExecuteResult = {
@@ -4852,8 +4931,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               outcome: 'approved_but_blocked',
               askRef: ask.askRef,
               outboxId: token.outboxId,
-              summary: `Approved by ${ownerPartyId}, but blocked (${batchRes.reason})`,
-              cardStatusLabel: `Blocked (${batchRes.reason})`,
+              summary: msgs.approvedButBlockedSummary(batchRes.reason),
+              cardStatusLabel: msgs.blockedStatusLabel(batchRes.reason),
               seq: ctx.getSeq(),
             };
             return { ok: true, result: resp };
@@ -4861,7 +4940,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
 
           const promoNow = ctx.clock();
           outboxStore.promoteOutbox(newOutboxId, promoNow);
-          const approvedTargetCh = frozenSayParams.audience.channelId ?? 'web:control';
+          const approvedTargetCh = effectiveApprovedChannelId ?? 'web:control';
           const optTtl = Math.max(askTtlMs, 24 * 60 * 60_000);
           if (
             frozenSayParams.kind === 'ask' &&
@@ -4888,7 +4967,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               targetKind: 'item',
               targetRef: ask.itemId,
               actionKind: 'stop',
-              label: 'Stop',
+              label: msgs.btnStop,
               expectedChannelId: approvedTargetCh,
               expiresAt: promoNow + optTtl,
               createdAt: promoNow,
@@ -4897,7 +4976,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           outboxStore.updatePendingAskState({
             askRef: ask.askRef,
             status: 'approved_completed',
-            resolutionSummary: `Approved by ${ownerPartyId} via ${p.senderSource}; queued as ${newOutboxId}`,
+            resolutionSummary: msgs.approvedQueuedSummary(ownerPartyId),
             newOutboxId,
             now: promoNow,
           });
@@ -4932,8 +5011,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             outboxId: token.outboxId,
             newOutboxId,
             clickSignalId,
-            summary: `Approved by ${ownerPartyId} and queued for delivery`,
-            cardStatusLabel: `Approved by ${ownerPartyId}`,
+            summary: msgs.approvedQueuedSummary(ownerPartyId),
+            cardStatusLabel: msgs.approvedStatusLabel(ownerPartyId),
             seq: ctx.getSeq(),
           };
           return { ok: true, result: resp };

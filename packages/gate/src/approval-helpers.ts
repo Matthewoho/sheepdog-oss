@@ -241,6 +241,142 @@ export function extractConsumedGrantsFromEvents(events: readonly unknown[]): rea
   return Array.from(grants);
 }
 
+export type GateLocale = 'en' | 'zh-CN';
+
+export function normalizeGateLocale(raw?: string | null): GateLocale {
+  if (typeof raw !== 'string') return 'en';
+  const normalized = raw.trim().toLowerCase().replace(/_/g, '-');
+  if (
+    normalized === 'zh' ||
+    normalized === 'zh-cn' ||
+    normalized === 'zh-hans' ||
+    normalized.startsWith('zh-hans-')
+  ) {
+    return 'zh-CN';
+  }
+  return 'en';
+}
+
+export interface GateLocalizedMessages {
+  readonly locale: GateLocale;
+  readonly approvalTitleReply: string;
+  readonly approvalTitleAsk: string;
+  readonly approvalTitleReport: string;
+  approvalTitleOutbound(kind: string): string;
+  approvalTitleTool(tool: string): string;
+  readonly askTitle: string;
+  readonly reportTitle: string;
+  readonly btnApproveOnce: string;
+  readonly btnDeny: string;
+  readonly btnStopItem: string;
+  readonly btnStop: string;
+  readonly channelDm: string;
+  readonly channelGroup: string;
+  readonly channelTopicGroup: string;
+  readonly channelInternal: string;
+  memberCount(count: number): string;
+  readonly externalOrg: string;
+  readonly unverifiedAudience: string;
+  noticeContentTruncated(maxChars: number): string;
+  readonly noticeMissingItemBinding: string;
+  approvedQueuedSummary(owner: string): string;
+  approvedStatusLabel(owner: string): string;
+  approvedTicketSummary(owner: string): string;
+  approvedTicketStatusLabel(owner: string): string;
+  approvedButBlockedSummary(reason: string): string;
+  blockedStatusLabel(reason: string): string;
+  deniedSummary(owner: string): string;
+  deniedStatusLabel(owner: string): string;
+  stoppedSummary(owner: string): string;
+  stoppedStatusLabel(owner: string): string;
+  readonly expiredSummary: string;
+  readonly expiredStatusLabel: string;
+  selectedOptionSummary(label: string, owner: string): string;
+  selectedOptionStatusLabel(label: string): string;
+}
+
+const GATE_EN_MESSAGES: GateLocalizedMessages = {
+  locale: 'en',
+  approvalTitleReply: 'Approval needed: Reply',
+  approvalTitleAsk: 'Approval needed: Ask',
+  approvalTitleReport: 'Approval needed: Report',
+  approvalTitleOutbound: (kind) => `Approval needed: Outbound (${kind})`,
+  approvalTitleTool: (tool) => `Approval needed: ${tool}`,
+  askTitle: 'Needs your input',
+  reportTitle: 'Progress report',
+  btnApproveOnce: 'Approve once',
+  btnDeny: 'Deny',
+  btnStopItem: 'Stop item',
+  btnStop: 'Stop',
+  channelDm: 'DM',
+  channelGroup: 'Group',
+  channelTopicGroup: 'Topic Group',
+  channelInternal: 'Internal',
+  memberCount: (count) => `${String(count)} members`,
+  externalOrg: 'External org',
+  unverifiedAudience: 'Unverified audience',
+  noticeContentTruncated: (maxChars) =>
+    `Content exceeds ${String(maxChars)} chars; inspect full text in Web workbench to approve.`,
+  noticeMissingItemBinding: 'Missing item binding; cannot approve here (deny only).',
+  approvedQueuedSummary: (owner) => `Approved by ${owner}, queued for delivery`,
+  approvedStatusLabel: (owner) => `Approved by ${owner}`,
+  approvedTicketSummary: (owner) => `Approved once by ${owner}; retry exact tool call to execute`,
+  approvedTicketStatusLabel: (owner) => `Approved by ${owner} (awaiting retry)`,
+  approvedButBlockedSummary: (reason) => `Approved by owner, but blocked: ${reason}`,
+  blockedStatusLabel: (reason) => `Blocked (${reason})`,
+  deniedSummary: (owner) => `Denied by ${owner}`,
+  deniedStatusLabel: (owner) => `Denied by ${owner}`,
+  stoppedSummary: (owner) => `Stopped by ${owner}`,
+  stoppedStatusLabel: (owner) => `Stopped by ${owner}`,
+  expiredSummary: 'Approval request has expired',
+  expiredStatusLabel: 'Expired',
+  selectedOptionSummary: (label, owner) => `Selected '${label}' by ${owner}`,
+  selectedOptionStatusLabel: (label) => `Selected: ${label}`,
+};
+
+const GATE_ZH_CN_MESSAGES: GateLocalizedMessages = {
+  locale: 'zh-CN',
+  approvalTitleReply: '待确认代回',
+  approvalTitleAsk: '待确认提问',
+  approvalTitleReport: '待确认汇报',
+  approvalTitleOutbound: (kind) => `待确认外发 (${kind})`,
+  approvalTitleTool: (tool) => `待确认操作 · ${tool}`,
+  askTitle: '需要你定',
+  reportTitle: '进展汇报',
+  btnApproveOnce: '批准本次',
+  btnDeny: '拒绝',
+  btnStopItem: '停止事项',
+  btnStop: '停止',
+  channelDm: '私聊',
+  channelGroup: '群聊',
+  channelTopicGroup: '话题群',
+  channelInternal: '内部',
+  memberCount: (count) => `${String(count)} 人`,
+  externalOrg: '含外部组织',
+  unverifiedAudience: '未核实受众',
+  noticeContentTruncated: (maxChars) =>
+    `正文超过 ${String(maxChars)} 字已折叠，请到 Web 工作台查看全文后再审批。`,
+  noticeMissingItemBinding: '缺少事项绑定，无法在此处放行（仅可拒绝）。',
+  approvedQueuedSummary: () => '主人已批准，正在投递',
+  approvedStatusLabel: () => '主人已批准',
+  approvedTicketSummary: () => '主人已批准本次操作，请重试原命令执行',
+  approvedTicketStatusLabel: () => '主人已批准（待重试）',
+  approvedButBlockedSummary: (reason) => `主人已批准，但执行被拦截：${reason}`,
+  blockedStatusLabel: (reason) => `已拦截（${reason}）`,
+  deniedSummary: () => '主人已拒绝',
+  deniedStatusLabel: () => '主人已拒绝',
+  stoppedSummary: () => '主人已停止该事项',
+  stoppedStatusLabel: () => '主人已停止该事项',
+  expiredSummary: '该审批请求已过期',
+  expiredStatusLabel: '已过期',
+  selectedOptionSummary: (label) => `主人已选择「${label}」`,
+  selectedOptionStatusLabel: (label) => `已选：${label}`,
+};
+
+export function getGateMessages(locale?: GateLocale | null): GateLocalizedMessages {
+  return normalizeGateLocale(locale) === 'zh-CN' ? GATE_ZH_CN_MESSAGES : GATE_EN_MESSAGES;
+}
+
 export function extractJudgedSummary(events: readonly unknown[]): {
   readonly decision?: Effect;
   readonly denyReason?: IntentDenyReason;

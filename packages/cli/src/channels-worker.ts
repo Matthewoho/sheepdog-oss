@@ -3,7 +3,13 @@ import { appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { ChannelInboundSink, ChannelPlatform, ChannelPlugin } from '@sheepdog/channel';
+import {
+  normalizeSheepdogLocale,
+  type ChannelInboundSink,
+  type ChannelPlatform,
+  type ChannelPlugin,
+  type SheepdogLocale,
+} from '@sheepdog/channel';
 import {
   ActionCallbackRouter,
   ChannelInboundSpool,
@@ -40,6 +46,7 @@ interface ChannelsWorkerBootstrap {
   readonly dataDir: string;
   readonly channelToken: string;
   readonly ownerPartyId: string;
+  readonly locale?: SheepdogLocale;
   readonly shadowMode: boolean;
   readonly webEnabled: boolean;
   readonly webPort: number;
@@ -56,6 +63,7 @@ function parseBootstrap(raw: string): ChannelsWorkerBootstrap {
   const dataDir: unknown = Reflect.get(parsed, 'dataDir');
   const channelToken: unknown = Reflect.get(parsed, 'channelToken');
   const ownerPartyId: unknown = Reflect.get(parsed, 'ownerPartyId');
+  const localeVal: unknown = Reflect.get(parsed, 'locale');
   const shadowMode: unknown = Reflect.get(parsed, 'shadowMode');
   const webEnabled: unknown = Reflect.get(parsed, 'webEnabled');
   const webPort: unknown = Reflect.get(parsed, 'webPort');
@@ -79,10 +87,13 @@ function parseBootstrap(raw: string): ChannelsWorkerBootstrap {
   const slackInternalUserIds = Array.isArray(rawInternalSlack)
     ? rawInternalSlack.filter((s): s is string => typeof s === 'string' && s.length > 0)
     : [];
+  const locale =
+    localeVal === 'en' || localeVal === 'zh-CN' ? localeVal : undefined;
   return {
     dataDir,
     channelToken,
     ownerPartyId,
+    ...(locale !== undefined ? { locale } : {}),
     shadowMode,
     webEnabled,
     webPort,
@@ -146,6 +157,20 @@ function extractItemsFromKernelState(rawState: unknown): readonly WebItemSummary
  * - Acquires exclusive lock on `channel-spool.db` and self-terminates cleanly on stdin EOF
  *   or on competing-consumer detection (Slack `num_connections > 1` / Telegram `409`/webhook).
  */
+const DEFAULT_AUDIENCE_TTL_MS = 300_000;
+const HUB_REVERIFY_INTERVAL_MS = Math.max(60_000, Math.floor(DEFAULT_AUDIENCE_TTL_MS * 0.6));
+
+function parseStoredStringArrayCursor(raw: string | null): readonly string[] {
+  if (raw === null || raw.trim().length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === 'string' && item.length > 0);
+  } catch {
+    return [];
+  }
+}
+
 async function main(): Promise<void> {
   const rootAc = new AbortController();
   let spool: ChannelInboundSpool | null = null;
@@ -153,6 +178,7 @@ async function main(): Promise<void> {
   let webServer: WebServerHandle | null = null;
   const startedInboundPlugins: ChannelPlugin[] = [];
   let spoolDrainTimer: NodeJS.Timeout | null = null;
+  let hubRefreshTimer: NodeJS.Timeout | null = null;
   let stopping = false;
 
   const shutdown = async (exitCode: number): Promise<void> => {
@@ -162,6 +188,10 @@ async function main(): Promise<void> {
     if (spoolDrainTimer !== null) {
       clearInterval(spoolDrainTimer);
       spoolDrainTimer = null;
+    }
+    if (hubRefreshTimer !== null) {
+      clearInterval(hubRefreshTimer);
+      hubRefreshTimer = null;
     }
     try {
       // Stage 1: stop all external inbound listeners & web server first so no new work enters
@@ -229,6 +259,21 @@ async function main(): Promise<void> {
         const shadowPlatforms = new Set<string>();
         let slackPluginRef: SlackChannelPlugin | null = null;
         const resolvedOwnerBotDmChannelIds: string[] = [];
+        const periodicHubChannels: string[] = [];
+        const refreshingHubChannels = new Set<string>();
+        const effectiveLocale = normalizeSheepdogLocale(cfg.locale);
+        let larkHasBotCreds = false;
+        let larkInboundMode: 'dual' | 'bot_ws_only' | 'user_poll_shadow' = 'bot_ws_only';
+
+        const safeRefreshHubAudience = async (hubCh: string): Promise<void> => {
+          if (refreshingHubChannels.has(hubCh)) return;
+          refreshingHubChannels.add(hubCh);
+          try {
+            await registry.refreshAudience(hubCh, client, rootAc.signal);
+          } finally {
+            refreshingHubChannels.delete(hubCh);
+          }
+        };
 
         // Register enabled external channels (Shadow mode uses non-networked blocked plugins!)
         const slackCfg = cfg.channelsConfig.slack;
@@ -253,6 +298,7 @@ async function main(): Promise<void> {
                   : {}),
                 mediaDir: slackCfg.mediaDir ?? join(homedir(), '.cache', 'sheepdog-media'),
                 ...(slackCfg.apiBaseUrl !== undefined ? { apiBaseUrl: slackCfg.apiBaseUrl } : {}),
+                locale: effectiveLocale,
                 ...(cfg.slackInternalUserIds.length > 0
                   ? { internalUserIds: cfg.slackInternalUserIds }
                   : {}),
@@ -283,7 +329,7 @@ async function main(): Promise<void> {
                   process.stderr.write(
                     `${JSON.stringify({ level: 'warn', event: 'hub_owner_only_revoked', hubChannelId: hubCh, reason: redactor.redact(reason) })}\n`,
                   );
-                  void registry.refreshAudience(hubCh, client, rootAc.signal).catch(() => undefined);
+                  void safeRefreshHubAudience(hubCh).catch(() => undefined);
                 },
                 redactor,
               });
@@ -327,7 +373,9 @@ async function main(): Promise<void> {
 
         const larkCfg = cfg.channelsConfig.lark;
         if (larkCfg?.enabled === true) {
-          if (larkCfg.shadowOutbound === true) {
+          larkInboundMode = larkCfg.inboundMode ?? 'bot_ws_only';
+          // P0-2: Force shadow outbound whenever `inboundMode === 'user_poll_shadow'` even if `shadowOutbound` wasn't explicitly set!
+          if (larkCfg.shadowOutbound === true || larkInboundMode === 'user_poll_shadow') {
             shadowPlatforms.add('lark');
           }
           if (cfg.shadowMode) {
@@ -337,7 +385,6 @@ async function main(): Promise<void> {
             const appSecret = resolveEnvRef(larkCfg.appSecretRef, redactor);
             const encryptKey = resolveEnvRef(larkCfg.encryptKeyRef, redactor);
             const verificationToken = resolveEnvRef(larkCfg.verificationTokenRef, redactor);
-            const inboundMode = larkCfg.inboundMode ?? 'bot_ws_only';
             const userTransport =
               larkCfg.userTransport === 'lark-cli'
                 ? createLarkCliUserTransport({
@@ -345,10 +392,10 @@ async function main(): Promise<void> {
                     redactor,
                   })
                 : undefined;
-            const hasBotCreds = appId !== undefined && appSecret !== undefined;
+            larkHasBotCreds = appId !== undefined && appSecret !== undefined;
             const canRunUserPollShadow =
-              inboundMode === 'user_poll_shadow' && userTransport !== undefined;
-            if (hasBotCreds || canRunUserPollShadow) {
+              larkInboundMode === 'user_poll_shadow' && userTransport !== undefined;
+            if (larkHasBotCreds || canRunUserPollShadow) {
               const larkSpoolRef = spool;
               const plugin = createLarkChannelPlugin({
                 appId: appId ?? 'shadow_user_poll_only',
@@ -356,6 +403,7 @@ async function main(): Promise<void> {
                 ...(encryptKey !== undefined ? { encryptKey } : {}),
                 ...(verificationToken !== undefined ? { verificationToken } : {}),
                 ...(larkCfg.apiBaseUrl !== undefined ? { apiBaseUrl: larkCfg.apiBaseUrl } : {}),
+                locale: effectiveLocale,
                 ...(larkCfg.ownerOpenId !== undefined ? { ownerOpenId: larkCfg.ownerOpenId } : {}),
                 ...(larkCfg.ownerBotDmChannelId !== undefined
                   ? { ownerBotDmChannelId: larkCfg.ownerBotDmChannelId }
@@ -364,7 +412,7 @@ async function main(): Promise<void> {
                   ? { topicGroupChannelId: larkCfg.topicGroupChannelId }
                   : {}),
                 ...(userTransport !== undefined ? { userTransport } : {}),
-                inboundMode,
+                inboundMode: larkInboundMode,
                 pollIntervalMs: (larkCfg.pollIntervalSeconds ?? 25) * 1_000,
                 overlapMs: (larkCfg.overlapSeconds ?? 180) * 1_000,
                 ignoreMutedChats: larkCfg.ignoreMutedChats !== false,
@@ -373,6 +421,17 @@ async function main(): Promise<void> {
                 mediaMaxBytes: larkCfg.mediaMaxBytes ?? 20 * 1024 * 1024,
                 getWatermark: () => larkSpoolRef.getCursor('lark:watermark'),
                 setWatermark: (iso: string) => larkSpoolRef.setCursor('lark:watermark', iso),
+                getSelfAckReactionIds: () =>
+                  parseStoredStringArrayCursor(larkSpoolRef.getCursor('lark:self_ack_ids')),
+                setSelfAckReactionIds: (ids: readonly string[]) => {
+                  larkSpoolRef.setCursor('lark:self_ack_ids', JSON.stringify(ids.slice(-500)));
+                },
+                onHubOwnerOnlyRevoked: (hubCh, reason) => {
+                  process.stderr.write(
+                    `${JSON.stringify({ level: 'warn', event: 'hub_owner_only_revoked', hubChannelId: hubCh, reason: redactor.redact(reason) })}\n`,
+                  );
+                  void safeRefreshHubAudience(hubCh).catch(() => undefined);
+                },
                 onMediaDownloaded: (signalId, attachment) => {
                   try {
                     const mediaIndexPath = join(cfg.dataDir, 'media-attachments.jsonl');
@@ -485,32 +544,35 @@ async function main(): Promise<void> {
             const canonicalHub = configuredHub.startsWith('slack:')
               ? configuredHub
               : `slack:${configuredHub}`;
-            await registry.refreshAudience(canonicalHub, client, rootAc.signal).catch(() => undefined);
+            await safeRefreshHubAudience(canonicalHub).catch(() => undefined);
+            if (!periodicHubChannels.includes(canonicalHub)) {
+              periodicHubChannels.push(canonicalHub);
+            }
           }
         }
 
-        if (larkCfg?.enabled === true && !cfg.shadowMode) {
+        // P0-1 & P0-2: NEVER blindly pin ambiguous Lark `oc_*` channels as `isOwnerBotDm: true`,
+        // and NEVER make startup HTTP calls when `inboundMode === 'user_poll_shadow'` or bot creds are missing!
+        if (
+          larkCfg?.enabled === true &&
+          !cfg.shadowMode &&
+          larkHasBotCreds &&
+          larkInboundMode !== 'user_poll_shadow'
+        ) {
           const configuredLarkDm = larkCfg.ownerBotDmChannelId;
           if (configuredLarkDm !== undefined && configuredLarkDm.trim().length > 0) {
             const canonicalLarkDm = configuredLarkDm.trim().startsWith('lark:')
               ? configuredLarkDm.trim()
               : `lark:${configuredLarkDm.trim()}`;
-            if (!resolvedOwnerBotDmChannelIds.includes(canonicalLarkDm)) {
+            const dmFact = await registry
+              .refreshAudience(canonicalLarkDm, client, rootAc.signal)
+              .catch(() => null);
+            if (
+              dmFact?.isOwnerBotDm === true &&
+              !resolvedOwnerBotDmChannelIds.includes(canonicalLarkDm)
+            ) {
               resolvedOwnerBotDmChannelIds.push(canonicalLarkDm);
             }
-            await client
-              .audienceUpsert({
-                channelId: canonicalLarkDm,
-                channelKind: 'dm',
-                hasExternalOrg: false,
-                memberCount: 2,
-                ownerOnly: true,
-                isOwnerBotDm: true,
-                checkedWithTokenKind: 'bot',
-                observedAt: Date.now(),
-                ttlMs: 3_600_000,
-              })
-              .catch(() => undefined);
           }
           // Probe configured Lark Topic Group Hub on startup so audience_cache is populated Fail-Closed!
           const configuredLarkHub = larkCfg.topicGroupChannelId;
@@ -518,9 +580,10 @@ async function main(): Promise<void> {
             const canonicalLarkHub = configuredLarkHub.trim().startsWith('lark:')
               ? configuredLarkHub.trim()
               : `lark:${configuredLarkHub.trim()}`;
-            await registry
-              .refreshAudience(canonicalLarkHub, client, rootAc.signal)
-              .catch(() => undefined);
+            await safeRefreshHubAudience(canonicalLarkHub).catch(() => undefined);
+            if (!periodicHubChannels.includes(canonicalLarkHub)) {
+              periodicHubChannels.push(canonicalLarkHub);
+            }
           }
         }
 
@@ -557,6 +620,7 @@ async function main(): Promise<void> {
             }));
             return {
               seq: Math.max(stateRes.seq, inspectRes.seq),
+              locale: effectiveLocale,
               shadowMode: cfg.shadowMode,
               ownerPartyId: cfg.ownerPartyId,
               daemonHealthy: healthRes !== null,
@@ -681,8 +745,24 @@ async function main(): Promise<void> {
             host: '127.0.0.1',
             port: cfg.webPort,
             backend,
+            locale: effectiveLocale,
           });
           await client.webRegisterEndpoint({ webUrl: webServer.baseUrl }).catch(() => undefined);
+        }
+
+        // P0-3: Periodic Hub / Topic Group ownerOnly re-verification (< audienceTtlMs)
+        if (!cfg.shadowMode && periodicHubChannels.length > 0) {
+          hubRefreshTimer = setInterval(() => {
+            if (rootAc.signal.aborted) return;
+            for (const hubCh of periodicHubChannels) {
+              void safeRefreshHubAudience(hubCh).catch((err: unknown) => {
+                process.stderr.write(
+                  `${JSON.stringify({ level: 'warn', event: 'hub_reverify_error', hubChannelId: hubCh, error: redactor.redactError(err) })}\n`,
+                );
+              });
+            }
+          }, HUB_REVERIFY_INTERVAL_MS);
+          hubRefreshTimer.unref();
         }
 
         spoolDrainTimer = setInterval(() => {

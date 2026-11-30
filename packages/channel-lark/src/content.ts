@@ -27,7 +27,7 @@ const SAFE_IMG_KEY_RE = /^img_[A-Za-z0-9_-]{4,80}$/;
 const LARK_IMAGE_REF_RE =
   /!\[[^\]\n]*\]\((img_[A-Za-z0-9_-]{4,80})\)|\[Image:\s*(img_[A-Za-z0-9_-]{4,80})\]|\(img_key:(img_[A-Za-z0-9_-]{4,80})\)/g;
 
-const AT_TAG_RE = /<at\s+(?:id|user_id)=["']?([A-Za-z0-9_]+)["']?\s*>[^<]*<\/at>/gi;
+const AT_TAG_RE = /<at\s+(?:id|user_id)=["']?([A-Za-z0-9_-]+)["']?\s*>[^<]*<\/at>/gi;
 const RENDERED_MENTION_RE = /@[^@\s()]+?\((ou_[A-Za-z0-9_-]{4,80})\)/g;
 const CARD_TITLE_SUB_RE = /^<card\s+title="(.*?)"\s+subtitle="([^\n]*)">$/;
 const CARD_TITLE_RE = /^<card\s+title="(.*)">$/;

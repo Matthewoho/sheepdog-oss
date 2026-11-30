@@ -25,6 +25,7 @@ export const CliConfigSchema = z
   .object({
     version: z.literal(1),
     ownerPartyId: z.string().min(1).default('owner'),
+    locale: z.enum(['en', 'zh-CN']).optional(),
     profilePath: z.string().min(1).optional(),
     loopsDir: z.string().min(1).optional(),
     lambDir: z.string().min(1).optional(),

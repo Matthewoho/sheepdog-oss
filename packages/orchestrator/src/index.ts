@@ -6,6 +6,7 @@ export {
 } from './observe.js';
 export {
   SheepdogOrchestrator,
+  type OrchestratorLocale,
   type PartyPoolConfig,
   type SheepdogOrchestratorOptions,
 } from './orchestrator.js';

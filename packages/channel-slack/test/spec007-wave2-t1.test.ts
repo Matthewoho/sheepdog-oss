@@ -18,6 +18,7 @@ import {
   createSlackChannelPlugin,
   downloadSlackMediaSafe,
   isSafeSlackMediaUrl,
+  markdownToSlackMrkdwn,
   normalizeSlackEvent,
   renderJsonRenderSpecToSlack,
   sortSlackActionButtons,
@@ -1019,5 +1020,63 @@ describe('Spec 007 Wave 2a/2b T1 Falsification & Slack Dual-Token Parity', () =>
     expect(serialized).toContain('*第一行摘要*\\n*第二行摘要*');
     // CJK-adjacent backticks padded cleanly so Slack parses code chips
     expect(serialized).toContain('`svc-grpc` 、 `svc-http`');
+  });
+
+  it('Goal 2: pads CJK bold boundaries in markdownToSlackMrkdwn, sets expand: true on primary section blocks, and renders en vs zh-CN labels', () => {
+    expect(markdownToSlackMrkdwn('• **入口 QPS**：1m 峰 **12.1 QPS**（峰值）')).toBe(
+      '• *入口 QPS* ：1m 峰 *12.1 QPS* （峰值）',
+    );
+    expect(markdownToSlackMrkdwn('**入口 QPS**: 12.1')).toBe('*入口 QPS* : 12.1');
+    expect(markdownToSlackMrkdwn('**bold**: 12.1')).toBe('*bold*: 12.1');
+    expect(markdownToSlackMrkdwn('**甲**、**乙**')).toBe('*甲* 、 *乙*');
+    expect(markdownToSlackMrkdwn('这是**重点**内容')).toBe('这是 *重点* 内容');
+    expect(markdownToSlackMrkdwn('`**不该变**` 与 **应该变**：1')).toBe(
+      '`**不该变**` 与 *应该变* ：1',
+    );
+    expect(markdownToSlackMrkdwn('```\n**代码里**：不变\n```')).toBe('```\n**代码里**：不变\n```');
+
+    const baseMsg = {
+      outboxId: 'ob_i18n_slack_1',
+      kind: 'approval_card' as const,
+      channelId: 'slack:D0TESTDM01',
+      externalChannelId: 'D0TESTDM01',
+      idempotencyKey: 'ob_i18n_slack_1',
+      title: 'Approval needed: Reply',
+      partyId: 'worker-a',
+      targetChannelId: 'slack:D0TESTCOL01',
+      audienceLabel: 'DM · 2 members',
+      summary: 'Summary line',
+      body: 'Line 1\nLine 2\nLine 3\nLine 4\nLine 5',
+      actionButtons: [
+        { tokenId: 'act_1', actionKind: 'approve' as const, label: 'Approve once' },
+        { tokenId: 'act_2', actionKind: 'deny' as const, label: 'Deny' },
+      ],
+    };
+
+    const enPayload = buildSlackBlocks(baseMsg);
+    expect(enPayload.attachments).toBeUndefined();
+    const enSections = enPayload.blocks.filter((b) => Reflect.get(b, 'type') === 'section');
+    expect(enSections.length).toBeGreaterThan(0);
+    for (const sec of enSections) {
+      expect(Reflect.get(sec, 'expand')).toBe(true);
+    }
+    const enJson = JSON.stringify(enPayload.blocks);
+    expect(enJson).toContain('From *worker-a*');
+    expect(enJson).toContain('To DM (`D0TESTCOL01`)');
+
+    const zhPayload = buildSlackBlocks(
+      { ...baseMsg, title: '待确认代回', audienceLabel: '私聊 · 2 人' },
+      { locale: 'zh-CN' },
+    );
+    expect(zhPayload.attachments).toBeUndefined();
+    const zhSections = zhPayload.blocks.filter((b) => Reflect.get(b, 'type') === 'section');
+    expect(zhSections.length).toBeGreaterThan(0);
+    for (const sec of zhSections) {
+      expect(Reflect.get(sec, 'expand')).toBe(true);
+    }
+    const zhJson = JSON.stringify(zhPayload.blocks);
+    expect(zhJson).toContain('来自 *worker-a*');
+    expect(zhJson).toContain('发往 私聊 (`D0TESTCOL01`)');
+    expect(zhJson).not.toContain('From *worker-a*');
   });
 });

@@ -262,7 +262,7 @@ describe('Spec 008 Wave 0 Orchestrator Multi-Platform Routing (1A), Semantic Rea
       expect(larkMirror?.channelId).toBe('lark:oc_test_topic_hub_01');
       expect(slackMirror?.channelId).toBe('slack:C0TESTHUB1');
 
-      // Verify Semantic Ack Reactions: Lark -> 'Get', Slack -> 'eyes'
+      // Verify Semantic Ack Reactions: Lark -> 'Get' (with identityMode='user' on colleague p2p DM!), Slack -> 'eyes'
       const larkAckRow = inspectAfterOpen.entries.find(
         (e) => e.outboxId === 'react:ack:sig:lark:col1',
       );
@@ -271,7 +271,9 @@ describe('Spec 008 Wave 0 Orchestrator Multi-Platform Routing (1A), Semantic Rea
       );
       expect(larkAckRow).toBeDefined();
       expect(slackAckRow).toBeDefined();
-      expect(Reflect.get(JSON.parse(larkAckRow!.reactionOpJson!) as object, 'emoji')).toBe('Get');
+      const larkAckOp: unknown = JSON.parse(larkAckRow!.reactionOpJson!);
+      expect(Reflect.get(larkAckOp as object, 'emoji')).toBe('Get');
+      expect(Reflect.get(larkAckOp as object, 'identityMode')).toBe('user');
       expect(Reflect.get(JSON.parse(slackAckRow!.reactionOpJson!) as object, 'emoji')).toBe('eyes');
 
       // 2. Hand off both items -> handoff notices MUST follow each item's source platform (1A)!
@@ -340,6 +342,7 @@ describe('Spec 008 Wave 0 Orchestrator Multi-Platform Routing (1A), Semantic Rea
       expect(Reflect.get(larkRmOp as object, 'action')).toBe('remove');
       expect(Reflect.get(larkRmOp as object, 'emoji')).toBe('Get');
       expect(Reflect.get(larkRmOp as object, 'reactionId')).toBe('lark_react_888');
+      expect(Reflect.get(larkRmOp as object, 'identityMode')).toBe('user');
 
       // 4. Owner commands on Lark surfaces:
       // 4a. Unverified Lark public group -> MUST NOT execute '停'
@@ -440,6 +443,176 @@ describe('Spec 008 Wave 0 Orchestrator Multi-Platform Routing (1A), Semantic Rea
       ).toBe('lark:oc_test_owner_dm_01');
 
       await orch.stop();
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('Audit P1-1 & Goal 2: stages identityMode=user for Lark @owner/@all group acks, survives restart on removal, and localizes zh-CN Hub index/mirrors', async () => {
+    const dataDir = makeTempDir('sd2-w0-orch-p11-zh-');
+    const profile = makeDualPlatformProfile();
+    const now = Date.parse('2026-11-30T15:00:00+08:00');
+
+    const daemon = await startGatedDaemon({
+      dataDir,
+      clock: () => now,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      gate: {
+        profile,
+        profileStateDir: dataDir,
+        locale: 'zh-CN',
+        approvalChannelIds: [
+          'web:control',
+          'lark:oc_test_owner_dm_01',
+          'lark:oc_test_topic_hub_01',
+        ],
+      },
+    });
+
+    try {
+      const adminClient = new SheepdogClient({ dataDir, token: addToken(dataDir, 'system:admin').token });
+      const ownerClient = new SheepdogClient({ dataDir, token: addToken(dataDir, 'party:owner').token });
+      const chClient = new SheepdogClient({ dataDir, token: addToken(dataDir, 'system:channel').token });
+      const orchClient = new SheepdogClient({ dataDir, token: addToken(dataDir, 'system:orchestrator').token });
+
+      const plan = compileProfileSyncCommands(initialState(), profile, 0);
+      expect(plan.ok).toBe(true);
+      if (plan.ok) {
+        for (const cmd of plan.commands) {
+          await adminClient.submit({ id: cmd.id, type: cmd.type, actor: 'system', payload: cmd.payload });
+        }
+      }
+
+      await chClient.audienceUpsert({
+        channelId: 'lark:oc_test_owner_dm_01',
+        channelKind: 'dm',
+        hasExternalOrg: false,
+        memberCount: 2,
+        ownerOnly: true,
+        isOwnerBotDm: true,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: 3_600_000,
+      });
+      await chClient.audienceUpsert({
+        channelId: 'lark:oc_test_topic_hub_01',
+        channelKind: 'topic_group',
+        hasExternalOrg: false,
+        memberCount: 2,
+        ownerOnly: true,
+        isOwnerBotDm: false,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: 3_600_000,
+      });
+
+      const orch1 = new SheepdogOrchestrator({
+        dataDir,
+        client: orchClient,
+        profile,
+        hosts: new Map(),
+        ownerBotDmChannelIds: ['lark:oc_test_owner_dm_01'],
+        defaultOwnerNoticeChannelId: 'lark:oc_test_owner_dm_01',
+        ownerRoutingMode: 'source_follows',
+        locale: 'zh-CN',
+        clock: () => now,
+      });
+      await orch1.initialize();
+
+      // Ingest a Lark group signal mentioning the owner (`at_me`)
+      const grpMentionMsg = '@Owner please take a look at the release checklist';
+      await chClient.signalIngest(
+        {
+          id: 'ing-lark-grp-atme',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: 'sig:lark:grp_atme',
+              source: 'lark',
+              sourceId: 'lark:oc_test_proj_grp:om_test_grp_001',
+              channel: { id: 'lark:oc_test_proj_grp', kind: 'group' },
+              sender: { ref: 'ou_test_col_1', kind: 'human' },
+              sentAt: now + 1,
+              refs: { mentions: ['ou_test_owner_01'] },
+              contentType: 'text',
+              bodyHash: sha256(grpMentionMsg),
+              bodyBytes: Buffer.byteLength(grpMentionMsg),
+            },
+          },
+        },
+        grpMentionMsg,
+      );
+
+      await orch1.stepOnce();
+      await orch1.stepOnce();
+
+      const inspect1 = await chClient.outboxInspect({ limit: 100 });
+      const grpAck = inspect1.entries.find((e) => e.outboxId === 'react:ack:sig:lark:grp_atme');
+      expect(grpAck).toBeDefined();
+      const grpAckOp: unknown = JSON.parse(grpAck!.reactionOpJson!);
+      expect(Reflect.get(grpAckOp as object, 'emoji')).toBe('Get');
+      expect(Reflect.get(grpAckOp as object, 'identityMode')).toBe('user');
+
+      // Goal 2 zh-CN: Hub pinned index & Hub item mirror use Chinese headings/fields
+      const hubIndex = inspect1.entries.find((e) => e.upsertKey === 'hub:pinned_index');
+      expect(hubIndex).toBeDefined();
+      const hubIndexPayload: unknown = JSON.parse(hubIndex!.payloadJson);
+      expect(Reflect.get(hubIndexPayload as object, 'title')).toBe('Sheepdog Hub 聚合台索引');
+
+      const st1 = StateSchema.parse((await adminClient.queryState()).state);
+      const grpItem = listItems(st1).find((i) => i.signals.includes('sig:lark:grp_atme'));
+      expect(grpItem).toBeDefined();
+      const hubItemMirror = inspect1.entries.find((e) => e.upsertKey === `hub:item:${grpItem!.id}`);
+      expect(hubItemMirror).toBeDefined();
+      const hubMirrorPayload: unknown = JSON.parse(hubItemMirror!.payloadJson);
+      expect(String(Reflect.get(hubMirrorPayload as object, 'body'))).toContain('负责席位:');
+
+      // Ack the reaction delivery with reactionId, stop orch1, and restart a FRESH orch2 on same dataDir!
+      const epoch = await chClient.outboxOpenEpoch({ workerId: 'test-w0-orch-restart' });
+      await chClient.outboxClaim({ epoch: epoch.epoch, channelPrefixes: ['lark:'], limit: 50 });
+      await chClient.outboxAck({
+        outboxId: 'react:ack:sig:lark:grp_atme',
+        epoch: epoch.epoch,
+        externalChannelId: 'oc_test_proj_grp',
+        externalMessageId: 'reaction:lark_react_restart_999',
+      });
+      await orch1.stop();
+
+      const orch2 = new SheepdogOrchestrator({
+        dataDir,
+        client: orchClient,
+        profile,
+        hosts: new Map(),
+        ownerBotDmChannelIds: ['lark:oc_test_owner_dm_01'],
+        defaultOwnerNoticeChannelId: 'lark:oc_test_owner_dm_01',
+        ownerRoutingMode: 'source_follows',
+        locale: 'zh-CN',
+        clock: () => now + 1000,
+      });
+      await orch2.initialize();
+
+      const stBeforeClose = StateSchema.parse((await adminClient.queryState()).state);
+      const liveRev = getItem(stBeforeClose, grpItem!.id)!.rev;
+      await ownerClient.submit({
+        id: 'close-grp-atme',
+        type: 'item.close',
+        actor: 'owner',
+        expectedRev: liveRev,
+        payload: { itemId: grpItem!.id, reason: 'done', terminateOpen: true },
+      });
+      await orch2.stepOnce();
+
+      const inspect2 = await chClient.outboxInspect({ limit: 100 });
+      const rmAck = inspect2.entries.find((e) => e.outboxId === 'react:ack:rm:sig:lark:grp_atme');
+      expect(rmAck).toBeDefined();
+      const rmAckOp: unknown = JSON.parse(rmAck!.reactionOpJson!);
+      expect(Reflect.get(rmAckOp as object, 'action')).toBe('remove');
+      expect(Reflect.get(rmAckOp as object, 'reactionId')).toBe('lark_react_restart_999');
+      expect(Reflect.get(rmAckOp as object, 'identityMode')).toBe('user');
+
+      await orch2.stop();
     } finally {
       await daemon.stop();
     }

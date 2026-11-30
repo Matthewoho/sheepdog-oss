@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { SheepdogClient } from '@sheepdog/client';
 import type { HostKind, HostPlugin } from '@sheepdog/delivery';
 import { AntigravityDesktopHost, type AgentApiEnv } from '@sheepdog/host-antigravity';
-import { SheepdogOrchestrator } from '@sheepdog/orchestrator';
+import { SheepdogOrchestrator, type OrchestratorLocale } from '@sheepdog/orchestrator';
 import { loadConfiguredProfile } from './config.js';
 
 function isExecutable(p: string): boolean {
@@ -117,6 +117,7 @@ function discoverAntigravityDesktopEnv(): Promise<AgentApiEnv> {
 interface OrchestratorWorkerBootstrap {
   readonly dataDir: string;
   readonly orchestratorToken: string;
+  readonly locale?: OrchestratorLocale;
   readonly profilePath?: string;
   readonly loopsDir?: string;
   readonly lambDir?: string;
@@ -144,6 +145,7 @@ function parseBootstrap(raw: string): OrchestratorWorkerBootstrap {
     throw new Error('dataDir and orchestratorToken are required in orchestrator bootstrap');
   }
   const profilePath: unknown = Reflect.get(parsed, 'profilePath');
+  const localeVal: unknown = Reflect.get(parsed, 'locale');
   const loopsDir: unknown = Reflect.get(parsed, 'loopsDir');
   const lambDir: unknown = Reflect.get(parsed, 'lambDir');
   const ownerBotDmChannelId: unknown = Reflect.get(parsed, 'ownerBotDmChannelId');
@@ -156,6 +158,7 @@ function parseBootstrap(raw: string): OrchestratorWorkerBootstrap {
   return {
     dataDir: dataDir.trim(),
     orchestratorToken: orchestratorToken.trim(),
+    ...(localeVal === 'en' || localeVal === 'zh-CN' ? { locale: localeVal } : {}),
     ...(typeof profilePath === 'string' && profilePath.trim().length > 0
       ? { profilePath: profilePath.trim() }
       : {}),
@@ -290,6 +293,7 @@ async function main(): Promise<void> {
           profile,
           hosts,
           defaultHostKind: 'antigravity-desktop',
+          ...(cfg.locale !== undefined ? { locale: cfg.locale } : {}),
           ...(cfg.loopsDir !== undefined ? { loopsDir: cfg.loopsDir } : {}),
           ...(cfg.lambDir !== undefined ? { lambDir: cfg.lambDir } : {}),
           ...(cfg.ownerBotDmChannelId !== undefined

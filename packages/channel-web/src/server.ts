@@ -5,7 +5,11 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
-import { parseCanonicalChannelId } from '@sheepdog/channel';
+import {
+  normalizeSheepdogLocale,
+  parseCanonicalChannelId,
+  type SheepdogLocale,
+} from '@sheepdog/channel';
 import { APP_CSS, APP_JS, INDEX_HTML } from './assets.js';
 import type { WebWorkbenchBackend } from './types.js';
 
@@ -23,6 +27,7 @@ export interface WebServerOptions {
   readonly port?: number;
   readonly backend: WebWorkbenchBackend;
   readonly redeemTtlMs?: number;
+  readonly locale?: SheepdogLocale;
 }
 
 export interface WebServerHandle {
@@ -126,6 +131,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   }
   const requestedPort = options.port ?? 0;
   const redeemTtlMs = options.redeemTtlMs ?? DEFAULT_REDEEM_TTL_MS;
+  const effectiveLocale = normalizeSheepdogLocale(options.locale);
   const sessionToken = randomBytes(32).toString('hex');
   const redeemCodes = new Map<string, number>();
   const sseClients = new Set<ServerResponse>();
@@ -217,13 +223,13 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
         }
         if (matchedKey !== null) {
           redeemCodes.delete(matchedKey);
-          sendJson(res, 200, { token: sessionToken });
+          sendJson(res, 200, { token: sessionToken, locale: effectiveLocale });
           return;
         }
         if (options.backend.redeemBootstrapCode !== undefined) {
           const validFromDaemon = await options.backend.redeemBootstrapCode(codeVal);
           if (validFromDaemon) {
-            sendJson(res, 200, { token: sessionToken });
+            sendJson(res, 200, { token: sessionToken, locale: effectiveLocale });
             return;
           }
         }
@@ -245,7 +251,10 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     if (method === 'GET' && urlPath === '/api/state') {
       try {
         const state = await options.backend.getState();
-        sendJson(res, 200, state);
+        sendJson(res, 200, {
+          ...state,
+          locale: state.locale ?? effectiveLocale,
+        });
       } catch (err) {
         sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }

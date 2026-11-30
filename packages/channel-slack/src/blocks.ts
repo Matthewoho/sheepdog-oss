@@ -1,8 +1,10 @@
 import {
+  getSheepdogMessages,
   sanitizeCardText,
   type ChannelActionButton,
   type ChannelCardUpdate,
   type OutboundMessage,
+  type SheepdogLocale,
 } from '@sheepdog/channel';
 import { renderJsonRenderSpecToSlack } from './json-render.js';
 
@@ -49,9 +51,24 @@ function escapeSlackMrkdwn(raw: string): string {
   return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+const CJK_BOLD_BOUNDARY_RE = /[、，。：；（）【】《》！？「」『』“”‘’\u4e00-\u9fff]/;
+const HAS_CJK_RE = /[\u4e00-\u9fff]/;
+
+function padSlackBoldBoundaries(segment: string): string {
+  return segment.replace(/\*(\S(?:[^\n*]*\S)?)\*/g, (match, inner: string, offset: number, full: string) => {
+    const prev = offset > 0 ? (full[offset - 1] ?? '') : '';
+    const next = full[offset + match.length] ?? '';
+    const needsLeadingSpace = prev.length > 0 && CJK_BOLD_BOUNDARY_RE.test(prev);
+    const needsTrailingSpace =
+      next.length > 0 &&
+      (CJK_BOLD_BOUNDARY_RE.test(next) || (next === ':' && HAS_CJK_RE.test(inner)));
+    return `${needsLeadingSpace ? ' ' : ''}${match}${needsTrailingSpace ? ' ' : ''}`;
+  });
+}
+
 /**
  * Converts common Markdown into clean Slack `mrkdwn` so cards never leak broken `**bold**`,
- * multi-line `*summary*` stars, or CJK-glued literal backticks.
+ * multi-line `*summary*` stars, CJK-glued bold stars, or CJK-glued literal backticks.
  */
 export function markdownToSlackMrkdwn(raw: string): string {
   const escaped = escapeSlackMrkdwn(raw);
@@ -66,14 +83,28 @@ export function markdownToSlackMrkdwn(raw: string): string {
     if (inFence) {
       return line;
     }
-    let out = line;
     // Headings `### Title` -> `*Title*`
-    out = out.replace(/^\s*#{1,6}\s+(.+?)\s*$/, (_m, heading: string) => `*${heading.replace(/\*\*/g, '')}*`);
-    // Standard Markdown bold `**text**` -> Slack `*text*` (single-line safe)
-    out = out.replace(/\*\*([^\n*]+?)\*\*/g, '*$1*');
-    // Pad CJK/punctuation-glued inline backticks so Slack parses every code chip cleanly
-    out = out.replace(/([、，。：；（）【】《》\u4e00-\u9fff])(`[^`\n]+`)/g, '$1 $2');
-    out = out.replace(/(`[^`\n]+`)([、，。：；（）【】《》\u4e00-\u9fff])/g, '$1 $2');
+    if (/^\s*#{1,6}\s+(.+?)\s*$/.test(line)) {
+      return line.replace(/^\s*#{1,6}\s+(.+?)\s*$/, (_m, heading: string) => `*${heading.replace(/\*\*/g, '')}*`);
+    }
+    // Split out inline code spans in ONE pass so bold conversion & CJK boundary padding
+    // never corrupt code chips or cross-match closing/opening backticks containing CJK text.
+    const parts = line.split(/(`[^`\n]+`)/g);
+    const out = parts
+      .map((part, idx) => {
+        if (idx % 2 === 1) {
+          const prev = parts[idx - 1] ?? '';
+          const next = parts[idx + 1] ?? '';
+          const prevCh = prev.length > 0 ? (prev[prev.length - 1] ?? '') : '';
+          const nextCh = next.length > 0 ? (next[0] ?? '') : '';
+          const lead = prevCh.length > 0 && CJK_BOLD_BOUNDARY_RE.test(prevCh) ? ' ' : '';
+          const trail = nextCh.length > 0 && CJK_BOLD_BOUNDARY_RE.test(nextCh) ? ' ' : '';
+          return `${lead}${part}${trail}`;
+        }
+        const withSlackBold = part.replace(/\*\*([^\n*]+?)\*\*/g, '*$1*');
+        return padSlackBoldBoundaries(withSlackBold);
+      })
+      .join('');
     return out;
   });
   return converted.join('\n');
@@ -91,7 +122,11 @@ function formatBoldLinesSlack(raw: string): string {
     .join('\n');
 }
 
-function formatSlackChannelRef(raw: string, displayLabel?: string): string {
+function formatSlackChannelRef(
+  raw: string,
+  displayLabel?: string,
+  locale?: SheepdogLocale,
+): string {
   if (displayLabel !== undefined && displayLabel.trim().length > 0) {
     return escapeSlackMrkdwn(sanitizeCardText(displayLabel).trim());
   }
@@ -102,7 +137,7 @@ function formatSlackChannelRef(raw: string, displayLabel?: string): string {
   }
   const dmMatch = /^(?:slack:)?(D[A-Z0-9]{4,32})$/.exec(clean);
   if (dmMatch !== null && dmMatch[1] !== undefined) {
-    return `私聊 (\`${dmMatch[1]}\`)`;
+    return getSheepdogMessages(locale).dmWithId(dmMatch[1]);
   }
   return `\`${escapeSlackMrkdwn(clean)}\``;
 }
@@ -187,6 +222,7 @@ function buildActionElements(buttons: readonly ChannelActionButton[]): readonly 
 export function clampSlackBlocksToLimit(
   blocks: readonly Record<string, unknown>[],
   maxBlocks: number = SLACK_MAX_BLOCKS,
+  locale?: SheepdogLocale,
 ): readonly Record<string, unknown>[] {
   if (blocks.length <= maxBlocks) {
     return blocks;
@@ -199,7 +235,7 @@ export function clampSlackBlocksToLimit(
       elements: [
         {
           type: 'mrkdwn',
-          text: `_... truncated (${String(blocks.length - keep)} more blocks omitted; inspect full view in Web workbench)_`,
+          text: getSheepdogMessages(locale).blocksTruncatedNotice(blocks.length - keep),
         },
       ],
     },
@@ -228,8 +264,9 @@ function resolveCardColor(message: OutboundMessage): string | undefined {
  * - Attaches `metadata.event_payload.{outbox_id, channel_id}` for strict self-echo verification (U-028).
  */
 export interface BuildSlackBlocksOptions {
-  /** Optional human-readable target channel label (e.g. `私聊 · Alice`) so approval cards never expose raw `D...` IDs. */
+  /** Optional human-readable target channel label (e.g. `DM · Alice`) so approval cards never expose raw `D...` IDs. */
   readonly targetChannelLabel?: string;
+  readonly locale?: SheepdogLocale;
 }
 
 export function buildSlackBlocks(
@@ -279,6 +316,7 @@ export function buildSlackBlocks(
     };
   }
 
+  const msgs = getSheepdogMessages(options?.locale);
   const blocks: Record<string, unknown>[] = [];
   const safeTitle = message.title !== undefined ? sanitizeCardText(message.title) : undefined;
   const safeSummary = message.summary !== undefined ? sanitizeCardText(message.summary) : undefined;
@@ -296,14 +334,16 @@ export function buildSlackBlocks(
     });
   }
 
-  // Structured metadata bar for approval cards (clean concise Chinese context row + divider)
+  // Structured metadata bar for approval cards (clean localized context row + divider)
   if (message.kind === 'approval_card') {
     const metaParts: string[] = [];
     if (message.partyId !== undefined && message.partyId.trim().length > 0) {
-      metaParts.push(`来自 *${escapeSlackMrkdwn(sanitizeCardText(message.partyId))}*`);
+      metaParts.push(`${msgs.metaFrom} *${escapeSlackMrkdwn(sanitizeCardText(message.partyId))}*`);
     }
     if (message.targetChannelId !== undefined && message.targetChannelId.trim().length > 0) {
-      metaParts.push(`发往 ${formatSlackChannelRef(message.targetChannelId, options?.targetChannelLabel)}`);
+      metaParts.push(
+        `${msgs.metaTo} ${formatSlackChannelRef(message.targetChannelId, options?.targetChannelLabel, options?.locale)}`,
+      );
     }
     if (message.audienceLabel !== undefined && message.audienceLabel.trim().length > 0) {
       metaParts.push(escapeSlackMrkdwn(sanitizeCardText(message.audienceLabel)));
@@ -336,10 +376,20 @@ export function buildSlackBlocks(
 
   // Split very long multi-paragraph index cards across sections cleanly before clamping at 50 blocks
   const combinedText = lines.join('\n\n');
+  const color = resolveCardColor(message);
+  // Slack aggressively auto-collapses legacy `attachments` taller than ~5 lines into double "Show more"
+  // links, hiding action buttons and hurting readability. Keep colored `attachments` ONLY for compact
+  // cards (<= 280 chars and <= 4 lines); render fuller cards as clean top-level `blocks` with `expand: true`!
+  const bodyLineCount = combinedText.length === 0 ? 0 : combinedText.split('\n').length;
+  const useColoredAttachment =
+    color !== undefined && combinedText.length <= 280 && bodyLineCount <= 4;
+  const sectionExpandField = useColoredAttachment ? {} : { expand: true };
+
   if (combinedText.length > 0) {
     if (combinedText.length <= SLACK_SECTION_MAX_CHARS) {
       blocks.push({
         type: 'section',
+        ...sectionExpandField,
         text: {
           type: 'mrkdwn',
           text: combinedText,
@@ -356,6 +406,7 @@ export function buildSlackBlocks(
           if (chunk.length > 0) {
             blocks.push({
               type: 'section',
+              ...sectionExpandField,
               text: { type: 'mrkdwn', text: clampSectionMrkdwn(chunk) },
             });
           }
@@ -365,6 +416,7 @@ export function buildSlackBlocks(
       if (chunk.length > 0) {
         blocks.push({
           type: 'section',
+          ...sectionExpandField,
           text: { type: 'mrkdwn', text: clampSectionMrkdwn(chunk) },
         });
       }
@@ -398,20 +450,13 @@ export function buildSlackBlocks(
     }
   }
 
-  const clampedBlocks = clampSlackBlocksToLimit(blocks, SLACK_MAX_BLOCKS);
+  const clampedBlocks = clampSlackBlocksToLimit(blocks, SLACK_MAX_BLOCKS, options?.locale);
   const fallbackText = clampSectionMrkdwn(
     [safeTitle, safeSummary, safeBody, safeNotice]
       .filter((part): part is string => part !== undefined && part.length > 0)
       .join('\n'),
   );
 
-  const color = resolveCardColor(message);
-  // Slack aggressively auto-collapses legacy `attachments` taller than ~5 lines into double "Show more"
-  // links, hiding action buttons and hurting readability. Keep colored `attachments` ONLY for compact
-  // cards (<= 280 chars and <= 4 lines); render fuller cards as clean top-level `blocks`!
-  const bodyLineCount = combinedText.length === 0 ? 0 : combinedText.split('\n').length;
-  const useColoredAttachment =
-    color !== undefined && combinedText.length <= 280 && bodyLineCount <= 4;
   const attachments: readonly SlackAttachmentPayload[] | undefined = useColoredAttachment
     ? [
         {
@@ -443,11 +488,15 @@ export function buildSlackBlocks(
  * - Strips interactive buttons when `resolved !== false`; preserves sorted buttons for live upserts.
  * - Renders blue (`#3b82f6`) attachment bar by default (or `cardTone`) and caps at 50 blocks.
  */
-export function buildSlackCardUpdateBlocks(update: ChannelCardUpdate): {
+export function buildSlackCardUpdateBlocks(
+  update: ChannelCardUpdate,
+  options?: { readonly locale?: SheepdogLocale },
+): {
   readonly text: string;
   readonly blocks: readonly Record<string, unknown>[];
   readonly attachments: readonly SlackAttachmentPayload[];
 } {
+  const msgs = getSheepdogMessages(options?.locale);
   const safeStatus = sanitizeCardText(update.statusLabel);
   const safeBody = sanitizeCardText(update.body);
   const safeTitle = update.title !== undefined ? sanitizeCardText(update.title) : undefined;
@@ -491,7 +540,7 @@ export function buildSlackCardUpdateBlocks(update: ChannelCardUpdate): {
 
   const metaParts: string[] = [`*${escapeSlackMrkdwn(safeStatus)}*`];
   if (safeTarget !== undefined && safeTarget.length > 0) {
-    metaParts.push(`To ${formatSlackChannelRef(safeTarget)}`);
+    metaParts.push(`${msgs.metaTo} ${formatSlackChannelRef(safeTarget, undefined, options?.locale)}`);
   }
   if (timeText !== undefined) {
     metaParts.push(timeText);
@@ -520,7 +569,7 @@ export function buildSlackCardUpdateBlocks(update: ChannelCardUpdate): {
     }
   }
 
-  const clampedBlocks = clampSlackBlocksToLimit(blocks, SLACK_MAX_BLOCKS);
+  const clampedBlocks = clampSlackBlocksToLimit(blocks, SLACK_MAX_BLOCKS, options?.locale);
   const color =
     update.cardTone === 'amber'
       ? SLACK_CARD_COLOR_ASK

@@ -29,10 +29,14 @@ export {
   WEB_IDEMPOTENCY_WINDOW_MS,
   checkAudienceTightening,
   getDefaultIdempotencyWindowMs,
+  getGateMessages,
   isValidCanonicalChannelId,
+  normalizeGateLocale,
   prepareApprovalDisplayText,
   sanitizeApprovalText,
   type AudienceSnapshot,
+  type GateLocale,
+  type GateLocalizedMessages,
   type LiveAudienceFact,
 } from './approval-helpers.js';
 export {

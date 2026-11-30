@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import type { DaemonHandle, EphemeralTokenRegistration } from '@sheepdog/daemon';
-import { startGatedDaemon } from '@sheepdog/gate';
+import { startGatedDaemon, type GateLocale } from '@sheepdog/gate';
 import type { OutboundGate, OutboundGateFinding } from '@sheepdog/policy';
 import { loadConfiguredProfile } from './config.js';
 
@@ -12,6 +12,7 @@ interface DaemonWorkerBootstrap {
   readonly dataDir: string;
   readonly configDir?: string;
   readonly profilePath?: string;
+  readonly locale?: GateLocale;
   readonly approvalChannelIds?: readonly string[];
   readonly alertChannelIds?: readonly string[];
   readonly loopsDir?: string;
@@ -113,6 +114,7 @@ function parseBootstrap(raw: string): DaemonWorkerBootstrap {
   }
   const configDir: unknown = Reflect.get(parsed, 'configDir');
   const profilePath: unknown = Reflect.get(parsed, 'profilePath');
+  const localeVal: unknown = Reflect.get(parsed, 'locale');
   const approvalChannelIds: unknown = Reflect.get(parsed, 'approvalChannelIds');
   const alertChannelIds: unknown = Reflect.get(parsed, 'alertChannelIds');
   const loopsDir: unknown = Reflect.get(parsed, 'loopsDir');
@@ -128,6 +130,7 @@ function parseBootstrap(raw: string): DaemonWorkerBootstrap {
     ...(typeof profilePath === 'string' && profilePath.trim().length > 0
       ? { profilePath: profilePath.trim() }
       : {}),
+    ...(localeVal === 'en' || localeVal === 'zh-CN' ? { locale: localeVal } : {}),
     ...(Array.isArray(approvalChannelIds)
       ? { approvalChannelIds: approvalChannelIds.filter((s): s is string => typeof s === 'string') }
       : {}),
@@ -229,6 +232,7 @@ async function main(): Promise<void> {
           gate: {
             profile,
             profileStateDir: cfg.dataDir,
+            ...(cfg.locale !== undefined ? { locale: cfg.locale } : {}),
             ...(cfg.approvalChannelIds !== undefined
               ? { approvalChannelIds: cfg.approvalChannelIds }
               : {}),

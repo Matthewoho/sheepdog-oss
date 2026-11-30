@@ -2,6 +2,8 @@ import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { getSheepdogMessages } from '@sheepdog/channel';
+import { getGateMessages } from '@sheepdog/gate';
 import {
   buildChannelsWorkerEnv,
   buildScrubbedDaemonEnv,
@@ -144,5 +146,56 @@ describe('Spec 008 Wave 0 CLI: lark.env isolation, channels.lark config schema &
     });
     symlinkSync(targetPath, larkEnvPath);
     expect(() => parseChannelSecretEnvFile(larkEnvPath)).toThrow(/regular non-symlink file/);
+  });
+
+  it('Goal 2: round-trips locale config (en / zh-CN) cleanly and keeps channel & gate i18n catalogs in exact parity', () => {
+    const cfgDir = makeTempDir('sd2-locale-cfg-');
+    const cfgPath = join(cfgDir, 'config.yaml');
+    writeCliConfig(cfgPath, {
+      version: 1,
+      locale: 'zh-CN',
+      ownerPartyId: 'owner',
+      web: { enabled: true, port: 0 },
+      approvalChannels: ['web:control'],
+      channels: {},
+    });
+    const loadedZh = loadCliConfig(cfgPath);
+    expect(loadedZh.locale).toBe('zh-CN');
+
+    writeCliConfig(cfgPath, {
+      version: 1,
+      locale: 'en',
+      ownerPartyId: 'owner',
+      web: { enabled: true, port: 0 },
+      approvalChannels: ['web:control'],
+      channels: {},
+    });
+    const loadedEn = loadCliConfig(cfgPath);
+    expect(loadedEn.locale).toBe('en');
+
+    for (const loc of ['en', 'zh-CN'] as const) {
+      const ch = getSheepdogMessages(loc);
+      const gt = getGateMessages(loc);
+      expect(gt.approvalTitleReply).toBe(ch.approvalTitleReply);
+      expect(gt.approvalTitleAsk).toBe(ch.approvalTitleAsk);
+      expect(gt.approvalTitleReport).toBe(ch.approvalTitleReport);
+      expect(gt.approvalTitleOutbound('reply')).toBe(ch.approvalTitleOutbound('reply'));
+      expect(gt.approvalTitleTool('shell')).toBe(ch.approvalTitleTool('shell'));
+      expect(gt.askTitle).toBe(ch.askTitle);
+      expect(gt.reportTitle).toBe(ch.reportTitle);
+      expect(gt.btnApproveOnce).toBe(ch.btnApproveOnce);
+      expect(gt.btnDeny).toBe(ch.btnDeny);
+      expect(gt.btnStopItem).toBe(ch.btnStopItem);
+      expect(gt.btnStop).toBe(ch.btnStop);
+      expect(gt.approvedQueuedSummary('owner')).toBe(ch.approvedQueuedSummaryBy('owner'));
+      expect(gt.approvedStatusLabel('owner')).toBe(ch.approvedSummaryBy('owner'));
+      expect(gt.deniedSummary('owner')).toBe(ch.deniedSummaryBy('owner'));
+      expect(gt.stoppedSummary('owner')).toBe(ch.stoppedSummaryBy('owner'));
+      expect(gt.noticeMissingItemBinding).toBe(ch.noticeMissingItemBinding);
+      expect(gt.noticeContentTruncated(2400)).toBe(ch.noticeContentTruncated(2400));
+      expect(gt.approvedButBlockedSummary('test_reason')).toBe(
+        ch.approvedButBlockedSummary('test_reason'),
+      );
+    }
   });
 });

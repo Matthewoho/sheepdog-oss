@@ -776,6 +776,43 @@ export const APP_JS = `(function () {
     }
   }
 
+  const I18N_ZH = {
+    'Decisions': '审批与外发',
+    'Sessions': '会话',
+    'Items': '事项',
+    'Loops & Ops': '定时任务与运维',
+    'Outbound Approval': '待确认外发',
+    'Tool Approval': '待确认操作',
+    'Runtime overview': '运行总览',
+    'Nothing here yet.': '暂无记录。',
+    'Select a record from the left rail.': '从左侧列表选择一条记录查看详情。',
+    'Approve once': '批准本次',
+    'Deny': '拒绝',
+    'Stop item': '停止事项',
+    'Confirm sent': '确认已发',
+    'Force resend': '强制重发',
+    'Abandon': '放弃',
+    'Release legacy row': '释放历史记录',
+    'Discard': '丢弃',
+    'Inspect': '查看',
+    'Outbox': '外发队列',
+  };
+
+  function tr(key) {
+    if (latestState && latestState.locale === 'zh-CN' && Object.prototype.hasOwnProperty.call(I18N_ZH, key)) {
+      return I18N_ZH[key];
+    }
+    return key;
+  }
+
+  function localizeActionLabel(btnSpec) {
+    if (!latestState || latestState.locale !== 'zh-CN') return btnSpec.label;
+    if (btnSpec.label === 'Approve once') return tr('Approve once');
+    if (btnSpec.label === 'Deny') return tr('Deny');
+    if (btnSpec.label === 'Stop item') return tr('Stop item');
+    return btnSpec.label;
+  }
+
   function getTabRecords() {
     if (!latestState) return [];
     if (activeTab === 'decisions') {
@@ -819,7 +856,7 @@ export const APP_JS = `(function () {
     if (records.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
-      empty.textContent = 'Nothing here yet.';
+      empty.textContent = tr('Nothing here yet.');
       railList.appendChild(empty);
       return;
     }
@@ -861,7 +898,7 @@ export const APP_JS = `(function () {
       } else if (rec._kind === 'item') {
         label.textContent = rec.data.title || rec.data.id;
       } else if (rec._kind === 'ops_overview') {
-        label.textContent = 'Runtime overview';
+        label.textContent = tr('Runtime overview');
       } else {
         label.textContent = rec.data.name || rec.data.loopId;
       }
@@ -894,27 +931,27 @@ export const APP_JS = `(function () {
       const buildMenuItems = () => {
         if (rec._kind === 'ask' && rec.data.status === 'open') {
           return (rec.data.actionButtons || []).map((b) => ({
-            label: b.label,
+            label: localizeActionLabel(b),
             onClick: () => runAction(b.tokenId),
           }));
         }
         if (rec._kind === 'outbox' && rec.data.status === 'ambiguous') {
           return [
-            { label: 'Confirm sent', onClick: () => runResolveOutbox(rec.data.outboxId, 'confirm_sent') },
-            { label: 'Force resend', onClick: () => runResolveOutbox(rec.data.outboxId, 'force_resend') },
-            { label: 'Abandon', onClick: () => runResolveOutbox(rec.data.outboxId, 'abandon') },
+            { label: tr('Confirm sent'), onClick: () => runResolveOutbox(rec.data.outboxId, 'confirm_sent') },
+            { label: tr('Force resend'), onClick: () => runResolveOutbox(rec.data.outboxId, 'force_resend') },
+            { label: tr('Abandon'), onClick: () => runResolveOutbox(rec.data.outboxId, 'abandon') },
           ];
         }
         if (rec._kind === 'outbox' && rec.data.status === 'quarantined_legacy') {
           return [
-            { label: 'Release legacy row', onClick: () => runResolveOutbox(rec.data.outboxId, 'release_quarantine') },
-            { label: 'Discard', onClick: () => runResolveOutbox(rec.data.outboxId, 'abandon') },
+            { label: tr('Release legacy row'), onClick: () => runResolveOutbox(rec.data.outboxId, 'release_quarantine') },
+            { label: tr('Discard'), onClick: () => runResolveOutbox(rec.data.outboxId, 'abandon') },
           ];
         }
         if (rec._kind === 'item' && !rec.data.stopped) {
-          return [{ label: 'Stop item', onClick: () => runStopItem(rec.data.id) }];
+          return [{ label: tr('Stop item'), onClick: () => runStopItem(rec.data.id) }];
         }
-        return [{ label: 'Inspect', onClick: () => { selectedId = id; renderAll(); } }];
+        return [{ label: tr('Inspect'), onClick: () => { selectedId = id; renderAll(); } }];
       };
 
       row.addEventListener('click', () => {
@@ -961,17 +998,18 @@ export const APP_JS = `(function () {
     const records = getTabRecords();
     const rec = records.find((r) => r._id === selectedId);
     if (!rec) {
-      stageTitle.textContent =
+      stageTitle.textContent = tr(
         activeTab === 'decisions'
           ? 'Decisions'
           : activeTab === 'sessions'
             ? 'Sessions'
             : activeTab === 'items'
               ? 'Items'
-              : 'Loops & Ops';
+              : 'Loops & Ops',
+      );
       const empty = document.createElement('div');
       empty.className = 'empty-state';
-      empty.textContent = 'Select a record from the left rail.';
+      empty.textContent = tr('Select a record from the left rail.');
       stageBody.appendChild(empty);
       return;
     }
@@ -981,7 +1019,7 @@ export const APP_JS = `(function () {
 
     if (rec._kind === 'ask') {
       const a = rec.data;
-      stageTitle.textContent = a.askKind === 'say_submit' ? 'Outbound Approval' : 'Tool Approval';
+      stageTitle.textContent = tr(a.askKind === 'say_submit' ? 'Outbound Approval' : 'Tool Approval');
       appendMetaPair(meta, 'Status', a.status);
       appendMetaPair(meta, 'Actor', a.partyId);
       if (a.targetChannelId) appendMetaPair(meta, 'Channel', a.targetChannelId);
@@ -1012,7 +1050,7 @@ export const APP_JS = `(function () {
             (btnSpec.actionKind === 'approve' ? ' primary' : btnSpec.actionKind === 'deny' || btnSpec.actionKind === 'stop' ? ' danger' : '');
           btn.setAttribute('data-action-kind', btnSpec.actionKind);
           btn.setAttribute('data-action-token', btnSpec.tokenId);
-          btn.textContent = btnSpec.label;
+          btn.textContent = localizeActionLabel(btnSpec);
           btn.addEventListener('click', () => runAction(btnSpec.tokenId));
           actions.appendChild(btn);
         }
@@ -1023,7 +1061,7 @@ export const APP_JS = `(function () {
 
     if (rec._kind === 'outbox') {
       const o = rec.data;
-      stageTitle.textContent = 'Outbox · ' + o.kind;
+      stageTitle.textContent = tr('Outbox') + ' · ' + o.kind;
       appendMetaPair(meta, 'Status', o.status);
       appendMetaPair(meta, 'Origin', o.origin);
       appendMetaPair(meta, 'Channel', o.channelId || 'web:control');
@@ -1048,13 +1086,13 @@ export const APP_JS = `(function () {
         const specs =
           o.status === 'ambiguous'
             ? [
-                { label: 'Confirm sent', res: 'confirm_sent', cls: 'primary' },
-                { label: 'Force resend', res: 'force_resend', cls: '' },
-                { label: 'Abandon', res: 'abandon', cls: 'danger' },
+                { label: tr('Confirm sent'), res: 'confirm_sent', cls: 'primary' },
+                { label: tr('Force resend'), res: 'force_resend', cls: '' },
+                { label: tr('Abandon'), res: 'abandon', cls: 'danger' },
               ]
             : [
-                { label: 'Release legacy row', res: 'release_quarantine', cls: 'primary' },
-                { label: 'Discard', res: 'abandon', cls: 'danger' },
+                { label: tr('Release legacy row'), res: 'release_quarantine', cls: 'primary' },
+                { label: tr('Discard'), res: 'abandon', cls: 'danger' },
               ];
         for (const s of specs) {
           const b = document.createElement('button');
@@ -1158,7 +1196,7 @@ export const APP_JS = `(function () {
         const stopBtn = document.createElement('button');
         stopBtn.type = 'button';
         stopBtn.className = 'action-btn danger';
-        stopBtn.textContent = 'Stop item';
+        stopBtn.textContent = tr('Stop item');
         stopBtn.addEventListener('click', () => runStopItem(it.id));
         actions.appendChild(stopBtn);
         stageBody.appendChild(actions);
@@ -1168,7 +1206,7 @@ export const APP_JS = `(function () {
 
     if (rec._kind === 'ops_overview') {
       const ops = latestState.ops || {};
-      stageTitle.textContent = 'Loops & Ops';
+      stageTitle.textContent = tr('Loops & Ops');
       const grid = document.createElement('div');
       grid.className = 'stat-row';
       const metrics = [

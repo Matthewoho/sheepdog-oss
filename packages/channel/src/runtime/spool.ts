@@ -147,7 +147,7 @@ function deriveDedupKey(ev: ChannelInboundEvent): string {
     case 'message_redact':
       return `redact:${ev.channelId}:${ev.sourceId}`;
     case 'reaction_added':
-      return `reaction:${ev.channelId}:${ev.targetMessageId}:${ev.senderRef}:${ev.reaction}:${String(ev.reactedAt)}`;
+      return `reaction:${ev.channelId}:${ev.targetMessageId}:${ev.senderRef}:${ev.reaction}`;
     case 'action_callback':
       return `action:${ev.platform}:${ev.callbackId}`;
     case 'audience_changed':

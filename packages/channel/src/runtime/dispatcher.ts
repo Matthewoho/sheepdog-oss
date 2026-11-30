@@ -465,13 +465,18 @@ export class OutboxDispatcher {
       let sentMessageId: string | null = null;
       let sentThreadId: string | undefined;
 
-      if (
+      const hasExistingUpsertTarget =
         msg.upsertKey !== undefined &&
         msg.upsertKey !== null &&
         msg.existingExternalMessageId !== undefined &&
         msg.existingExternalMessageId !== null &&
-        plugin.updateMessage !== undefined
-      ) {
+        plugin.updateMessage !== undefined;
+      const needsPinnedRenewal =
+        hasExistingUpsertTarget &&
+        msg.pinInChannel === true &&
+        plugin.shouldRenewPinnedMessage?.(entry.createdAt) === true;
+
+      if (hasExistingUpsertTarget && !needsPinnedRenewal && plugin.updateMessage !== undefined) {
         try {
           await plugin.updateMessage(
             {
@@ -484,6 +489,7 @@ export class OutboxDispatcher {
               ...(msg.title !== undefined ? { title: msg.title } : {}),
               ...(msg.summary !== undefined ? { summary: msg.summary } : {}),
               ...(msg.cardTone !== undefined ? { cardTone: msg.cardTone } : {}),
+              ...(msg.pinInChannel === true ? { pinInChannel: true } : {}),
               resolved: msg.clearActions === true || (msg.actionButtons?.length ?? 0) === 0,
               ...(msg.clearActions !== true &&
               msg.actionButtons !== undefined &&
@@ -495,10 +501,21 @@ export class OutboxDispatcher {
           );
           sentMessageId = msg.existingExternalMessageId;
         } catch (updateErr) {
-          // U-087: If pinned/upserted message was deleted externally, recreate it via send()!
+          // U-087 & Spec 008 I-008-7: If pinned/upserted message was deleted externally or hit
+          // Lark's 14-day PATCH expiry wall, recreate it fresh via send() and re-pin!
           const msgStr = updateErr instanceof Error ? updateErr.message : String(updateErr);
-          if (msgStr.includes('message_not_found') || msgStr.includes('cant_update_message')) {
-            const recreated = await plugin.send(msg, signal);
+          if (
+            msgStr.includes('message_not_found') ||
+            msgStr.includes('cant_update_message') ||
+            (msg.pinInChannel === true && msgStr.includes('lark_pinned_card_patch_expired'))
+          ) {
+            const recreated = await plugin.send(
+              {
+                ...msg,
+                idempotencyKey: `${msg.idempotencyKey}:renew:${String(Date.now())}`,
+              },
+              signal,
+            );
             sentChannelId = recreated.externalChannelId;
             sentMessageId = recreated.externalMessageId;
             sentThreadId = recreated.externalThreadId;
@@ -507,7 +524,10 @@ export class OutboxDispatcher {
           }
         }
       } else {
-        const sent = await plugin.send(msg, signal);
+        const sendPayload = needsPinnedRenewal
+          ? { ...msg, idempotencyKey: `${msg.idempotencyKey}:renew:${String(Date.now())}` }
+          : msg;
+        const sent = await plugin.send(sendPayload, signal);
         sentChannelId = sent.externalChannelId;
         sentMessageId = sent.externalMessageId;
         sentThreadId = sent.externalThreadId;

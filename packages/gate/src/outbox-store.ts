@@ -1490,6 +1490,7 @@ export function openOutboxStore(dataDir: string): OutboxStore {
                 external_message_id = ?,
                 external_thread_id = COALESCE(?, external_thread_id),
                 last_error = NULL,
+                created_at = CASE WHEN external_message_id IS NOT NULL AND external_message_id != ? THEN ? ELSE created_at END,
                 sent_at = ?,
                 updated_at = ?
             WHERE outbox_id = ?
@@ -1498,6 +1499,8 @@ export function openOutboxStore(dataDir: string): OutboxStore {
             input.externalChannelId,
             input.externalMessageId,
             input.externalThreadId ?? null,
+            input.externalMessageId,
+            input.now,
             input.now,
             input.now,
             input.outboxId,
@@ -1512,6 +1515,7 @@ export function openOutboxStore(dataDir: string): OutboxStore {
               external_message_id = ?,
               external_thread_id = COALESCE(?, external_thread_id),
               last_error = NULL,
+              created_at = CASE WHEN external_message_id IS NOT NULL AND external_message_id != ? THEN ? ELSE created_at END,
               sent_at = ?,
               updated_at = ?
           WHERE outbox_id = ?
@@ -1519,6 +1523,8 @@ export function openOutboxStore(dataDir: string): OutboxStore {
           input.externalChannelId,
           input.externalMessageId,
           input.externalThreadId ?? null,
+          input.externalMessageId,
+          input.now,
           input.now,
           input.now,
           input.outboxId,
@@ -1975,7 +1981,7 @@ export function openOutboxStore(dataDir: string): OutboxStore {
 
     listActionTokensForAsk(askRef: string): readonly ActionTokenRow[] {
       return db
-        .prepare(`SELECT * FROM action_tokens WHERE ask_ref = ? ORDER BY created_at ASC, token_id ASC`)
+        .prepare(`SELECT * FROM action_tokens WHERE ask_ref = ? ORDER BY created_at ASC, rowid ASC`)
         .all(askRef)
         .map(parseActionTokenRow);
     },
@@ -1985,8 +1991,8 @@ export function openOutboxStore(dataDir: string): OutboxStore {
       onlyUnconsumed = false,
     ): readonly ActionTokenRow[] {
       const sql = onlyUnconsumed
-        ? `SELECT * FROM action_tokens WHERE outbox_id = ? AND consumed_at IS NULL ORDER BY created_at ASC, token_id ASC`
-        : `SELECT * FROM action_tokens WHERE outbox_id = ? ORDER BY created_at ASC, token_id ASC`;
+        ? `SELECT * FROM action_tokens WHERE outbox_id = ? AND consumed_at IS NULL ORDER BY created_at ASC, rowid ASC`
+        : `SELECT * FROM action_tokens WHERE outbox_id = ? ORDER BY created_at ASC, rowid ASC`;
       return db.prepare(sql).all(outboxId).map(parseActionTokenRow);
     },
 

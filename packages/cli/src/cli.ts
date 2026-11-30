@@ -765,6 +765,7 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
         dataDir: paths.dataDir,
         configDir: paths.configDir,
         ownerPartyId: cfg.ownerPartyId,
+        ...(cfg.locale !== undefined ? { locale: cfg.locale } : {}),
         shadowMode,
         webEnabled,
         webPort,
