@@ -49,7 +49,52 @@ function escapeSlackMrkdwn(raw: string): string {
   return raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function formatSlackChannelRef(raw: string): string {
+/**
+ * Converts common Markdown into clean Slack `mrkdwn` so cards never leak broken `**bold**`,
+ * multi-line `*summary*` stars, or CJK-glued literal backticks.
+ */
+export function markdownToSlackMrkdwn(raw: string): string {
+  const escaped = escapeSlackMrkdwn(raw);
+  const lines = escaped.split(/\r?\n/);
+  let inFence = false;
+  const converted = lines.map((line) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      return line;
+    }
+    if (inFence) {
+      return line;
+    }
+    let out = line;
+    // Headings `### Title` -> `*Title*`
+    out = out.replace(/^\s*#{1,6}\s+(.+?)\s*$/, (_m, heading: string) => `*${heading.replace(/\*\*/g, '')}*`);
+    // Standard Markdown bold `**text**` -> Slack `*text*` (single-line safe)
+    out = out.replace(/\*\*([^\n*]+?)\*\*/g, '*$1*');
+    // Pad CJK/punctuation-glued inline backticks so Slack parses every code chip cleanly
+    out = out.replace(/([、，。：；（）【】《》\u4e00-\u9fff])(`[^`\n]+`)/g, '$1 $2');
+    out = out.replace(/(`[^`\n]+`)([、，。：；（）【】《》\u4e00-\u9fff])/g, '$1 $2');
+    return out;
+  });
+  return converted.join('\n');
+}
+
+function formatBoldLinesSlack(raw: string): string {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => {
+      const t = line.trim();
+      if (t.length === 0) return '';
+      return `*${markdownToSlackMrkdwn(t).replace(/^\*+|\*+$/g, '')}*`;
+    })
+    .filter((line) => line.length > 0)
+    .join('\n');
+}
+
+function formatSlackChannelRef(raw: string, displayLabel?: string): string {
+  if (displayLabel !== undefined && displayLabel.trim().length > 0) {
+    return escapeSlackMrkdwn(sanitizeCardText(displayLabel).trim());
+  }
   const clean = sanitizeCardText(raw).trim();
   const chMatch = /^(?:slack:)?([CG][A-Z0-9]{4,32})$/.exec(clean);
   if (chMatch !== null && chMatch[1] !== undefined) {
@@ -57,7 +102,7 @@ function formatSlackChannelRef(raw: string): string {
   }
   const dmMatch = /^(?:slack:)?(D[A-Z0-9]{4,32})$/.exec(clean);
   if (dmMatch !== null && dmMatch[1] !== undefined) {
-    return `DM (\`${dmMatch[1]}\`)`;
+    return `私聊 (\`${dmMatch[1]}\`)`;
   }
   return `\`${escapeSlackMrkdwn(clean)}\``;
 }
@@ -182,7 +227,15 @@ function resolveCardColor(message: OutboundMessage): string | undefined {
  * - Uses Slack `attachments[].color` (`#f59e0b` orange for ask/approval, `#3b82f6` blue for report/notice, U-093).
  * - Attaches `metadata.event_payload.{outbox_id, channel_id}` for strict self-echo verification (U-028).
  */
-export function buildSlackBlocks(message: OutboundMessage): SlackBlockPayload {
+export interface BuildSlackBlocksOptions {
+  /** Optional human-readable target channel label (e.g. `私聊 · Alice`) so approval cards never expose raw `D...` IDs. */
+  readonly targetChannelLabel?: string;
+}
+
+export function buildSlackBlocks(
+  message: OutboundMessage,
+  options?: BuildSlackBlocksOptions,
+): SlackBlockPayload {
   // Native json-render card path (`@json-render/chat` toCard + `@chat-adapter/slack/blocks` cardToSlackBlocks):
   // MUST emit top-level `blocks` (no legacy `attachments` wrapper) so Slack renders `data_visualization` and `data_table`!
   if (message.cardSpec !== undefined) {
@@ -243,14 +296,14 @@ export function buildSlackBlocks(message: OutboundMessage): SlackBlockPayload {
     });
   }
 
-  // Structured metadata bar for approval cards (clean context row + divider, zero bracket spam)
+  // Structured metadata bar for approval cards (clean concise Chinese context row + divider)
   if (message.kind === 'approval_card') {
     const metaParts: string[] = [];
     if (message.partyId !== undefined && message.partyId.trim().length > 0) {
-      metaParts.push(`From *${escapeSlackMrkdwn(sanitizeCardText(message.partyId))}*`);
+      metaParts.push(`来自 *${escapeSlackMrkdwn(sanitizeCardText(message.partyId))}*`);
     }
     if (message.targetChannelId !== undefined && message.targetChannelId.trim().length > 0) {
-      metaParts.push(`To ${formatSlackChannelRef(message.targetChannelId)}`);
+      metaParts.push(`发往 ${formatSlackChannelRef(message.targetChannelId, options?.targetChannelLabel)}`);
     }
     if (message.audienceLabel !== undefined && message.audienceLabel.trim().length > 0) {
       metaParts.push(escapeSlackMrkdwn(sanitizeCardText(message.audienceLabel)));
@@ -271,14 +324,14 @@ export function buildSlackBlocks(message: OutboundMessage): SlackBlockPayload {
 
   const lines: string[] = [];
   if (safeSummary !== undefined && safeSummary.length > 0) {
-    lines.push(`*${escapeSlackMrkdwn(safeSummary)}*`);
+    lines.push(formatBoldLinesSlack(safeSummary));
   }
   // Only fence literal shell/tool commands in monospace code blocks; render natural prose cleanly
-  // with escaped mrkdwn so Slack does not wrap Chinese/English messages in an ugly collapsed gray box.
+  // with Markdown->Slack mrkdwn conversion so bold, headings, and inline code render crisply.
   if (message.askKind === 'tool_call') {
     lines.push(formatCodeFencedBody(message.body));
   } else if (safeBody.length > 0) {
-    lines.push(escapeSlackMrkdwn(safeBody));
+    lines.push(markdownToSlackMrkdwn(safeBody));
   }
 
   // Split very long multi-paragraph index cards across sections cleanly before clamping at 50 blocks
@@ -353,16 +406,21 @@ export function buildSlackBlocks(message: OutboundMessage): SlackBlockPayload {
   );
 
   const color = resolveCardColor(message);
-  const attachments: readonly SlackAttachmentPayload[] | undefined =
-    color !== undefined
-      ? [
-          {
-            color,
-            fallback: fallbackText,
-            blocks: clampedBlocks,
-          },
-        ]
-      : undefined;
+  // Slack aggressively auto-collapses legacy `attachments` taller than ~5 lines into double "Show more"
+  // links, hiding action buttons and hurting readability. Keep colored `attachments` ONLY for compact
+  // cards (<= 280 chars and <= 4 lines); render fuller cards as clean top-level `blocks`!
+  const bodyLineCount = combinedText.length === 0 ? 0 : combinedText.split('\n').length;
+  const useColoredAttachment =
+    color !== undefined && combinedText.length <= 280 && bodyLineCount <= 4;
+  const attachments: readonly SlackAttachmentPayload[] | undefined = useColoredAttachment
+    ? [
+        {
+          color,
+          fallback: fallbackText,
+          blocks: clampedBlocks,
+        },
+      ]
+    : undefined;
 
   return {
     text: fallbackText,

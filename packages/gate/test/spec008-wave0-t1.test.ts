@@ -562,5 +562,30 @@ describe('Spec 008 Wave 0 Gate Invariants (I-008-1, I-008-2, I-008-9 / W0-L1 & W
         identityMode: 'user',
       }),
     ).rejects.toMatchObject({ code: 'bad_request' });
+
+    // Owner-directed ask with omitted channelId MUST route directly to pinned owner Bot DM with clickable option buttons (ZERO double-approval wrapper!)
+    const directOwnerAsk = await workerClient.saySubmit({
+      requestId: 'req-direct-owner-ask-1',
+      sessionId,
+      deliveryId,
+      kind: 'ask',
+      summary: '模型服务开关待授权',
+      body: '今晚 23:00 窗口上线后是否打开监控开关？\nA. 同意上线稳态后打开\nB. 暂不开',
+      audience: { channelKind: 'internal' },
+      options: [
+        { id: 'A', label: 'A. 同意上线后打开' },
+        { id: 'B', label: 'B. 暂不开' },
+      ],
+    });
+    expect(directOwnerAsk.status).toBe('queued');
+    expect(directOwnerAsk.outboxId).toBeDefined();
+    const inspectDirectAsk = await chClient.outboxInspect({ limit: 50 });
+    const directAskRow = inspectDirectAsk.entries.find((e) => e.outboxId === directOwnerAsk.outboxId);
+    expect(directAskRow?.kind).toBe('ask');
+    expect(
+      directAskRow?.channelId === 'lark:oc_test_owner_dm_02' ||
+        directAskRow?.channelId === 'slack:D0SLACKOWNER02',
+    ).toBe(true);
+    expect(directAskRow?.actionButtons?.map((b) => b.optionId)).toEqual(['A', 'B']);
   });
 });

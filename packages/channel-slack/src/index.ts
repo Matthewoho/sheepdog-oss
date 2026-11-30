@@ -8,7 +8,9 @@ export {
   buildSlackBlocks,
   buildSlackCardUpdateBlocks,
   clampSlackBlocksToLimit,
+  markdownToSlackMrkdwn,
   sortSlackActionButtons,
+  type BuildSlackBlocksOptions,
   type SlackAttachmentPayload,
   type SlackBlockPayload,
 } from './blocks.js';

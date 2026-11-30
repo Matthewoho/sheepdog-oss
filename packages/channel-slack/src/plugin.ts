@@ -230,6 +230,7 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
   const knownOutboundIds = new Set<string>();
   const botInChannelCache = new Map<string, boolean>();
   const userInfoCache = new Map<string, CachedUserInfo>();
+  const dmPeerLabelCache = new Map<string, { readonly label: string; readonly expiresAt: number }>();
   const activeMediaDownloads = new Set<Promise<void>>();
   const trackedThreadRoots = new Map<string, Set<string>>();
   const MAX_TRACKED_THREADS_PER_CHANNEL = 50;
@@ -407,6 +408,36 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
       return entry;
     } catch {
       return null;
+    }
+  }
+
+  async function resolveDmPeerLabel(
+    rawChannelId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    if (rawChannelId === undefined) return undefined;
+    const m = /^(?:slack:)?(D[A-Z0-9]{4,32})$/.exec(rawChannelId.trim());
+    if (m === null || m[1] === undefined) return undefined;
+    const dmId = m[1];
+    const now = Date.now();
+    const cached = dmPeerLabelCache.get(dmId);
+    if (cached !== undefined && cached.expiresAt > now) {
+      return cached.label;
+    }
+    try {
+      const lookupToken =
+        dmId === ownerBotDmChannelId ? options.botToken : (options.userToken ?? options.botToken);
+      const infoRes = await callSlackApi('conversations.info', { channel: dmId }, lookupToken, signal, 'form');
+      if (getBool(infoRes.data, 'ok') !== true) return undefined;
+      const chObj = getObj(Reflect.get(infoRes.data, 'channel'));
+      const peerUserId = getStr(chObj, 'user');
+      if (peerUserId === undefined || peerUserId.length === 0) return undefined;
+      const uInfo = await resolveUserInfo(peerUserId, signal);
+      const label = `私聊 · ${uInfo !== null ? uInfo.displayName : peerUserId}`;
+      dmPeerLabelCache.set(dmId, { label, expiresAt: now + userInfoCacheTtlMs });
+      return label;
+    } catch {
+      return undefined;
     }
   }
 
@@ -968,7 +999,14 @@ export function createSlackChannelPlugin(options: SlackChannelOptions): SlackCha
       }
 
       const sendToken = selectOutboundToken(message);
-      const blockPayload = buildSlackBlocks(message);
+      const targetChannelLabel =
+        message.kind === 'approval_card' && message.targetChannelId !== undefined
+          ? await resolveDmPeerLabel(message.targetChannelId, signal)
+          : undefined;
+      const blockPayload = buildSlackBlocks(
+        message,
+        targetChannelLabel !== undefined ? { targetChannelLabel } : undefined,
+      );
       trackOutboundId(message.outboxId);
       const threadTs = message.threadExternalId ?? message.replyToExternalId;
       const baseBody: Record<string, unknown> = {

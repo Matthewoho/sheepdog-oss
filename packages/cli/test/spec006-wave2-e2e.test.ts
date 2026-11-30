@@ -209,8 +209,8 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
 
       await bootstrapWorkerDelivery(adminClient, workerClient, profile);
 
-      // 1. >500-char payload triggers ask -> external card has NO Approve button (Deny only), Web card HAS Approve!
-      const longBody = 'Sensitive external announcement '.repeat(25);
+      // 1. >EXTERNAL_CARD_SAFE_CHARS payload triggers ask -> external card has NO Approve button (Deny only), Web card HAS Approve!
+      const longBody = 'Sensitive external announcement '.repeat(90);
       expect(longBody.length).toBeGreaterThan(EXTERNAL_CARD_SAFE_CHARS);
       const askRes = await workerClient.saySubmit({
         requestId: 'req-c10-long',

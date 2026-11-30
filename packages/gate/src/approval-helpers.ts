@@ -2,7 +2,7 @@ import type { Effect, Intent, IntentDenyReason, RiskTag, SignalChannelKind, Stat
 import { getParty } from '@sheepdog/kernel';
 import type { CompiledProfile } from '@sheepdog/profile';
 
-export const EXTERNAL_CARD_SAFE_CHARS = 500;
+export const EXTERNAL_CARD_SAFE_CHARS = 2500;
 export const DEFAULT_MASS_REACH_THRESHOLD = 20;
 export const LARK_IDEMPOTENCY_WINDOW_MS = 3_000_000; // 50 minutes (safety margin under Lark's 1h uuid dedup window)
 export const WEB_IDEMPOTENCY_WINDOW_MS = Number.MAX_SAFE_INTEGER;
@@ -93,7 +93,7 @@ export function prepareApprovalDisplayText(raw: string): {
   }
   return {
     fullText: sanitized,
-    previewText: `${sanitized.slice(0, EXTERNAL_CARD_SAFE_CHARS)}... [truncated; review full text in Web workbench]`,
+    previewText: `${sanitized.slice(0, EXTERNAL_CARD_SAFE_CHARS)}…`,
     truncatedForExternal: true,
   };
 }

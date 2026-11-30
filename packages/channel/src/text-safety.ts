@@ -1,4 +1,4 @@
-export const EXTERNAL_CARD_SAFE_CHARS = 500;
+export const EXTERNAL_CARD_SAFE_CHARS = 2500;
 
 /**
  * Escapes ASCII control chars (except \n, \t) and Unicode BiDi override/isolate controls

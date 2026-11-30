@@ -514,12 +514,13 @@ describe('Spec 006 Wave 1 End-to-End (C1-C6)', () => {
     });
     expect(exactRetry.decision).toBe('allow');
 
-    // --- P1-2: Truncated >500-char card cannot be approved externally ---
-    const longBody = 'A'.repeat(600) + ' SECRET_DANGEROUS_TAIL';
+    // --- P1-2: Truncated >EXTERNAL_CARD_SAFE_CHARS card cannot be approved externally ---
+    const longBody = 'A'.repeat(2600) + ' SECRET_DANGEROUS_TAIL';
     const truncSay = await workerClient.saySubmit({
       requestId: 'req-long-600',
       deliveryId: 'del-a',
       kind: 'report',
+      summary: 'Long external report',
       body: longBody,
       audience: { channelKind: 'group', channelId: 'slack:C05000LARGE' },
     });

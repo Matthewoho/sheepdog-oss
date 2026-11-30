@@ -980,4 +980,44 @@ describe('Spec 007 Wave 2a/2b T1 Falsification & Slack Dual-Token Parity', () =>
       await new Promise<void>((r) => srv.close(() => r()));
     }
   });
+
+  it('converts Markdown to Slack mrkdwn cleanly and avoids legacy attachments auto-collapse on multi-line approval cards', () => {
+    const longMultiLineCard = buildSlackBlocks(
+      {
+        outboxId: 'ob_long_appr_1',
+        kind: 'approval_card',
+        channelId: 'slack:DOWNER1',
+        externalChannelId: 'DOWNER1',
+        idempotencyKey: 'ob_long_appr_1',
+        title: '待确认代回',
+        partyId: 'triage',
+        targetChannelId: 'slack:D0COL0001',
+        audienceLabel: '私聊 · 2 人',
+        summary: '第一行摘要\n第二行摘要',
+        body:
+          '1. **采集边车已实查无过滤**：已核对 `svc-grpc`、`svc-http` 挂载配置。\n' +
+          '2. **生产开关暂未修改**：待今晚 23:00 窗口上线稳态后再开。\n' +
+          '3. **回滚方式**：改回 `false` 秒级生效。\n' +
+          '4. **补充信息**：全部只读核对完成，零副作用。\n' +
+          '5. **确认动作**：请直接点击下方按钮放行。',
+        actionButtons: [
+          { tokenId: 'act_ok', actionKind: 'approve', label: 'Approve once' },
+          { tokenId: 'act_no', actionKind: 'deny', label: 'Deny' },
+        ],
+      },
+      { targetChannelLabel: '私聊 · Alice' },
+    );
+
+    // Multi-line >4-line card MUST emit clean top-level blocks (no auto-collapsing legacy attachments!)
+    expect(longMultiLineCard.attachments).toBeUndefined();
+    const serialized = JSON.stringify(longMultiLineCard.blocks);
+    expect(serialized).toContain('私聊 · Alice');
+    expect(serialized).not.toContain('D0COL0001');
+    // Standard Markdown **bold** converted to Slack *bold*, multi-line summary wrapped per line
+    expect(serialized).toContain('*采集边车已实查无过滤*');
+    expect(serialized).not.toContain('**采集边车已实查无过滤**');
+    expect(serialized).toContain('*第一行摘要*\\n*第二行摘要*');
+    // CJK-adjacent backticks padded cleanly so Slack parses code chips
+    expect(serialized).toContain('`svc-grpc` 、 `svc-http`');
+  });
 });

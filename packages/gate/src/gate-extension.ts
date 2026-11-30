@@ -93,6 +93,7 @@ import { STARTER_PROFILE, canonicalJson, sha256Hex, type CompiledProfile } from 
 import { loadProfileSnapshotByDigest } from '@sheepdog/profile/loader';
 import {
   DEFAULT_MASS_REACH_THRESHOLD,
+  EXTERNAL_CARD_SAFE_CHARS,
   checkAudienceTightening,
   collectIntentRiskTags,
   extractJudgedSummary,
@@ -710,17 +711,22 @@ function extractApprovalCardPresentation(ask: PendingAskRow): {
     try {
       const snap: unknown = JSON.parse(ask.audienceSnapshotJson);
       if (isPlainRecord(snap)) {
-        const auth = Reflect.get(snap, 'authoritative') === true;
+        const auth =
+          Reflect.get(snap, 'wasAuthoritative') === true ||
+          Reflect.get(snap, 'authoritative') === true;
         const kind = Reflect.get(snap, 'channelKind');
         const ext = Reflect.get(snap, 'hasExternalOrg') === true;
         const members = Reflect.get(snap, 'memberCount');
         if (!auth) {
-          audienceLabel = 'Unverified audience';
+          audienceLabel = '未核实受众';
         } else {
           const parts: string[] = [];
-          if (typeof kind === 'string' && kind.length > 0) parts.push(kind);
-          if (typeof members === 'number') parts.push(`${String(members)} members`);
-          if (ext) parts.push('external org');
+          if (kind === 'dm') parts.push('私聊');
+          else if (kind === 'group') parts.push('群聊');
+          else if (kind === 'topic_group') parts.push('话题群');
+          else if (typeof kind === 'string' && kind.length > 0) parts.push(kind);
+          if (typeof members === 'number') parts.push(`${String(members)} 人`);
+          if (ext) parts.push('含外部组织');
           audienceLabel = parts.join(' · ');
         }
       }
@@ -733,13 +739,21 @@ function extractApprovalCardPresentation(ask: PendingAskRow): {
     const params = frozen !== null && isPlainRecord(frozen.params) ? frozen.params : null;
     const rawKind = params !== null ? Reflect.get(params, 'kind') : undefined;
     const kindStr = typeof rawKind === 'string' && rawKind.length > 0 ? rawKind : 'message';
+    const kindLabel =
+      kindStr === 'reply'
+        ? '待确认代回'
+        : kindStr === 'ask'
+          ? '待确认提问'
+          : kindStr === 'report'
+            ? '待确认汇报'
+            : `待确认外发 (${kindStr})`;
     const rawSummary = params !== null ? Reflect.get(params, 'summary') : undefined;
     const summary =
       typeof rawSummary === 'string' && rawSummary.trim().length > 0
         ? rawSummary.trim()
         : undefined;
     return {
-      title: `Approval · Outbound (${kindStr})`,
+      title: kindLabel,
       ...(summary !== undefined ? { summary } : {}),
       ...(audienceLabel !== undefined ? { audienceLabel } : {}),
     };
@@ -754,7 +768,7 @@ function extractApprovalCardPresentation(ask: PendingAskRow): {
       ? `shell in ${rawCwd}`
       : undefined;
   return {
-    title: `Approval · Tool (${toolStr})`,
+    title: `待确认操作 · ${toolStr}`,
     ...(summary !== undefined ? { summary } : {}),
   };
 }
@@ -1171,9 +1185,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         canApproveOneOff && (isWeb || !ask.truncatedForExternal);
       const displayText = isWeb ? ask.fullText : ask.previewText;
       const reasonNote = !canApproveOneOff
-        ? 'No verified item binding; one-off approval unavailable (Deny only).'
+        ? '缺少事项绑定，无法在此处放行（仅可拒绝）。'
         : !isWeb && ask.truncatedForExternal
-          ? 'Content exceeds 500 chars; inspect full text in Web workbench to approve.'
+          ? `正文超过 ${String(EXTERNAL_CARD_SAFE_CHARS)} 字已折叠，请到 Web 工作台查看全文后再审批。`
           : undefined;
 
       outboxStore.stageOutbox({
@@ -3097,8 +3111,41 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             }
           }
 
+          // Owner-directed `ask` / `report` with omitted `channelId` always targets the owner's own
+          // verified surface (matching item platform if available, else primary owner Bot DM, else `web:control`),
+          // so asking/reporting to the owner NEVER gets double-wrapped as an `Unverified audience` approval card!
+          const isOwnerDirectedAskOrReport =
+            (p.kind === 'ask' || p.kind === 'report') && p.audience.channelId === undefined;
+          let resolvedTargetChannelId: string | undefined = p.audience.channelId;
+          if (isOwnerDirectedAskOrReport) {
+            const ownerDms = outboxStore?.listOwnerBotDmChannelIds() ?? [];
+            const itemPrefix =
+              resolved.itemId !== undefined && resolved.itemId.includes(':lark:')
+                ? 'lark:'
+                : resolved.itemId !== undefined && resolved.itemId.includes(':slack:')
+                  ? 'slack:'
+                  : null;
+            const matchedOwnerDm =
+              itemPrefix !== null
+                ? ownerDms.find((ch) => ch.startsWith(itemPrefix))
+                : undefined;
+            resolvedTargetChannelId =
+              matchedOwnerDm ??
+              outboxStore?.getOwnerBotDmChannelId() ??
+              'web:control';
+          }
+
           // Classify outbound intent & judge via kernel (P1-10 + Spec 006 Source D: self-reported audience & threshold can ONLY tighten, NEVER loosen!)
-          const authAudience = resolveLiveAudience(p.audience.channelId, now);
+          const liveAudienceFact = resolveLiveAudience(resolvedTargetChannelId, now);
+          const authAudience: LiveAudienceFact | undefined =
+            liveAudienceFact ??
+            (isOwnerDirectedAskOrReport
+              ? {
+                  channelKind: resolvedTargetChannelId === 'web:control' ? 'internal' : 'dm',
+                  hasExternalOrg: false,
+                  memberCount: resolvedTargetChannelId === 'web:control' ? 1 : 2,
+                }
+              : undefined);
           const isAuthoritative = authAudience !== undefined;
           const effectiveChannelKind = isAuthoritative
             ? authAudience.channelKind
@@ -3119,7 +3166,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
 
           const audienceSnapshot: AudienceSnapshot = {
             wasAuthoritative: isAuthoritative,
-            channelId: p.audience.channelId ?? null,
+            channelId: resolvedTargetChannelId ?? null,
             channelKind: effectiveChannelKind,
             hasExternalOrg: isAuthoritative ? mergedHasExternalOrg === true : true,
             memberCount: mergedMemberCount ?? null,
@@ -3152,10 +3199,20 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
 
           const sayPayloadObj = {
             kind: p.kind,
+            ...(p.kind === 'ask'
+              ? { title: '需要你定' }
+              : p.kind === 'report'
+                ? { title: '汇报' }
+                : {}),
             summary: p.summary,
             body: p.body,
             ...(p.cardSpec !== undefined ? { cardSpec: p.cardSpec } : {}),
-            audience: p.audience,
+            audience: {
+              ...p.audience,
+              ...(resolvedTargetChannelId !== undefined
+                ? { channelId: resolvedTargetChannelId }
+                : {}),
+            },
             identity: requestedIdentity,
             startCard: p.startCard === true,
             threadKey: p.threadKey,
@@ -3177,10 +3234,10 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               : {}),
             ...(resolved.itemId !== undefined ? { itemId: resolved.itemId } : {}),
             kind: p.kind,
-            channelId: p.audience.channelId ?? null,
+            channelId: resolvedTargetChannelId ?? null,
             payloadJson: JSON.stringify(sayPayloadObj),
             idempotencyKey: outboxId,
-            idempotencyWindowMs: getDefaultIdempotencyWindowMs(p.audience.channelId ?? null),
+            idempotencyWindowMs: getDefaultIdempotencyWindowMs(resolvedTargetChannelId ?? null),
             audienceSnapshotJson,
             identityMode: requestedIdentity,
             threadKey: p.threadKey ?? null,
@@ -3222,7 +3279,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             outboxStore?.promoteOutbox(outboxId, promoNow);
             // Spec 007 §0.3.6: Mint option action tokens for ask options and stop token for startCard!
             if (outboxStore !== null) {
-              const targetCh = p.audience.channelId ?? 'web:control';
+              const targetCh = resolvedTargetChannelId ?? 'web:control';
               const optTtl = Math.max(askTtlMs, 24 * 60 * 60_000);
               if (p.kind === 'ask' && p.options !== undefined && p.options.length > 0) {
                 for (const opt of p.options) {
