@@ -44,5 +44,8 @@ export function createShadowBlockedPlugin(
     addReaction(): Promise<void> {
       return Promise.reject(new ShadowModeBlockedError(platform, 'addReaction'));
     },
+    removeReaction(): Promise<void> {
+      return Promise.reject(new ShadowModeBlockedError(platform, 'removeReaction'));
+    },
   };
 }

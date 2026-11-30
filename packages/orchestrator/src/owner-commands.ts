@@ -14,7 +14,8 @@ export interface OwnerCommandSurfaceContext {
   readonly ownerPartyId: PartyId;
   readonly contentType: SignalContentType;
   readonly channelId: string;
-  readonly ownerBotDmChannelId: string | null;
+  readonly ownerBotDmChannelId?: string | null;
+  readonly ownerBotDmChannelIds?: ReadonlySet<string> | readonly string[];
   readonly verifiedOwnerOnlyHubIds: ReadonlySet<string>;
   /** True ONLY when the thread root message is a verified sheepdog outbox startCard (U-104). */
   readonly isStartCardThread: boolean;
@@ -90,8 +91,19 @@ export function authorizeOwnerCommandSurface(
   if (!isHumanTextContentType(ctx.contentType)) {
     return { authorized: false, reason: 'non_text_content_type' };
   }
-  if (ctx.ownerBotDmChannelId !== null && ctx.channelId === ctx.ownerBotDmChannelId) {
+  if (
+    ctx.ownerBotDmChannelId !== undefined &&
+    ctx.ownerBotDmChannelId !== null &&
+    ctx.channelId === ctx.ownerBotDmChannelId
+  ) {
     return { authorized: true, reason: 'owner_bot_dm' };
+  }
+  if (ctx.ownerBotDmChannelIds !== undefined) {
+    for (const dmChannelId of ctx.ownerBotDmChannelIds) {
+      if (ctx.channelId === dmChannelId) {
+        return { authorized: true, reason: 'owner_bot_dm' };
+      }
+    }
   }
   if (ctx.channelId === 'web:control' || ctx.verifiedOwnerOnlyHubIds.has(ctx.channelId)) {
     return { authorized: true, reason: 'verified_owner_only_hub' };

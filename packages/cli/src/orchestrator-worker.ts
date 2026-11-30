@@ -121,6 +121,9 @@ interface OrchestratorWorkerBootstrap {
   readonly loopsDir?: string;
   readonly lambDir?: string;
   readonly ownerBotDmChannelId?: string | null;
+  readonly ownerBotDmChannelIds?: readonly string[];
+  readonly defaultOwnerNoticeChannelId?: string | null;
+  readonly ownerRoutingMode?: 'source_follows' | 'default_only';
   readonly verifiedOwnerOnlyHubIds?: readonly string[];
   readonly alertChannelId?: string | null;
 }
@@ -144,6 +147,9 @@ function parseBootstrap(raw: string): OrchestratorWorkerBootstrap {
   const loopsDir: unknown = Reflect.get(parsed, 'loopsDir');
   const lambDir: unknown = Reflect.get(parsed, 'lambDir');
   const ownerBotDmChannelId: unknown = Reflect.get(parsed, 'ownerBotDmChannelId');
+  const ownerBotDmChannelIds: unknown = Reflect.get(parsed, 'ownerBotDmChannelIds');
+  const defaultOwnerNoticeChannelId: unknown = Reflect.get(parsed, 'defaultOwnerNoticeChannelId');
+  const ownerRoutingMode: unknown = Reflect.get(parsed, 'ownerRoutingMode');
   const verifiedOwnerOnlyHubIds: unknown = Reflect.get(parsed, 'verifiedOwnerOnlyHubIds');
   const alertChannelId: unknown = Reflect.get(parsed, 'alertChannelId');
 
@@ -164,6 +170,21 @@ function parseBootstrap(raw: string): OrchestratorWorkerBootstrap {
       : ownerBotDmChannelId === null
         ? { ownerBotDmChannelId: null }
         : {}),
+    ...(Array.isArray(ownerBotDmChannelIds)
+      ? {
+          ownerBotDmChannelIds: ownerBotDmChannelIds.filter(
+            (s): s is string => typeof s === 'string' && s.trim().length > 0,
+          ),
+        }
+      : {}),
+    ...(typeof defaultOwnerNoticeChannelId === 'string'
+      ? { defaultOwnerNoticeChannelId }
+      : defaultOwnerNoticeChannelId === null
+        ? { defaultOwnerNoticeChannelId: null }
+        : {}),
+    ...(ownerRoutingMode === 'source_follows' || ownerRoutingMode === 'default_only'
+      ? { ownerRoutingMode }
+      : {}),
     ...(Array.isArray(verifiedOwnerOnlyHubIds)
       ? {
           verifiedOwnerOnlyHubIds: verifiedOwnerOnlyHubIds.filter(
@@ -273,6 +294,15 @@ async function main(): Promise<void> {
           ...(cfg.lambDir !== undefined ? { lambDir: cfg.lambDir } : {}),
           ...(cfg.ownerBotDmChannelId !== undefined
             ? { ownerBotDmChannelId: cfg.ownerBotDmChannelId }
+            : {}),
+          ...(cfg.ownerBotDmChannelIds !== undefined
+            ? { ownerBotDmChannelIds: cfg.ownerBotDmChannelIds }
+            : {}),
+          ...(cfg.defaultOwnerNoticeChannelId !== undefined
+            ? { defaultOwnerNoticeChannelId: cfg.defaultOwnerNoticeChannelId }
+            : {}),
+          ...(cfg.ownerRoutingMode !== undefined
+            ? { ownerRoutingMode: cfg.ownerRoutingMode }
             : {}),
           ...(cfg.verifiedOwnerOnlyHubIds !== undefined
             ? { verifiedOwnerOnlyHubIds: cfg.verifiedOwnerOnlyHubIds }

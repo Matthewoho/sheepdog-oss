@@ -495,6 +495,7 @@ function parseInboundFromJson(json: string): ChannelInboundEvent | null {
       const mentionsRaw: unknown = Reflect.get(raw, 'mentions');
       const attachments = parseAttachmentsArray(Reflect.get(raw, 'attachments'));
       const threadExternalId: unknown = Reflect.get(raw, 'threadExternalId');
+      const rootExternalId: unknown = Reflect.get(raw, 'rootExternalId');
       const replyToExternalId: unknown = Reflect.get(raw, 'replyToExternalId');
       if (
         typeof sourceId !== 'string' ||
@@ -547,6 +548,7 @@ function parseInboundFromJson(json: string): ChannelInboundEvent | null {
         ...(mentions !== undefined && mentions.length > 0 ? { mentions } : {}),
         ...(attachments !== undefined ? { attachments } : {}),
         ...(typeof threadExternalId === 'string' ? { threadExternalId } : {}),
+        ...(typeof rootExternalId === 'string' ? { rootExternalId } : {}),
         ...(typeof replyToExternalId === 'string' ? { replyToExternalId } : {}),
       };
     }
@@ -724,6 +726,7 @@ function buildSkeletonBaseFromUpsert(
     sentAt: ev.sentAt,
     refs: {
       mentions: ev.mentions !== undefined ? [...ev.mentions] : [],
+      ...(ev.rootExternalId !== undefined ? { root: ev.rootExternalId } : {}),
       ...(ev.replyToExternalId !== undefined ? { replyTo: ev.replyToExternalId } : {}),
     },
     contentType: ev.contentType ?? 'text',

@@ -877,10 +877,15 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     { readonly seq: number; readonly signalId: string; readonly isOwner: boolean; readonly sentAt: number }
   >();
 
+  const isStructurallyGuaranteedDmChannel = (channelId: string): boolean => {
+    if (/^slack:D[A-Z0-9]+$/i.test(channelId)) return true;
+    if (/^telegram:\d+$/.test(channelId)) return true;
+    return false;
+  };
+
   const resolveEffectiveApprovalChannels = (now: number): readonly string[] => {
     const out = new Set<string>(['web:control']);
-    const pinnedOwnerDm = outboxStore?.getOwnerBotDmChannelId();
-    if (pinnedOwnerDm !== undefined) {
+    for (const pinnedOwnerDm of outboxStore?.listOwnerBotDmChannelIds() ?? []) {
       out.add(pinnedOwnerDm);
     }
     const verifiedOwnerOnly = outboxStore?.listVerifiedOwnerOnlyChannels(now) ?? [];
@@ -890,24 +895,28 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
       }
     }
     for (const ch of configuredApprovalChannelIds) {
-      if (ch === 'web:control') {
+      if (ch === 'web:control' || out.has(ch)) {
         out.add(ch);
         continue;
       }
-      // Slack C/G channels (e.g. #sheepdog-hub) are ONLY eligible if audience_cache proves non-expired ownerOnly === true (I-007-4)!
-      if (ch.startsWith('slack:') && !ch.startsWith('slack:D')) {
-        const cached = outboxStore?.getAudienceCache(ch);
-        if (cached !== undefined && cached.ownerOnly && now - cached.observedAt <= cached.ttlMs) {
-          out.add(ch);
-        }
-        continue;
-      }
-      // Configured Slack D* or Lark DM channel: skip if cached audience explicitly reveals it is not private/DM
       const cached = outboxStore?.getAudienceCache(ch);
-      if (cached !== undefined && cached.channelKind !== 'dm' && !cached.ownerOnly) {
+      if (cached !== undefined) {
+        // Already added above if `isOwnerBotDm` or non-expired `ownerOnly`.
+        // Any cached non-DM or ambiguous-prefix channel (e.g. Lark `oc_*`) without fresh `ownerOnly` / `isOwnerBotDm` MUST fail closed (I-008-1)!
+        if (cached.channelKind !== 'dm' || !isStructurallyGuaranteedDmChannel(ch)) {
+          continue;
+        }
+        if (cached.hasExternalOrg || cached.memberCount > 2) {
+          continue;
+        }
+        out.add(ch);
         continue;
       }
-      out.add(ch);
+      // Uncached configured channel: ONLY allow structurally unambiguous 1:1 DM IDs;
+      // ambiguous prefixes (e.g. Lark `oc_*`) and non-DM channels MUST pass authoritative audience_cache verification (I-008-1)!
+      if (isStructurallyGuaranteedDmChannel(ch)) {
+        out.add(ch);
+      }
     }
     return Array.from(out);
   };
@@ -921,8 +930,8 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
   const isForbiddenUserIdentityChannel = (channelId: string, now: number): boolean => {
     if (channelId === 'web:control') return true;
     if (configuredAlertChannelIds.has(channelId)) return true;
-    const pinnedOwnerDm = outboxStore?.getOwnerBotDmChannelId();
-    if (pinnedOwnerDm !== undefined && channelId === pinnedOwnerDm) return true;
+    const pinnedOwnerDms = outboxStore?.listOwnerBotDmChannelIds() ?? [];
+    if (pinnedOwnerDms.includes(channelId)) return true;
     const cached = outboxStore?.getAudienceCache(channelId);
     if (cached !== undefined && (cached.isOwnerBotDm || cached.ownerOnly)) return true;
     if (resolveEffectiveApprovalChannels(now).includes(channelId)) return true;
@@ -963,18 +972,18 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     const signalId = `click:${input.tokenId}`;
     const cmdId = `sig_click:${input.tokenId}`;
     const body = JSON.stringify(input.bodyObj);
-    const channelKind: SignalChannelKind = input.channelId.startsWith('web:')
-      ? 'internal'
-      : input.channelId.startsWith('slack:D')
-        ? 'dm'
-        : 'group';
-    const pinnedOwnerDm = outboxStore?.getOwnerBotDmChannelId();
-    const dmPeer =
-      channelKind === 'dm'
-        ? pinnedOwnerDm !== undefined && input.channelId === pinnedOwnerDm
-          ? ('self_bot' as const)
-          : ('other' as const)
-        : undefined;
+    const cachedAud = outboxStore?.getAudienceCache(input.channelId);
+    const pinnedOwnerDms = outboxStore?.listOwnerBotDmChannelIds() ?? [];
+    const isPinnedOwnerDm = pinnedOwnerDms.includes(input.channelId);
+    const channelKind: SignalChannelKind =
+      cachedAud?.channelKind ??
+      (input.channelId.startsWith('web:')
+        ? 'internal'
+        : isPinnedOwnerDm || isStructurallyGuaranteedDmChannel(input.channelId)
+          ? 'dm'
+          : 'group');
+    const dmPeer: 'self_bot' | 'other' | undefined =
+      channelKind === 'dm' ? (isPinnedOwnerDm ? 'self_bot' : 'other') : undefined;
     await ctx.ingestSignalInternal({
       id: cmdId,
       principal: 'system:gate',
@@ -1154,13 +1163,6 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     const presentation = extractApprovalCardPresentation(ask);
     for (const targetCh of resolveEffectiveApprovalChannels(now)) {
       const isWeb = targetCh === 'web:control';
-      // For Lark oc_* approval channels, verify cached audience is explicitly a DM (skip if known group!)
-      if (!isWeb && targetCh.startsWith('lark:')) {
-        const larkAud = outboxStore.getAudienceCache(targetCh);
-        if (larkAud !== undefined && larkAud.channelKind !== 'dm') {
-          continue;
-        }
-      }
       const cardOutboxId = `card:${ask.askRef}:${targetCh}`;
       if (outboxStore.getOutbox(cardOutboxId) !== undefined) {
         continue;
@@ -3977,11 +3979,16 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               ? { checkedWithTokenKind: p.checkedWithTokenKind }
               : {}),
           });
-          // Spec 007 I-007-4: Dynamic revocation of non-DM Slack Hub `ownerOnly` IMMEDIATELY invalidates
-          // pre-existing open approve tokens on that channel AND emits an authoritative owner security alert!
+          // Spec 007 I-007-4 & Spec 008 I-008-1 / I-008-8: Dynamic revocation of ANY external non-DM Hub
+          // `ownerOnly` IMMEDIATELY invalidates pre-existing open approve tokens on that channel AND emits
+          // an authoritative owner security alert to ALL pinned owner Bot DMs + web:control + alert channels!
           const isExternalNonDm =
-            p.channelId.startsWith('slack:') && !p.channelId.startsWith('slack:D');
-          if (isExternalNonDm && p.ownerOnly === false) {
+            !p.channelId.startsWith('web:') &&
+            p.channelKind !== 'dm' &&
+            p.isOwnerBotDm !== true;
+          const ownerOnlyRevoked =
+            p.ownerOnly === false || (prevAud?.ownerOnly === true && p.ownerOnly !== true);
+          if (isExternalNonDm && ownerOnlyRevoked) {
             outboxStore.invalidateOpenApproveTokensForChannel(
               p.channelId,
               'system:hub_owner_only_revoked',
@@ -3989,8 +3996,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             );
             if (prevAud?.ownerOnly === true || configuredApprovalChannelIds.includes(p.channelId)) {
               const alertTargets = new Set<string>(['web:control']);
-              const ownerDm = outboxStore.getOwnerBotDmChannelId();
-              if (ownerDm !== undefined) alertTargets.add(ownerDm);
+              for (const ownerDm of outboxStore.listOwnerBotDmChannelIds()) {
+                if (ownerDm !== p.channelId) alertTargets.add(ownerDm);
+              }
               for (const alertCh of configuredAlertChannelIds) {
                 if (alertCh !== p.channelId) alertTargets.add(alertCh);
               }
@@ -4458,10 +4466,11 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           }
 
           // token.actionKind === 'approve'
-          // Spec 007 I-007-4: Re-verify live Hub `ownerOnly` status before executing any external non-DM approval!
+          // Spec 007 I-007-4 & Spec 008 I-008-1: Re-verify live Hub `ownerOnly` status before executing any external approval!
+          const pinnedOwnerDms = outboxStore.listOwnerBotDmChannelIds();
           if (
-            token.expectedChannelId.startsWith('slack:') &&
-            !token.expectedChannelId.startsWith('slack:D') &&
+            token.expectedChannelId !== 'web:control' &&
+            !pinnedOwnerDms.includes(token.expectedChannelId) &&
             !resolveEffectiveApprovalChannels(now).includes(token.expectedChannelId)
           ) {
             const resp: ActionExecuteResult = {
@@ -4469,7 +4478,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               outcome: 'channel_mismatch',
               askRef: ask.askRef,
               outboxId: token.outboxId,
-              summary: `Channel '${token.expectedChannelId}' is no longer an owner-only approval surface (I-007-4)`,
+              summary: `Channel '${token.expectedChannelId}' is no longer an owner-only approval surface (I-007-4 / I-008-1)`,
               seq: ctx.getSeq(),
             };
             return { ok: true, result: resp };
@@ -4904,6 +4913,21 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 message: `Signal '${p.signalId}' not found or missing channel metadata for reaction notice`,
               };
             }
+            const effectiveReactionIdentity: 'bot' | 'user' = p.identityMode ?? 'bot';
+            if (effectiveReactionIdentity === 'user') {
+              if (
+                !sig.channel.id.startsWith('lark:') ||
+                p.emoji !== 'Get' ||
+                isForbiddenUserIdentityChannel(sig.channel.id, now)
+              ) {
+                return {
+                  ok: false,
+                  code: 'bad_request',
+                  message:
+                    "Reaction identityMode='user' is only permitted for Lark 'Get' reactions on non-owner channels (I-008-2 / I-008-9)",
+                };
+              }
+            }
             const rawSourceId = sig.sourceId;
             let targetMessageTs = rawSourceId;
             if (targetMessageTs.startsWith(`${sig.channel.id}:`)) {
@@ -4918,6 +4942,17 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             const reactionOutboxId =
               p.outboxId ??
               `react:${sha256Hex(canonicalJson({ signalId: p.signalId, action: p.action, emoji: p.emoji })).slice(0, 32)}`;
+            const reactionOpPayload = {
+              signalId: p.signalId,
+              sourceId: sig.sourceId,
+              targetMessageTs,
+              action: p.action,
+              emoji: p.emoji,
+              identityMode: effectiveReactionIdentity,
+              ...(p.action === 'remove' && p.reactionId !== undefined
+                ? { reactionId: p.reactionId }
+                : {}),
+            };
             if (outboxStore.getOutbox(reactionOutboxId) === undefined) {
               outboxStore.stageOutbox({
                 outboxId: reactionOutboxId,
@@ -4929,19 +4964,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 channelId: sig.channel.id,
                 payloadJson: JSON.stringify({
                   kind: 'reaction',
-                  signalId: p.signalId,
-                  sourceId: sig.sourceId,
-                  targetMessageTs,
-                  action: p.action,
-                  emoji: p.emoji,
+                  ...reactionOpPayload,
                 }),
-                reactionOpJson: JSON.stringify({
-                  signalId: p.signalId,
-                  sourceId: sig.sourceId,
-                  targetMessageTs,
-                  action: p.action,
-                  emoji: p.emoji,
-                }),
+                reactionOpJson: JSON.stringify(reactionOpPayload),
                 identityMode: 'bot',
                 idempotencyKey: reactionOutboxId,
                 idempotencyWindowMs: getDefaultIdempotencyWindowMs(sig.channel.id),
@@ -5399,6 +5424,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           const verifiedOwnerOnlyHubIds = (outboxStore?.listVerifiedOwnerOnlyChannels(now) ?? [])
             .filter((r) => r.ownerOnly && !r.isOwnerBotDm)
             .map((r) => r.channelId);
+          const ownerBotDmChannelIds = outboxStore?.listOwnerBotDmChannelIds() ?? [];
           const loops: DutyLoopSummary[] = [];
           const dataDirForLoops =
             outboxStore !== null ? dirname(outboxStore.dbPath) : options.profileStateDir;
@@ -5500,6 +5526,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               openAsksCount,
               outboxCounts,
               verifiedOwnerOnlyHubIds,
+              ownerBotDmChannelIds,
               loops,
               seq: ctx.getSeq(),
             },

@@ -37,6 +37,13 @@ export interface ChannelReactionOp {
   readonly action: 'add' | 'remove';
   readonly emoji: string;
   readonly targetMessageTs: string;
+  readonly identityMode?: 'bot' | 'user';
+  readonly reactionId?: string;
+}
+
+export interface ChannelReactionOptions {
+  readonly identityMode?: 'bot' | 'user';
+  readonly reactionId?: string;
 }
 
 export interface OutboundMessage {
@@ -150,6 +157,7 @@ export type ChannelInboundEvent =
       readonly mentions?: readonly string[];
       readonly attachments?: readonly ChannelSignalAttachment[];
       readonly threadExternalId?: string;
+      readonly rootExternalId?: string;
       readonly replyToExternalId?: string;
     }
   | {
@@ -236,11 +244,14 @@ export interface ChannelPlugin {
     ref: ChannelMessageRef,
     emoji: string,
     signal?: AbortSignal,
-  ): Promise<void>;
+    options?: ChannelReactionOptions,
+  ): Promise<string | void>;
   removeReaction?(
     ref: ChannelMessageRef,
     emoji: string,
     signal?: AbortSignal,
+    reactionId?: string,
+    options?: ChannelReactionOptions,
   ): Promise<void>;
   pinMessage?(
     ref: ChannelMessageRef,

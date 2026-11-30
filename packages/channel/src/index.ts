@@ -25,6 +25,7 @@ export {
   type ChannelPlugin,
   type ChannelProbeResult,
   type ChannelReactionOp,
+  type ChannelReactionOptions,
   type ChannelSendErrorKind,
   type ChannelSendResult,
   type ChannelSignalAttachment,

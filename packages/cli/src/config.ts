@@ -30,6 +30,8 @@ export const CliConfigSchema = z
     lambDir: z.string().min(1).optional(),
     alertChannelId: z.string().min(1).optional(),
     hubChannelId: z.string().min(1).optional(),
+    defaultOwnerNoticeChannelId: z.string().min(1).optional(),
+    ownerRoutingMode: z.enum(['source_follows', 'default_only']).optional(),
     observeFallbackWebhookUrl: z.string().url().optional(),
     extraOutboundGatesModule: z.string().min(1).optional(),
     extraOutboundGatesSha256: z
@@ -77,6 +79,18 @@ export const CliConfigSchema = z
             appSecretRef: EnvRefSchema.default('env:SHEEPDOG2_LARK_APP_SECRET'),
             encryptKeyRef: EnvRefSchema.optional(),
             verificationTokenRef: EnvRefSchema.optional(),
+            ownerOpenId: z.string().min(1).optional(),
+            ownerBotDmChannelId: z.string().min(1).optional(),
+            topicGroupChannelId: z.string().min(1).optional(),
+            userTransport: z.enum(['lark-cli', 'disabled']).optional(),
+            larkCliBinary: z.string().min(1).optional(),
+            inboundMode: z.enum(['dual', 'bot_ws_only', 'user_poll_shadow']).optional(),
+            shadowOutbound: z.boolean().optional(),
+            pollIntervalSeconds: z.number().int().min(5).max(3600).optional(),
+            overlapSeconds: z.number().int().min(0).max(3600).optional(),
+            ignoreMutedChats: z.boolean().optional(),
+            replySuffix: z.string().optional(),
+            mediaMaxBytes: z.number().int().min(1024).max(100 * 1024 * 1024).optional(),
             apiBaseUrl: z.string().url().optional(),
           })
           .strict()
@@ -88,6 +102,17 @@ export const CliConfigSchema = z
   .strict();
 
 export type CliConfig = z.infer<typeof CliConfigSchema>;
+
+export const LARK_CHANNEL_DEFAULTS = {
+  userTransport: 'disabled',
+  larkCliBinary: 'lark-cli',
+  inboundMode: 'bot_ws_only',
+  shadowOutbound: false,
+  pollIntervalSeconds: 25,
+  overlapSeconds: 180,
+  ignoreMutedChats: true,
+  mediaMaxBytes: 20 * 1024 * 1024,
+} as const;
 
 export const DEFAULT_CLI_CONFIG: CliConfig = {
   version: 1,
@@ -398,6 +423,10 @@ export function getChannelEnvFilePath(configDir: string): string {
   return join(configDir, 'slack.env');
 }
 
+export function getLarkEnvFilePath(configDir: string): string {
+  return join(configDir, 'lark.env');
+}
+
 function isEnoentError(err: unknown): boolean {
   if (err === null || typeof err !== 'object') return false;
   return Reflect.get(err, 'code') === 'ENOENT';
@@ -405,8 +434,8 @@ function isEnoentError(err: unknown): boolean {
 
 /**
  * Builds the environment passed EXCLUSIVELY to `sd2-channels` (`sd2d` and `sd2-orchestrator`
- * always receive `buildScrubbedDaemonEnv`). Loads `<configDir>/slack.env` when present without
- * overriding explicitly set process environment variables.
+ * always receive `buildScrubbedDaemonEnv`). Loads `<configDir>/slack.env` and `<configDir>/lark.env`
+ * when present without overriding explicitly set process environment variables.
  */
 export function buildChannelsWorkerEnv(
   configDir: string | undefined,
@@ -420,21 +449,22 @@ export function buildChannelsWorkerEnv(
     }
   }
   if (configDir !== undefined) {
-    const envPath = getChannelEnvFilePath(configDir);
-    let loaded: Record<string, string> | null = null;
-    try {
-      loaded = parseChannelSecretEnvFile(envPath);
-    } catch (err) {
-      if (!isEnoentError(err)) {
-        throw err;
+    for (const envPath of [getChannelEnvFilePath(configDir), getLarkEnvFilePath(configDir)]) {
+      let loaded: Record<string, string> | null = null;
+      try {
+        loaded = parseChannelSecretEnvFile(envPath);
+      } catch (err) {
+        if (!isEnoentError(err)) {
+          throw err;
+        }
       }
-    }
-    if (loaded !== null) {
-      for (const key of Object.keys(loaded)) {
-        const val = loaded[key];
-        const existing = out[key];
-        if (val !== undefined && (existing === undefined || existing.trim().length === 0)) {
-          out[key] = val;
+      if (loaded !== null) {
+        for (const key of Object.keys(loaded)) {
+          const val = loaded[key];
+          const existing = out[key];
+          if (val !== undefined && (existing === undefined || existing.trim().length === 0)) {
+            out[key] = val;
+          }
         }
       }
     }

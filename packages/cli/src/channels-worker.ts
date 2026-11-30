@@ -222,8 +222,9 @@ async function main(): Promise<void> {
         registry.register(webPlugin);
 
         const externalInboundCandidates: ChannelPlugin[] = [];
+        const shadowPlatforms = new Set<string>();
         let slackPluginRef: SlackChannelPlugin | null = null;
-        let resolvedOwnerBotDmChannelId: string | null = null;
+        const resolvedOwnerBotDmChannelIds: string[] = [];
 
         // Register enabled external channels (Shadow mode uses non-networked blocked plugins!)
         const slackCfg = cfg.channelsConfig.slack;
@@ -322,6 +323,9 @@ async function main(): Promise<void> {
 
         const larkCfg = cfg.channelsConfig.lark;
         if (larkCfg?.enabled === true) {
+          if (larkCfg.shadowOutbound === true) {
+            shadowPlatforms.add('lark');
+          }
           if (cfg.shadowMode) {
             registry.register(createShadowBlockedPlugin('lark', LARK_CAPABILITIES));
           } else {
@@ -339,9 +343,16 @@ async function main(): Promise<void> {
                 redactor,
               });
               registry.register(plugin);
-              if (cfg.enableExternalInbound) {
+              if (
+                cfg.enableExternalInbound &&
+                (larkCfg.inboundMode ?? 'bot_ws_only') !== 'user_poll_shadow'
+              ) {
                 externalInboundCandidates.push(plugin);
               }
+            } else {
+              process.stderr.write(
+                `${JSON.stringify({ level: 'warn', event: 'lark_missing_credentials', hint: 'Configure SHEEPDOG2_LARK_APP_ID and SHEEPDOG2_LARK_APP_SECRET via env or 0600 <configDir>/lark.env' })}\n`,
+              );
             }
           }
         }
@@ -351,6 +362,7 @@ async function main(): Promise<void> {
           client,
           registry,
           shadowMode: cfg.shadowMode,
+          ...(shadowPlatforms.size > 0 ? { shadowPlatforms } : {}),
           redactor,
           onDelivered: () => webServer?.notifyChange('outbox'),
           onShadowSuppressed: () => webServer?.notifyChange('outbox'),
@@ -367,6 +379,7 @@ async function main(): Promise<void> {
           client,
           registry,
           shadowMode: cfg.shadowMode,
+          ...(shadowPlatforms.size > 0 ? { shadowPlatforms } : {}),
         });
         const drainOptions = {
           spool: spoolRef,
@@ -406,7 +419,7 @@ async function main(): Promise<void> {
           await slackPluginRef.probe(rootAc.signal).catch(() => undefined);
           const ownerDmFact = await slackPluginRef.resolveOwnerBotDm?.(rootAc.signal).catch(() => null);
           if (ownerDmFact !== null && ownerDmFact !== undefined) {
-            resolvedOwnerBotDmChannelId = ownerDmFact.channelId;
+            resolvedOwnerBotDmChannelIds.push(ownerDmFact.channelId);
             await client
               .audienceUpsert({
                 channelId: ownerDmFact.channelId,
@@ -428,6 +441,41 @@ async function main(): Promise<void> {
               ? configuredHub
               : `slack:${configuredHub}`;
             await registry.refreshAudience(canonicalHub, client, rootAc.signal).catch(() => undefined);
+          }
+        }
+
+        if (larkCfg?.enabled === true && !cfg.shadowMode) {
+          const configuredLarkDm = larkCfg.ownerBotDmChannelId;
+          if (configuredLarkDm !== undefined && configuredLarkDm.trim().length > 0) {
+            const canonicalLarkDm = configuredLarkDm.trim().startsWith('lark:')
+              ? configuredLarkDm.trim()
+              : `lark:${configuredLarkDm.trim()}`;
+            if (!resolvedOwnerBotDmChannelIds.includes(canonicalLarkDm)) {
+              resolvedOwnerBotDmChannelIds.push(canonicalLarkDm);
+            }
+            await client
+              .audienceUpsert({
+                channelId: canonicalLarkDm,
+                channelKind: 'dm',
+                hasExternalOrg: false,
+                memberCount: 2,
+                ownerOnly: true,
+                isOwnerBotDm: true,
+                checkedWithTokenKind: 'bot',
+                observedAt: Date.now(),
+                ttlMs: 3_600_000,
+              })
+              .catch(() => undefined);
+          }
+          // Probe configured Lark Topic Group Hub on startup so audience_cache is populated Fail-Closed!
+          const configuredLarkHub = larkCfg.topicGroupChannelId;
+          if (configuredLarkHub !== undefined && configuredLarkHub.trim().length > 0) {
+            const canonicalLarkHub = configuredLarkHub.trim().startsWith('lark:')
+              ? configuredLarkHub.trim()
+              : `lark:${configuredLarkHub.trim()}`;
+            await registry
+              .refreshAudience(canonicalLarkHub, client, rootAc.signal)
+              .catch(() => undefined);
           }
         }
 
@@ -610,7 +658,8 @@ async function main(): Promise<void> {
             webUrl: webServer?.baseUrl ?? null,
             bootstrapUrl: webServer?.bootstrapUrl ?? null,
             webPort: webServer?.port ?? null,
-            ownerBotDmChannelId: resolvedOwnerBotDmChannelId,
+            ownerBotDmChannelId: resolvedOwnerBotDmChannelIds[0] ?? null,
+            ownerBotDmChannelIds: resolvedOwnerBotDmChannelIds,
             registeredPlatforms: registry.list().map((p) => p.platform),
           })}\n`,
         );

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -30,10 +31,11 @@ import { OrchestratorStore, computeObserveReport } from '@sheepdog/orchestrator'
 import { compileProfileSyncCommands } from '@sheepdog/profile';
 import {
   DEFAULT_CLI_CONFIG,
-  buildChannelsWorkerEnv,
+  LARK_CHANNEL_DEFAULTS,
   detectRawSecretsInConfigFile,
   ensureDir0700,
   getChannelEnvFilePath,
+  getLarkEnvFilePath,
   loadCliConfig,
   loadConfiguredProfile,
   parseChannelSecretEnvFile,
@@ -194,10 +196,55 @@ export interface DoctorResult {
   readonly checks: readonly DoctorCheck[];
 }
 
+function probeLarkCliAuthStatus(binary: string): { readonly ok: boolean; readonly detail: string } {
+  const trimmed = binary.trim();
+  if (trimmed.length === 0 || trimmed.length > 256 || !/^[A-Za-z0-9._/+-]+$/.test(trimmed)) {
+    return {
+      ok: false,
+      detail: `Refused invalid larkCliBinary path '${trimmed.slice(0, 64)}'`,
+    };
+  }
+  try {
+    const out = execFileSync(trimmed, ['auth', 'status'], {
+      encoding: 'utf8',
+      timeout: 5_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const lower = out.toLowerCase();
+    if (
+      lower.includes('not logged in') ||
+      lower.includes('unauthenticated') ||
+      lower.includes('logged out') ||
+      lower.includes('"authenticated":false') ||
+      lower.includes('"authenticated": false')
+    ) {
+      return {
+        ok: false,
+        detail: `${trimmed} auth status reports unauthenticated session; run '${trimmed} auth login'`,
+      };
+    }
+    return {
+      ok: true,
+      detail: `${trimmed} auth status verified (authenticated)`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const sanitized = msg
+      .replace(/cli_[A-Za-z0-9_-]+/g, '[REDACTED]')
+      .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+      .slice(0, 200);
+    return {
+      ok: false,
+      detail: `${trimmed} auth status failed: ${sanitized}`,
+    };
+  }
+}
+
 export async function runDoctor(opts: {
   readonly configDir?: string;
   readonly dataDir?: string;
   readonly profilePath?: string;
+  readonly checkLarkCliAuth?: (binary: string) => { readonly ok: boolean; readonly detail: string };
 }): Promise<DoctorResult> {
   const checks: DoctorCheck[] = [];
   const paths = resolveCliPaths(opts);
@@ -255,8 +302,14 @@ export async function runDoctor(opts: {
   const slackEnabled = parsedCfg?.channels.slack?.enabled === true;
   if (slackEnvPresent || slackEnabled) {
     try {
-      const fileKeys = slackEnvPresent ? Object.keys(parseChannelSecretEnvFile(slackEnvPath)) : [];
-      const resolvedEnv = buildChannelsWorkerEnv(paths.configDir, process.env);
+      const fileEnv = slackEnvPresent ? parseChannelSecretEnvFile(slackEnvPath) : {};
+      const fileKeys = Object.keys(fileEnv);
+      const resolvedEnv: Record<string, string | undefined> = { ...fileEnv, ...process.env };
+      for (const k of fileKeys) {
+        if ((process.env[k] ?? '').trim().length === 0) {
+          resolvedEnv[k] = fileEnv[k];
+        }
+      }
       const missingRefs: string[] = [];
       if (slackEnabled && parsedCfg?.channels.slack !== undefined) {
         const s = parsedCfg.channels.slack;
@@ -282,6 +335,72 @@ export async function runDoctor(opts: {
         name: 'channel_env_file',
         ok: false,
         detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const larkEnvPath = getLarkEnvFilePath(paths.configDir);
+  let larkEnvPresent = false;
+  try {
+    lstatSync(larkEnvPath);
+    larkEnvPresent = true;
+  } catch {
+    larkEnvPresent = false;
+  }
+  const larkCfg = parsedCfg?.channels.lark;
+  const larkEnabled = larkCfg?.enabled === true;
+  if (larkEnvPresent || larkEnabled) {
+    try {
+      const fileEnv = larkEnvPresent ? parseChannelSecretEnvFile(larkEnvPath) : {};
+      const fileKeys = Object.keys(fileEnv);
+      const resolvedEnv: Record<string, string | undefined> = { ...fileEnv, ...process.env };
+      for (const k of fileKeys) {
+        if ((process.env[k] ?? '').trim().length === 0) {
+          resolvedEnv[k] = fileEnv[k];
+        }
+      }
+      const missingRefs: string[] = [];
+      if (larkEnabled && larkCfg !== undefined) {
+        const appIdVar = larkCfg.appIdRef.slice(4);
+        const appSecretVar = larkCfg.appSecretRef.slice(4);
+        if ((resolvedEnv[appIdVar] ?? '').trim().length === 0) missingRefs.push(appIdVar);
+        if ((resolvedEnv[appSecretVar] ?? '').trim().length === 0) missingRefs.push(appSecretVar);
+      }
+      const inboundMode = larkCfg?.inboundMode ?? LARK_CHANNEL_DEFAULTS.inboundMode;
+      const shadowOutbound = larkCfg?.shadowOutbound ?? LARK_CHANNEL_DEFAULTS.shadowOutbound;
+      checks.push({
+        name: 'lark_env_file',
+        ok: missingRefs.length === 0,
+        detail:
+          missingRefs.length === 0
+            ? `Lark credentials ready (${larkEnvPresent ? `0600 ${larkEnvPath} keys=[${fileKeys.join(',')}]` : 'process.env'}${larkEnabled ? `, inboundMode=${inboundMode}, shadowOutbound=${String(shadowOutbound)}` : ''})`
+            : `Missing required Lark env var(s): ${missingRefs.join(', ')} (place in 0600 ${larkEnvPath} or process env)`,
+      });
+    } catch (err) {
+      checks.push({
+        name: 'lark_env_file',
+        ok: false,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  if (larkEnabled && larkCfg !== undefined) {
+    const userTransport = larkCfg.userTransport ?? LARK_CHANNEL_DEFAULTS.userTransport;
+    if (userTransport === 'disabled') {
+      checks.push({
+        name: 'lark_cli_auth',
+        ok: true,
+        detail: "Lark userTransport is 'disabled' (bot-only mode; lark-cli auth not required)",
+      });
+    } else {
+      const binary = larkCfg.larkCliBinary ?? LARK_CHANNEL_DEFAULTS.larkCliBinary;
+      const probeFn = opts.checkLarkCliAuth ?? probeLarkCliAuthStatus;
+      const authRes = probeFn(binary);
+      checks.push({
+        name: 'lark_cli_auth',
+        ok: authRes.ok,
+        detail: authRes.detail,
       });
     }
   }
@@ -660,6 +779,10 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
           ? { extraOutboundGatesSha256: cfg.extraOutboundGatesSha256 }
           : {}),
         ...(cfg.alertChannelId !== undefined ? { alertChannelId: cfg.alertChannelId } : {}),
+        ...(cfg.defaultOwnerNoticeChannelId !== undefined
+          ? { defaultOwnerNoticeChannelId: cfg.defaultOwnerNoticeChannelId }
+          : {}),
+        ...(cfg.ownerRoutingMode !== undefined ? { ownerRoutingMode: cfg.ownerRoutingMode } : {}),
         enableExternalInbound,
         enableOrchestrator: !getBool(parsed.values, 'no-orchestrator'),
         channelsConfig: cfg.channels,
@@ -911,17 +1034,29 @@ export async function runSd2Cli(argv: readonly string[]): Promise<number> {
 
     if (cmd === 'hub') {
       const list = await client.outboxInspect({ limit: 100 });
+      const larkTopicHub = cfg.channels.lark?.topicGroupChannelId;
+      const canonicalLarkTopicHub =
+        larkTopicHub !== undefined
+          ? larkTopicHub.startsWith('lark:')
+            ? larkTopicHub
+            : `lark:${larkTopicHub}`
+          : undefined;
       const hubEntries = list.entries.filter(
         (e) =>
           e.pinInChannel === true ||
           (cfg.hubChannelId !== undefined && e.channelId === cfg.hubChannelId) ||
           (cfg.channels.slack?.hubChannelId !== undefined &&
-            e.channelId === cfg.channels.slack.hubChannelId),
+            e.channelId === cfg.channels.slack.hubChannelId) ||
+          (canonicalLarkTopicHub !== undefined && e.channelId === canonicalLarkTopicHub),
       );
       writeOut(
         `${JSON.stringify(
           {
-            hubChannelId: cfg.hubChannelId ?? cfg.channels.slack?.hubChannelId ?? null,
+            hubChannelId:
+              cfg.hubChannelId ??
+              cfg.channels.slack?.hubChannelId ??
+              canonicalLarkTopicHub ??
+              null,
             entries: hubEntries,
           },
           null,

@@ -15,6 +15,7 @@ export interface OutboxDispatcherOptions {
   readonly client: SheepdogClient;
   readonly registry: ChannelRegistry;
   readonly shadowMode: boolean;
+  readonly shadowPlatforms?: ReadonlySet<string>;
   readonly redactor?: SecretRedactor;
   readonly pollIntervalMs?: number;
   readonly eventWaitMs?: number;
@@ -70,6 +71,8 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
         const emoji: unknown = Reflect.get(rParsed, 'emoji');
         const rawTarget: unknown =
           Reflect.get(rParsed, 'targetMessageTs') ?? Reflect.get(rParsed, 'sourceId');
+        const identityModeVal: unknown = Reflect.get(rParsed, 'identityMode');
+        const reactionIdVal: unknown = Reflect.get(rParsed, 'reactionId');
         let targetMessageTs =
           typeof rawTarget === 'string' && rawTarget.length > 0 ? rawTarget : '';
         if (entry.channelId !== null && targetMessageTs.startsWith(`${entry.channelId}:`)) {
@@ -81,13 +84,23 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
             targetMessageTs = last;
           }
         }
+        const identityMode =
+          identityModeVal === 'bot' || identityModeVal === 'user' ? identityModeVal : undefined;
+        const reactionId =
+          typeof reactionIdVal === 'string' && reactionIdVal.length > 0 ? reactionIdVal : undefined;
         if (
           (action === 'add' || action === 'remove') &&
           typeof emoji === 'string' &&
           emoji.length > 0 &&
           targetMessageTs.length > 0
         ) {
-          reactionOp = { action, emoji, targetMessageTs };
+          reactionOp = {
+            action,
+            emoji,
+            targetMessageTs,
+            ...(identityMode !== undefined ? { identityMode } : {}),
+            ...(reactionId !== undefined ? { reactionId } : {}),
+          };
         }
       }
     } catch {
@@ -197,6 +210,7 @@ export class OutboxDispatcher {
   private readonly client: SheepdogClient;
   private readonly registry: ChannelRegistry;
   private readonly shadowMode: boolean;
+  private readonly shadowPlatforms: ReadonlySet<string>;
   private readonly redactor: SecretRedactor;
   private readonly pollIntervalMs: number;
   private readonly eventWaitMs: number;
@@ -218,6 +232,7 @@ export class OutboxDispatcher {
     this.client = options.client;
     this.registry = options.registry;
     this.shadowMode = options.shadowMode;
+    this.shadowPlatforms = new Set(options.shadowPlatforms ?? []);
     this.redactor = options.redactor ?? new SecretRedactor();
     this.pollIntervalMs = options.pollIntervalMs ?? 400;
     this.eventWaitMs = options.eventWaitMs ?? 5_000;
@@ -295,6 +310,12 @@ export class OutboxDispatcher {
         }
       }
     }
+    for (const shadowPlatform of this.shadowPlatforms) {
+      const pfx = `${shadowPlatform}:`;
+      if (!activePrefixes.includes(pfx)) {
+        activePrefixes.push(pfx);
+      }
+    }
     if (activePrefixes.length === 0) {
       return 0;
     }
@@ -359,8 +380,12 @@ export class OutboxDispatcher {
       return;
     }
 
-    // Spec 006 E4 / M10: Under --shadow, external channels are ALWAYS suppressed without network call!
-    if (this.shadowMode && parsedCh.platform !== 'web') {
+    // Spec 006 E4 / M10 & Spec 008 Wave 0: Under global --shadow OR per-platform shadowOutbound,
+    // external channels are ALWAYS suppressed without network call!
+    if (
+      parsedCh.platform !== 'web' &&
+      (this.shadowMode || this.shadowPlatforms.has(parsedCh.platform))
+    ) {
       const preview = renderShadowPreview(msg);
       await this.client.outboxMarkShadowSuppressed({
         outboxId: entry.outboxId,
@@ -383,24 +408,53 @@ export class OutboxDispatcher {
     }
 
     try {
-      // 1. Reaction operation (`U-046`: add/remove emoji strictly via bot token!)
+      // 1. Reaction operation (`U-046` / Spec 008 I-008-9: add/remove emoji with durable reaction_id)
       if (msg.reactionOp !== undefined) {
         const ref = {
           externalChannelId: msg.externalChannelId,
           externalMessageId: msg.reactionOp.targetMessageTs,
         };
+        const reactOptions =
+          msg.reactionOp.identityMode !== undefined || msg.reactionOp.reactionId !== undefined
+            ? {
+                ...(msg.reactionOp.identityMode !== undefined
+                  ? { identityMode: msg.reactionOp.identityMode }
+                  : {}),
+                ...(msg.reactionOp.reactionId !== undefined
+                  ? { reactionId: msg.reactionOp.reactionId }
+                  : {}),
+              }
+            : undefined;
+        let ackExternalMessageId = `reaction:${msg.reactionOp.targetMessageTs}`;
         if (msg.reactionOp.action === 'add') {
           if (plugin.addReaction !== undefined) {
-            await plugin.addReaction(ref, msg.reactionOp.emoji, signal);
+            const addedId = await plugin.addReaction(
+              ref,
+              msg.reactionOp.emoji,
+              signal,
+              reactOptions,
+            );
+            if (typeof addedId === 'string' && addedId.trim().length > 0) {
+              ackExternalMessageId = `reaction:${addedId.trim()}`;
+            }
           }
         } else if (plugin.removeReaction !== undefined) {
-          await plugin.removeReaction(ref, msg.reactionOp.emoji, signal);
+          await plugin.removeReaction(
+            ref,
+            msg.reactionOp.emoji,
+            signal,
+            msg.reactionOp.reactionId,
+            reactOptions,
+          );
+          if (msg.reactionOp.reactionId !== undefined) {
+            ackExternalMessageId = `reaction:${msg.reactionOp.reactionId}`;
+          }
         }
         await this.client.outboxAck({
           outboxId: entry.outboxId,
           epoch: this.epoch,
           externalChannelId: msg.externalChannelId,
-          externalMessageId: msg.reactionOp.targetMessageTs,
+          externalMessageId: ackExternalMessageId,
         });
         this.onDelivered?.(entry);
         return;
@@ -591,15 +645,18 @@ export class ActionCallbackRouter {
   private readonly client: SheepdogClient;
   private readonly registry: ChannelRegistry;
   private readonly shadowMode: boolean;
+  private readonly shadowPlatforms: ReadonlySet<string>;
 
   constructor(options: {
     readonly client: SheepdogClient;
     readonly registry: ChannelRegistry;
     readonly shadowMode: boolean;
+    readonly shadowPlatforms?: ReadonlySet<string>;
   }) {
     this.client = options.client;
     this.registry = options.registry;
     this.shadowMode = options.shadowMode;
+    this.shadowPlatforms = new Set(options.shadowPlatforms ?? []);
   }
 
   async handleCallback(
@@ -708,6 +765,9 @@ export class ActionCallbackRouter {
 
       const resolvedAt = Date.now();
       for (const target of mirrorTargets) {
+        if (this.shadowPlatforms.has(target.platform)) {
+          continue;
+        }
         const plugin = this.registry.get(target.platform);
         if (plugin?.updateMessage !== undefined) {
           await plugin

@@ -90,6 +90,10 @@ export interface SheepdogOrchestratorOptions {
   readonly loopsDir?: string;
   readonly lambDir?: string;
   readonly ownerBotDmChannelId?: string | null;
+  readonly ownerBotDmChannelIds?: readonly string[];
+  readonly defaultOwnerNoticeChannelId?: string | null;
+  readonly ownerRoutingMode?: 'source_follows' | 'default_only';
+  readonly loopNoticeChannels?: Readonly<Record<string, string>>;
   readonly verifiedOwnerOnlyHubIds?: readonly string[];
   readonly alertChannelId?: string | null;
   readonly auditCopyPartyId?: PartyId | null;
@@ -136,6 +140,64 @@ function getNumField(obj: Record<string, unknown>, key: string): number | undefi
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
+interface PlatformReactionSpec {
+  readonly ackEmoji: 'eyes' | 'Get';
+  readonly ownerDoneEmoji: 'white_check_mark' | 'Get';
+}
+
+function getPlatformReactionSpec(source: string | undefined): PlatformReactionSpec | null {
+  if (source === 'slack') {
+    return { ackEmoji: 'eyes', ownerDoneEmoji: 'white_check_mark' };
+  }
+  if (source === 'lark') {
+    return { ackEmoji: 'Get', ownerDoneEmoji: 'Get' };
+  }
+  return null;
+}
+
+function extractPlatformFromChannelId(channelId: string | null | undefined): string | undefined {
+  if (channelId === null || channelId === undefined) return undefined;
+  const idx = channelId.indexOf(':');
+  if (idx <= 0) return undefined;
+  const prefix = channelId.slice(0, idx);
+  if (prefix === 'slack' || prefix === 'lark' || prefix === 'telegram' || prefix === 'web') {
+    return prefix;
+  }
+  return undefined;
+}
+
+function extractSourcePlatformForItem(item: Item | undefined, state: State): string | undefined {
+  if (item === undefined) return undefined;
+  for (let i = item.signals.length - 1; i >= 0; i -= 1) {
+    const sigId = item.signals[i];
+    if (sigId === undefined) continue;
+    const sig = getSignal(state, sigId);
+    if (sig === undefined) continue;
+    if (sig.source === 'slack' || sig.source === 'lark' || sig.source === 'telegram') {
+      return sig.source;
+    }
+    const chPlatform = extractPlatformFromChannelId(sig.channel?.id);
+    if (chPlatform === 'slack' || chPlatform === 'lark' || chPlatform === 'telegram') {
+      return chPlatform;
+    }
+  }
+  return undefined;
+}
+
+function extractLoopIdForItem(item: Item | undefined, state: State): string | undefined {
+  if (item === undefined) return undefined;
+  for (let i = item.signals.length - 1; i >= 0; i -= 1) {
+    const sigId = item.signals[i];
+    if (sigId === undefined) continue;
+    const sig = getSignal(state, sigId);
+    if (sig?.source === 'internal:loop' && sig.channel?.id.startsWith('internal:loop:')) {
+      const loopId = sig.channel.id.slice('internal:loop:'.length).trim();
+      if (loopId.length > 0) return loopId;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Runtime scheduling & coordination engine (`sd2-orchestrator`, Spec 007 Wave 1a/1b/1c + Wave 2c):
  * - Single-writer owner of `<dataDir>/orchestrator.db` (shared with `@sheepdog/loops`)
@@ -175,7 +237,10 @@ export class SheepdogOrchestrator {
   ) => void;
 
   private profile: CompiledProfile;
-  private ownerBotDmChannelId: string | null;
+  private readonly ownerBotDmChannelIds: Set<string>;
+  private defaultOwnerNoticeChannelId: string | null;
+  private readonly ownerRoutingMode: 'source_follows' | 'default_only';
+  private readonly loopNoticeChannels: ReadonlyMap<string, string>;
   private readonly verifiedOwnerOnlyHubIds: Set<string>;
   private alertChannelId: string | null;
   private auditCopyPartyId: PartyId | null;
@@ -220,7 +285,27 @@ export class SheepdogOrchestrator {
     if (options.onLog !== undefined) this.onLog = options.onLog;
     if (options.onCrashTestHook !== undefined) this.onCrashTestHook = options.onCrashTestHook;
 
-    this.ownerBotDmChannelId = options.ownerBotDmChannelId ?? null;
+    this.ownerBotDmChannelIds = new Set<string>();
+    for (const dm of options.ownerBotDmChannelIds ?? []) {
+      if (dm.trim().length > 0) this.ownerBotDmChannelIds.add(dm.trim());
+    }
+    if (
+      options.ownerBotDmChannelId !== undefined &&
+      options.ownerBotDmChannelId !== null &&
+      options.ownerBotDmChannelId.trim().length > 0
+    ) {
+      this.ownerBotDmChannelIds.add(options.ownerBotDmChannelId.trim());
+    }
+    this.defaultOwnerNoticeChannelId =
+      options.defaultOwnerNoticeChannelId !== undefined
+        ? options.defaultOwnerNoticeChannelId
+        : (options.ownerBotDmChannelId ?? null);
+    this.ownerRoutingMode = options.ownerRoutingMode ?? 'source_follows';
+    this.loopNoticeChannels = new Map<string, string>(
+      Object.entries(options.loopNoticeChannels ?? {}).filter(
+        ([k, v]) => k.trim().length > 0 && v.trim().length > 0,
+      ),
+    );
     this.verifiedOwnerOnlyHubIds = new Set(options.verifiedOwnerOnlyHubIds ?? []);
     this.alertChannelId = options.alertChannelId ?? null;
     this.auditCopyPartyId = options.auditCopyPartyId ?? null;
@@ -254,6 +339,7 @@ export class SheepdogOrchestrator {
               `loop-hash:${manifest.id}:${manifest.dirSha256.slice(0, 12)}`,
               `Loop Paused (${manifest.id})`,
               `Loop '${manifest.id}' paused (${reason}). Verify changes and run: sd2 loop approve ${manifest.id}`,
+              { channelId: this.resolveNoticeTargetChannel(true, undefined, manifest.id) },
             );
           },
           onFindings: async ({ manifest, runId, autonomy, findings, fencedPayload, summary }) => {
@@ -279,10 +365,30 @@ export class SheepdogOrchestrator {
   }
 
   setOwnerBotDmChannelId(channelId: string | null): void {
-    this.ownerBotDmChannelId = channelId;
-    if (channelId !== null) {
-      this.store.setMeta('ownerBotDmChannelId', channelId);
+    if (channelId === null) {
+      this.ownerBotDmChannelIds.clear();
+      this.store.setMeta('ownerBotDmChannelIds', '[]');
+      return;
     }
+    const trimmed = channelId.trim();
+    if (trimmed.length === 0) return;
+    this.ownerBotDmChannelIds.add(trimmed);
+    if (this.defaultOwnerNoticeChannelId === null) {
+      this.defaultOwnerNoticeChannelId = trimmed;
+    }
+    this.store.setMeta('ownerBotDmChannelId', trimmed);
+    this.store.setMeta('ownerBotDmChannelIds', JSON.stringify(Array.from(this.ownerBotDmChannelIds)));
+  }
+
+  addOwnerBotDmChannelId(channelId: string): void {
+    const trimmed = channelId.trim();
+    if (trimmed.length === 0) return;
+    this.ownerBotDmChannelIds.add(trimmed);
+    this.store.setMeta('ownerBotDmChannelIds', JSON.stringify(Array.from(this.ownerBotDmChannelIds)));
+  }
+
+  private isOwnerBotDmChannel(channelId: string): boolean {
+    return this.ownerBotDmChannelIds.has(channelId);
   }
 
   registerVerifiedHubChannel(channelId: string): void {
@@ -302,13 +408,67 @@ export class SheepdogOrchestrator {
           this.verifiedOwnerOnlyHubIds.add(ch);
         }
       }
+      if (duty.ownerBotDmChannelIds !== undefined) {
+        for (const dm of duty.ownerBotDmChannelIds) {
+          this.ownerBotDmChannelIds.add(dm);
+        }
+      }
     } catch {
-      // Non-fatal: keep last known Hub set if queryDuty transiently fails
+      // Non-fatal: keep last known Hub/DM sets if queryDuty transiently fails
     }
   }
 
-  private async upsertHubPinnedIndex(state: State): Promise<void> {
-    const hubCh = Array.from(this.verifiedOwnerOnlyHubIds)[0];
+  private findOwnerDmForPlatform(platform: string): string | undefined {
+    const prefix = `${platform}:`;
+    for (const ch of this.ownerBotDmChannelIds) {
+      if (ch.startsWith(prefix)) return ch;
+    }
+    return undefined;
+  }
+
+  private findHubForPlatform(platform: string): string | undefined {
+    const prefix = `${platform}:`;
+    for (const ch of this.verifiedOwnerOnlyHubIds) {
+      if (ch.startsWith(prefix)) return ch;
+    }
+    return undefined;
+  }
+
+  private resolveHubTargetChannel(sourcePlatform?: string, loopId?: string): string | undefined {
+    if (loopId !== undefined) {
+      const loopCh = this.loopNoticeChannels.get(loopId);
+      if (loopCh !== undefined && this.verifiedOwnerOnlyHubIds.has(loopCh)) {
+        return loopCh;
+      }
+      const loopPlat = extractPlatformFromChannelId(loopCh);
+      if (loopPlat !== undefined) {
+        const matchedLoopHub = this.findHubForPlatform(loopPlat);
+        if (matchedLoopHub !== undefined) return matchedLoopHub;
+      }
+    }
+    if (this.ownerRoutingMode === 'source_follows' && sourcePlatform !== undefined) {
+      const matched = this.findHubForPlatform(sourcePlatform);
+      if (matched !== undefined) return matched;
+    }
+    if (this.defaultOwnerNoticeChannelId !== null) {
+      if (this.verifiedOwnerOnlyHubIds.has(this.defaultOwnerNoticeChannelId)) {
+        return this.defaultOwnerNoticeChannelId;
+      }
+      const defaultPlatform = extractPlatformFromChannelId(this.defaultOwnerNoticeChannelId);
+      if (defaultPlatform !== undefined) {
+        const matchedDefault = this.findHubForPlatform(defaultPlatform);
+        if (matchedDefault !== undefined) return matchedDefault;
+      }
+    }
+    return this.verifiedOwnerOnlyHubIds.values().next().value;
+  }
+
+  private async upsertHubPinnedIndex(
+    state: State,
+    sourcePlatform?: string,
+    loopId?: string,
+  ): Promise<void> {
+    const hubCh = this.resolveHubTargetChannel(sourcePlatform, loopId);
     if (hubCh === undefined) return;
     const excludedRaw = this.store.getMeta('hub_excluded_items');
     const excluded = new Set<string>(
@@ -346,7 +506,9 @@ export class SheepdogOrchestrator {
     statusNote: string,
     state: State,
   ): Promise<void> {
-    const hubCh = Array.from(this.verifiedOwnerOnlyHubIds)[0];
+    const sourcePlatform = extractSourcePlatformForItem(item, state);
+    const loopId = extractLoopIdForItem(item, state);
+    const hubCh = this.resolveHubTargetChannel(sourcePlatform, loopId);
     if (hubCh === undefined) return;
     const excludedRaw = this.store.getMeta('hub_excluded_items');
     const excluded = new Set<string>(
@@ -411,18 +573,97 @@ export class SheepdogOrchestrator {
     return this.defaultHostKind;
   }
 
-  private resolveNoticeTargetChannel(preferAlert = false): string {
+  private resolveNoticeTargetChannel(
+    preferAlert = false,
+    sourcePlatform?: string,
+    loopId?: string,
+  ): string {
+    if (loopId !== undefined) {
+      const loopCh = this.loopNoticeChannels.get(loopId);
+      if (loopCh !== undefined) {
+        return loopCh;
+      }
+    }
     if (preferAlert && this.alertChannelId !== null) {
       return this.alertChannelId;
     }
-    if (this.ownerBotDmChannelId !== null) {
-      return this.ownerBotDmChannelId;
+    if (this.ownerRoutingMode === 'source_follows' && sourcePlatform !== undefined) {
+      const matchedDm = this.findOwnerDmForPlatform(sourcePlatform);
+      if (matchedDm !== undefined) {
+        return matchedDm;
+      }
+      const matchedHub = this.findHubForPlatform(sourcePlatform);
+      if (matchedHub !== undefined) {
+        return matchedHub;
+      }
+    }
+    if (this.defaultOwnerNoticeChannelId !== null) {
+      return this.defaultOwnerNoticeChannelId;
+    }
+    const firstDm = this.ownerBotDmChannelIds.values().next().value;
+    if (firstDm !== undefined) {
+      return firstDm;
     }
     const firstHub = this.verifiedOwnerOnlyHubIds.values().next().value;
     if (firstHub !== undefined) {
       return firstHub;
     }
     return 'web:control';
+  }
+
+  private async lookupStoredReactionId(
+    signalId: SignalId,
+    rawSourceId: string | undefined,
+    channelId: string | undefined,
+  ): Promise<string | undefined> {
+    try {
+      const inspect = await this.client.outboxInspect({ limit: 200 });
+      const candidates = new Set<string>([`react:ack:${signalId}`, `react:eyes:${signalId}`]);
+      const match = inspect.entries.find(
+        (e) => candidates.has(e.outboxId) && e.externalMessageId !== null,
+      );
+      if (match === undefined || match.externalMessageId === null) {
+        return undefined;
+      }
+      const extId = match.externalMessageId;
+      if (!extId.startsWith('reaction:')) {
+        return undefined;
+      }
+      const stripped = extId.slice('reaction:'.length).trim();
+      if (stripped.length === 0) return undefined;
+      let targetMessageTs = rawSourceId ?? '';
+      if (channelId !== undefined && targetMessageTs.startsWith(`${channelId}:`)) {
+        targetMessageTs = targetMessageTs.slice(channelId.length + 1);
+      }
+      if (stripped === targetMessageTs) {
+        return undefined;
+      }
+      return stripped;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async removeAckReactionForSignal(sigId: SignalId, state: State): Promise<void> {
+    const sig = getSignal(state, sigId);
+    const reactSpec = getPlatformReactionSpec(sig?.source);
+    if (sig === undefined || reactSpec === null) return;
+    const reactionId =
+      sig.source === 'lark'
+        ? await this.lookupStoredReactionId(sigId, sig.sourceId, sig.channel?.id)
+        : undefined;
+    try {
+      await this.client.noticeSubmit({
+        mode: 'reaction',
+        outboxId: `react:ack:rm:${sigId}`,
+        signalId: sigId,
+        action: 'remove',
+        emoji: reactSpec.ackEmoji,
+        ...(reactionId !== undefined ? { reactionId } : {}),
+      });
+    } catch {
+      // Non-fatal if bot cannot modify reaction
+    }
   }
 
   private async emitOwnerAlert(
@@ -540,9 +781,24 @@ export class SheepdogOrchestrator {
     if (this.started) return;
     this.started = true;
 
+    const storedOwnerDmsRaw = this.store.getMeta('ownerBotDmChannelIds');
+    if (this.ownerBotDmChannelIds.size === 0 && storedOwnerDmsRaw !== null) {
+      try {
+        const parsed: unknown = JSON.parse(storedOwnerDmsRaw);
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (typeof entry === 'string' && entry.trim().length > 0) {
+              this.ownerBotDmChannelIds.add(entry.trim());
+            }
+          }
+        }
+      } catch {
+        // ignore corrupt meta
+      }
+    }
     const storedOwnerDm = this.store.getMeta('ownerBotDmChannelId');
-    if (this.ownerBotDmChannelId === null && storedOwnerDm !== null) {
-      this.ownerBotDmChannelId = storedOwnerDm;
+    if (this.ownerBotDmChannelIds.size === 0 && storedOwnerDm !== null && storedOwnerDm.trim().length > 0) {
+      this.ownerBotDmChannelIds.add(storedOwnerDm.trim());
     }
 
     // 1. Clean up orphan run PID files left by any previous hard crash
@@ -773,25 +1029,31 @@ export class SheepdogOrchestrator {
         if (opened !== undefined) {
           await this.mirrorItemToVerifiedHub(opened, '新事项已立案并同步到聚合台。', state);
         }
-        await this.upsertHubPinnedIndex(state);
+        await this.upsertHubPinnedIndex(
+          state,
+          extractSourcePlatformForItem(opened, state),
+          extractLoopIdForItem(opened, state),
+        );
       }
       return;
     }
 
     if (ev.type === 'item.handedOff') {
-      // U-090: Announce handoff in Hub/Owner channel + update Hub T-n mirror & pinned index
+      // U-090: Announce handoff in source-matched Hub/Owner channel + update Hub T-n mirror & pinned index
+      const { state } = await this.fetchKernelState();
+      const moved = getItem(state, ev.payload.itemId);
+      const sourcePlatform = extractSourcePlatformForItem(moved, state);
+      const loopId = extractLoopIdForItem(moved, state);
       await this.emitOwnerAlert(
         `handoff:${ev.payload.itemId}:${ev.payload.to}:${String(ev.at)}`,
         `Item Handed Off (${ev.payload.itemId})`,
         `Item '${ev.payload.itemId}' handed off from ${ev.payload.from} to ${ev.payload.to}.`,
         {
-          channelId: this.resolveNoticeTargetChannel(false),
+          channelId: this.resolveNoticeTargetChannel(false, sourcePlatform, loopId),
           itemId: ev.payload.itemId,
         },
       );
       if (this.verifiedOwnerOnlyHubIds.size > 0) {
-        const { state } = await this.fetchKernelState();
-        const moved = getItem(state, ev.payload.itemId);
         if (moved !== undefined) {
           await this.mirrorItemToVerifiedHub(
             moved,
@@ -799,33 +1061,20 @@ export class SheepdogOrchestrator {
             state,
           );
         }
-        await this.upsertHubPinnedIndex(state);
+        await this.upsertHubPinnedIndex(state, sourcePlatform, loopId);
       }
       return;
     }
 
     if (ev.type === 'item.closed') {
       // U-021: Auto-close `oneshot` sessions bound to this item's responsible party if no other open items remain
-      // U-046: Remove `:eyes:` reaction on Slack inbound signals attached to the closed item
+      // U-046 / I-008-9: Remove semantic ack reaction on inbound signals attached to the closed item
       const { state } = await this.fetchKernelState();
       const closedItem = getItem(state, ev.payload.itemId);
       if (closedItem !== undefined) {
         this.store.resolveOwnerEchoesForItem(closedItem.id, this.clock());
         for (const sigId of closedItem.signals) {
-          const sig = getSignal(state, sigId);
-          if (sig?.source === 'slack') {
-            try {
-              await this.client.noticeSubmit({
-                mode: 'reaction',
-                outboxId: `react:eyes:rm:${sigId}`,
-                signalId: sigId,
-                action: 'remove',
-                emoji: 'eyes',
-              });
-            } catch {
-              // Non-fatal if bot cannot modify reaction
-            }
-          }
+          await this.removeAckReactionForSignal(sigId, state);
         }
         const remainingForParty = listItems(state).some(
           (it) => it.status === 'open' && it.responsible === closedItem.responsible,
@@ -850,7 +1099,11 @@ export class SheepdogOrchestrator {
         }
         if (this.verifiedOwnerOnlyHubIds.size > 0) {
           await this.mirrorItemToVerifiedHub(closedItem, '事项已结案关闭。', state);
-          await this.upsertHubPinnedIndex(state);
+          await this.upsertHubPinnedIndex(
+            state,
+            extractSourcePlatformForItem(closedItem, state),
+            extractLoopIdForItem(closedItem, state),
+          );
         }
       }
       return;
@@ -868,22 +1121,9 @@ export class SheepdogOrchestrator {
       }
       if (del?.itemId !== undefined) {
         this.store.resolveOwnerEchoesForItem(del.itemId, this.clock());
-        // U-046: Remove `:eyes:` reaction when the session completes/reports on the attached Slack signals
+        // U-046 / I-008-9: Remove semantic ack reaction when the session completes/reports on attached signals
         for (const sigId of del.signalIds) {
-          const sig = getSignal(state, sigId);
-          if (sig?.source === 'slack') {
-            try {
-              await this.client.noticeSubmit({
-                mode: 'reaction',
-                outboxId: `react:eyes:rm:${sigId}`,
-                signalId: sigId,
-                action: 'remove',
-                emoji: 'eyes',
-              });
-            } catch {
-              // Non-fatal
-            }
-          }
+          await this.removeAckReactionForSignal(sigId, state);
         }
       }
       return;
@@ -1011,11 +1251,14 @@ export class SheepdogOrchestrator {
         ? ownerPartyId
         : this.profile.partyBySenderKey.get(`${skeleton.source}\0${skeleton.sender.ref}`)?.id;
 
-    // 4a. Check owner commands strictly gated by I-007-3 surface rules!
+    // 4a. Check owner commands strictly gated by I-007-3 / I-008-1 surface rules!
     const parsedCmd = parseOwnerCommandText(body);
     if (parsedCmd !== null && senderParty === ownerPartyId) {
-      if (skeleton.channel.id.startsWith('slack:') && !skeleton.channel.id.startsWith('slack:D')) {
-        // Re-sync live verified ownerOnly Hub set from sd2d before trusting any non-DM Slack channel!
+      if (
+        skeleton.channel.id !== 'web:control' &&
+        !this.isOwnerBotDmChannel(skeleton.channel.id)
+      ) {
+        // Re-sync live verified ownerOnly Hub & ownerBotDm sets from sd2d before trusting any external channel!
         await this.syncVerifiedHubChannelsFromDaemon();
       }
       const rootRef = skeleton.refs.thread ?? skeleton.refs.root ?? skeleton.refs.replyTo;
@@ -1026,21 +1269,22 @@ export class SheepdogOrchestrator {
         ownerPartyId,
         contentType: skeleton.contentType,
         channelId: skeleton.channel.id,
-        ownerBotDmChannelId: this.ownerBotDmChannelId,
+        ownerBotDmChannelIds: this.ownerBotDmChannelIds,
         verifiedOwnerOnlyHubIds: this.verifiedOwnerOnlyHubIds,
         isStartCardThread,
       });
       if (auth.authorized) {
         this.onCrashTestHook?.('after_command_before_apply');
         await this.executeOwnerCommand(skeleton, signalRev, parsedCmd, state);
-        if (skeleton.source === 'slack') {
+        const cmdReactSpec = getPlatformReactionSpec(skeleton.source);
+        if (cmdReactSpec !== null) {
           try {
             await this.client.noticeSubmit({
               mode: 'reaction',
-              outboxId: `react:check:${skeleton.signalId}`,
+              outboxId: `react:done:${skeleton.signalId}`,
               signalId: skeleton.signalId,
               action: 'add',
-              emoji: 'white_check_mark',
+              emoji: cmdReactSpec.ownerDoneEmoji,
             });
           } catch {
             // Non-fatal
@@ -1054,7 +1298,7 @@ export class SheepdogOrchestrator {
     if (
       senderParty === ownerPartyId &&
       isHumanTextContentType(skeleton.contentType) &&
-      skeleton.channel.id !== this.ownerBotDmChannelId
+      !this.isOwnerBotDmChannel(skeleton.channel.id)
     ) {
       await this.handleOwnerContextSignal(skeleton, body, state);
       if (skeleton.channel.kind === 'dm' && skeleton.channel.dmPeer === 'other') {
@@ -1106,7 +1350,7 @@ export class SheepdogOrchestrator {
               ownerPartyId,
               contentType: skeleton.contentType,
               channelId: skeleton.channel.id,
-              ownerBotDmChannelId: this.ownerBotDmChannelId,
+              ownerBotDmChannelIds: this.ownerBotDmChannelIds,
               verifiedOwnerOnlyHubIds: this.verifiedOwnerOnlyHubIds,
               isStartCardThread,
             })
@@ -1179,7 +1423,7 @@ export class SheepdogOrchestrator {
     // Track owner echoes for 5-minute bring-back (`U-058`/`U-106`)
     if (
       senderParty === ownerPartyId &&
-      skeleton.channel.id === this.ownerBotDmChannelId &&
+      this.isOwnerBotDmChannel(skeleton.channel.id) &&
       plan.attachedItems.length > 0
     ) {
       const primaryItem = plan.attachedItems[0];
@@ -1199,9 +1443,10 @@ export class SheepdogOrchestrator {
       }
     }
 
-    // U-046: Add `:eyes:` (or `:white_check_mark:` for owner replies) via xoxb- when an inbound Slack message is attached to an item
+    // U-046 / I-008-9: Add semantic ack reaction by source platform when an inbound message is attached to an item
+    const inboundReactSpec = getPlatformReactionSpec(skeleton.source);
     if (
-      skeleton.source === 'slack' &&
+      inboundReactSpec !== null &&
       (plan.kind === 'opened' || plan.kind === 'coalesced' || plan.kind === 'held' || plan.kind === 'delivered')
     ) {
       const isOwnerReply = senderParty === ownerPartyId;
@@ -1209,11 +1454,11 @@ export class SheepdogOrchestrator {
         await this.client.noticeSubmit({
           mode: 'reaction',
           outboxId: isOwnerReply
-            ? `react:check:${skeleton.signalId}`
-            : `react:eyes:${skeleton.signalId}`,
+            ? `react:done:${skeleton.signalId}`
+            : `react:ack:${skeleton.signalId}`,
           signalId: skeleton.signalId,
           action: 'add',
-          emoji: isOwnerReply ? 'white_check_mark' : 'eyes',
+          emoji: isOwnerReply ? inboundReactSpec.ownerDoneEmoji : inboundReactSpec.ackEmoji,
         });
       } catch {
         // Bot may not be in channel (documented U-046 partial degradation)
@@ -1293,9 +1538,13 @@ export class SheepdogOrchestrator {
     cmd: NonNullable<ReturnType<typeof parseOwnerCommandText>>,
     state: State,
   ): Promise<void> {
-    const replyCh = skeleton.channel.id === 'web:control'
-      ? 'web:control'
-      : this.resolveNoticeTargetChannel(false);
+    const cmdPlatform = extractPlatformFromChannelId(skeleton.channel.id);
+    const replyCh =
+      skeleton.channel.id === 'web:control' ||
+      this.isOwnerBotDmChannel(skeleton.channel.id) ||
+      this.verifiedOwnerOnlyHubIds.has(skeleton.channel.id)
+        ? skeleton.channel.id
+        : this.resolveNoticeTargetChannel(false, cmdPlatform);
 
     if (cmd.kind === 'todo') {
       const openObs = listObligations(state).filter(
@@ -1394,7 +1643,12 @@ export class SheepdogOrchestrator {
           excluded.delete(targetItemId);
         }
         this.store.setMeta('hub_excluded_items', Array.from(excluded).join(','));
-        await this.upsertHubPinnedIndex(state);
+        const movedItem = getItem(state, targetItemId);
+        await this.upsertHubPinnedIndex(
+          state,
+          extractSourcePlatformForItem(movedItem, state),
+          extractLoopIdForItem(movedItem, state),
+        );
         await this.emitOwnerAlert(
           `cmd_hub_move:${skeleton.signalId}`,
           cmd.kind === 'move_out_of_hub' ? `已移出聚合台 (${targetItemId})` : `已放入聚合台 (${targetItemId})`,
@@ -2135,7 +2389,7 @@ export class SheepdogOrchestrator {
         `[Loop Shadow] ${args.loopId} (${String(args.findingsCount)} findings)`,
         `${args.summary ?? 'Shadow loop detected actionable findings.'}\n\n${args.fencedPayload.slice(0, 1200)}`,
         {
-          channelId: this.resolveNoticeTargetChannel(false),
+          channelId: this.resolveNoticeTargetChannel(false, undefined, args.loopId),
           actions: [
             {
               actionKind: 'loop_promote',
@@ -2285,11 +2539,17 @@ export class SheepdogOrchestrator {
           await this.handleDeadSessionRecovery(del, hostSessionRef, freshState);
         } else if (outcome.status === 'unverifiable_pending') {
           // U-039: Notify owner when transcript verification is ambiguous
+          const delItem = del.itemId !== undefined ? getItem(freshState, del.itemId) : undefined;
+          const delPlatform = extractSourcePlatformForItem(delItem, freshState);
+          const delLoopId = extractLoopIdForItem(delItem, freshState);
           await this.emitOwnerAlert(
             `unverifiable:${del.id}`,
             `Delivery Verification Pending (${del.id})`,
             `Delivery '${del.id}' to '${del.targetParty}' returned unverifiable transcript status; please inspect.`,
-            { ...(del.itemId !== undefined ? { itemId: del.itemId } : {}) },
+            {
+              channelId: this.resolveNoticeTargetChannel(true, delPlatform, delLoopId),
+              ...(del.itemId !== undefined ? { itemId: del.itemId } : {}),
+            },
           );
         }
       } finally {
@@ -2466,8 +2726,14 @@ export class SheepdogOrchestrator {
               ? String(Reflect.get(payload, 'body'))
               : '';
             const itemIdVal: unknown = Reflect.get(payload, 'itemId');
+            const sourcePlatformVal: unknown = Reflect.get(payload, 'sourcePlatform');
+            const loopIdVal: unknown = Reflect.get(payload, 'loopId');
             await this.emitOwnerAlert(row.noticeKey, title, body, {
-              channelId: this.resolveNoticeTargetChannel(false),
+              channelId: this.resolveNoticeTargetChannel(
+                false,
+                typeof sourcePlatformVal === 'string' ? sourcePlatformVal : undefined,
+                typeof loopIdVal === 'string' ? loopIdVal : undefined,
+              ),
               ...(typeof itemIdVal === 'string' ? { itemId: itemIdVal } : {}),
             });
           }
@@ -2547,6 +2813,9 @@ export class SheepdogOrchestrator {
           escalationsSent += 1;
         } else {
           // Owner-facing escalation: respect Quiet Hours (00:00-09:00 Asia/Shanghai)!
+          const obItem = getItem(state, ob.itemId);
+          const obSourcePlatform = extractSourcePlatformForItem(obItem, state);
+          const obLoopId = extractLoopIdForItem(obItem, state);
           const title = `待处理催办 (${ob.itemId})`;
           const body = `事项 ${ob.itemId} 的 ${ob.owes}（debtor=${ob.debtor}）已等待 ${String(Math.round(elapsedMs / 60_000))} 分钟，请确认。`;
           if (isInQuietHours(now, this.quietHours)) {
@@ -2555,14 +2824,20 @@ export class SheepdogOrchestrator {
               noticeKey: nudgeKey,
               obligationId: ob.id,
               releaseAt,
-              payloadJson: JSON.stringify({ title, body, itemId: ob.itemId }),
+              payloadJson: JSON.stringify({
+                title,
+                body,
+                itemId: ob.itemId,
+                ...(obSourcePlatform !== undefined ? { sourcePlatform: obSourcePlatform } : {}),
+                ...(obLoopId !== undefined ? { loopId: obLoopId } : {}),
+              }),
               createdAt: now,
             });
             this.store.markNudgeSent(nudgeKey, now);
             deferredQuietNotices += 1;
           } else {
             await this.emitOwnerAlert(nudgeKey, title, body, {
-              channelId: this.resolveNoticeTargetChannel(false),
+              channelId: this.resolveNoticeTargetChannel(false, obSourcePlatform, obLoopId),
               itemId: ob.itemId,
             });
             this.store.markNudgeSent(nudgeKey, now);
@@ -2575,11 +2850,15 @@ export class SheepdogOrchestrator {
     // 3. 5-minute owner echo bring-back (`U-058`/`U-106`)
     const overdueEchoes = this.store.listOverdueOwnerEchoes(now - this.ownerEchoTimeoutMs);
     for (const echo of overdueEchoes) {
+      const echoPlatform = extractPlatformFromChannelId(echo.channelId);
       await this.emitOwnerAlert(
         `echo-overdue:${echo.echoId}`,
         `超时未回音提醒 (${echo.targetParty})`,
         `你发给 ${echo.targetParty} 的消息（signal=${echo.signalId}, item=${echo.itemId ?? 'n/a'}）超过 5 分钟未见回音，请检查会话状态。`,
-        { ...(echo.itemId !== null ? { itemId: echo.itemId } : {}) },
+        {
+          channelId: this.resolveNoticeTargetChannel(false, echoPlatform),
+          ...(echo.itemId !== null ? { itemId: echo.itemId } : {}),
+        },
       );
       this.store.markOwnerEchoAlerted(echo.echoId, now);
       overdueEchoAlerts += 1;

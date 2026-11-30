@@ -45,6 +45,9 @@ export interface SupervisorOptions {
   readonly extraOutboundGatesModule?: string;
   readonly extraOutboundGatesSha256?: string;
   readonly ownerBotDmChannelId?: string | null;
+  readonly ownerBotDmChannelIds?: readonly string[];
+  readonly defaultOwnerNoticeChannelId?: string | null;
+  readonly ownerRoutingMode?: 'source_follows' | 'default_only';
   readonly verifiedOwnerOnlyHubIds?: readonly string[];
   readonly alertChannelId?: string | null;
   readonly enableExternalInbound: boolean;
@@ -263,10 +266,29 @@ export async function startSupervisedRuntime(
     const webUrl = typeof chReady.webUrl === 'string' ? chReady.webUrl : null;
     const bootstrapUrl = typeof chReady.bootstrapUrl === 'string' ? chReady.bootstrapUrl : null;
     const webPort = typeof chReady.webPort === 'number' ? chReady.webPort : null;
-    const resolvedOwnerDm =
-      typeof chReady.ownerBotDmChannelId === 'string'
-        ? chReady.ownerBotDmChannelId
-        : (options.ownerBotDmChannelId ?? null);
+    const resolvedOwnerDmSet = new Set<string>();
+    if (Array.isArray(chReady.ownerBotDmChannelIds)) {
+      for (const id of chReady.ownerBotDmChannelIds) {
+        if (typeof id === 'string' && id.trim().length > 0) {
+          resolvedOwnerDmSet.add(id.trim());
+        }
+      }
+    }
+    if (typeof chReady.ownerBotDmChannelId === 'string' && chReady.ownerBotDmChannelId.trim().length > 0) {
+      resolvedOwnerDmSet.add(chReady.ownerBotDmChannelId.trim());
+    }
+    for (const id of options.ownerBotDmChannelIds ?? []) {
+      if (id.trim().length > 0) resolvedOwnerDmSet.add(id.trim());
+    }
+    if (
+      options.ownerBotDmChannelId !== undefined &&
+      options.ownerBotDmChannelId !== null &&
+      options.ownerBotDmChannelId.trim().length > 0
+    ) {
+      resolvedOwnerDmSet.add(options.ownerBotDmChannelId.trim());
+    }
+    const resolvedOwnerDms = Array.from(resolvedOwnerDmSet);
+    const resolvedOwnerDm = resolvedOwnerDms[0] ?? null;
 
     // Process #3: sd2-orchestrator (scrubbed env + per-boot rotated system:orchestrator token via stdin!)
     if (enableOrchestrator) {
@@ -283,6 +305,13 @@ export async function startSupervisedRuntime(
           ...(options.loopsDir !== undefined ? { loopsDir: options.loopsDir } : {}),
           ...(options.lambDir !== undefined ? { lambDir: options.lambDir } : {}),
           ownerBotDmChannelId: resolvedOwnerDm,
+          ...(resolvedOwnerDms.length > 0 ? { ownerBotDmChannelIds: resolvedOwnerDms } : {}),
+          ...(options.defaultOwnerNoticeChannelId !== undefined
+            ? { defaultOwnerNoticeChannelId: options.defaultOwnerNoticeChannelId }
+            : {}),
+          ...(options.ownerRoutingMode !== undefined
+            ? { ownerRoutingMode: options.ownerRoutingMode }
+            : {}),
           ...(options.verifiedOwnerOnlyHubIds !== undefined
             ? { verifiedOwnerOnlyHubIds: options.verifiedOwnerOnlyHubIds }
             : {}),

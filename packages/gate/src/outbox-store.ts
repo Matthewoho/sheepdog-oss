@@ -343,6 +343,7 @@ export interface OutboxStore {
   ): void;
   getAudienceCache(channelId: string): AudienceCacheRow | undefined;
   getOwnerBotDmChannelId(): string | undefined;
+  listOwnerBotDmChannelIds(): readonly string[];
   listVerifiedOwnerOnlyChannels(now: number): readonly AudienceCacheRow[];
   setWebEndpoint(webUrl: string, now: number): void;
   getWebEndpoint(): string | undefined;
@@ -2029,11 +2030,29 @@ export function openOutboxStore(dataDir: string): OutboxStore {
     getOwnerBotDmChannelId(): string | undefined {
       const row = db
         .prepare(
-          `SELECT channel_id FROM audience_cache WHERE is_owner_bot_dm = 1 ORDER BY observed_at DESC LIMIT 1`,
+          `SELECT channel_id FROM audience_cache WHERE is_owner_bot_dm = 1 ORDER BY observed_at DESC, channel_id ASC LIMIT 1`,
         )
         .get();
       if (row === undefined || typeof row !== 'object' || row === null) return undefined;
       return readNullableStr(row, 'channel_id') ?? undefined;
+    },
+
+    listOwnerBotDmChannelIds(): readonly string[] {
+      const rows = db
+        .prepare(
+          `SELECT channel_id FROM audience_cache WHERE is_owner_bot_dm = 1 ORDER BY observed_at DESC, channel_id ASC`,
+        )
+        .all();
+      const out: string[] = [];
+      for (const row of rows) {
+        if (row !== undefined && typeof row === 'object' && row !== null) {
+          const ch = readNullableStr(row, 'channel_id');
+          if (ch !== null && ch.length > 0) {
+            out.push(ch);
+          }
+        }
+      }
+      return out;
     },
 
     listVerifiedOwnerOnlyChannels(now: number): readonly AudienceCacheRow[] {

@@ -1174,6 +1174,8 @@ export const NoticeReactionEmojiSchema = z.enum([
   'white_check_mark',
   'ok_hand',
   'hourglass_flowing_sand',
+  'Get',
+  'DONE',
 ]);
 export type NoticeReactionEmoji = z.infer<typeof NoticeReactionEmojiSchema>;
 
@@ -1207,6 +1209,8 @@ export const NoticeSubmitParamsSchema = z.discriminatedUnion('mode', [
       signalId: NonEmptyStringSchema,
       action: z.enum(['add', 'remove']),
       emoji: NoticeReactionEmojiSchema,
+      identityMode: z.enum(['bot', 'user']).optional(),
+      reactionId: NonEmptyStringSchema.optional(),
     })
     .strict(),
   z
@@ -1367,6 +1371,7 @@ export const QueryDutyResultSchema = z
     openAsksCount: NonNegIntSchema,
     outboxCounts: OutboxCountsSchema,
     verifiedOwnerOnlyHubIds: z.array(NonEmptyStringSchema).optional(),
+    ownerBotDmChannelIds: z.array(NonEmptyStringSchema).optional(),
     loops: z.array(DutyLoopSummarySchema).optional(),
     seq: NonNegIntSchema,
   })
