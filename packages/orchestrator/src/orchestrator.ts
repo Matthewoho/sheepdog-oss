@@ -995,6 +995,16 @@ export class SheepdogOrchestrator {
 
     // 4. External / Web human & bot messages
     const { state } = await this.fetchKernelState();
+    const liveSig = getSignal(state, skeleton.signalId);
+    if (liveSig === undefined) {
+      return;
+    }
+    // If a newer revision or redaction has already committed in the ledger ahead of this event
+    // (e.g. `signal.revised` / `signal.redacted` arrived before the orchestrator consumed `signal.recorded`),
+    // skip the superseded revision cleanly — the subsequent event in the log will triage the latest rev!
+    if (liveSig.rev > signalRev || (liveSig.redacted && !isRedacted)) {
+      return;
+    }
     const ownerPartyId = this.profile.data.persona.ownerPartyId;
     const senderParty =
       skeleton.source === 'web' && skeleton.sender.ref === ownerPartyId

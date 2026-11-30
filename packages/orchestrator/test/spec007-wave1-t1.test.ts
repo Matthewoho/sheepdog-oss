@@ -6,7 +6,7 @@ import { SheepdogClient } from '@sheepdog/client';
 import { addToken } from '@sheepdog/daemon';
 import type { DispatchRequest, HostKind, HostPlugin, Run } from '@sheepdog/delivery';
 import { startGatedDaemon } from '@sheepdog/gate';
-import { StateSchema, getItem, listDeliveries, listItems } from '@sheepdog/kernel';
+import { StateSchema, getItem, getSignal, listDeliveries, listItems } from '@sheepdog/kernel';
 import { STARTER_PROFILE_DATA, compileProfile, compileProfileSyncCommands } from '@sheepdog/profile';
 import { initialState } from '@sheepdog/kernel';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -1080,6 +1080,113 @@ describe('Spec 007 Wave 1 Orchestrator Crash Recovery & T1 Falsification (W1a/W1
       expect(d2After?.finishKind).toBe('completed');
 
       await orch2.stop();
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('skips superseded signal.recorded rev when signal.revised already committed ahead of event_cursor (no poison-pill wedge)', async () => {
+    const dataDir = makeTempDir('sd2-orch-rev-superseded-');
+    const now = 1_735_720_000_000;
+    const profile = makeTestProfile();
+    const daemon = await startGatedDaemon({
+      dataDir,
+      clock: () => now,
+      tickIntervalMs: 0,
+      queuePollIntervalMs: 0,
+      gate: {
+        profile,
+        profileStateDir: dataDir,
+        approvalChannelIds: ['web:control', 'slack:DOWNERBOT1'],
+      },
+    });
+
+    try {
+      const adminTok = addToken(dataDir, 'system:admin').token;
+      const chTok = addToken(dataDir, 'system:channel').token;
+      const orchTok = addToken(dataDir, 'system:orchestrator').token;
+      const adminClient = new SheepdogClient({ dataDir, token: adminTok });
+      const chClient = new SheepdogClient({ dataDir, token: chTok });
+      const orchClient = new SheepdogClient({ dataDir, token: orchTok });
+
+      await bootstrapProfile(adminClient, profile);
+      await chClient.audienceUpsert({
+        channelId: 'slack:DOWNERBOT1',
+        channelKind: 'dm',
+        hasExternalOrg: false,
+        memberCount: 2,
+        ownerOnly: true,
+        isOwnerBotDm: true,
+        checkedWithTokenKind: 'bot',
+        observedAt: now,
+        ttlMs: 3_600_000,
+      });
+
+      const sigId = 'slack:DCOLREV:99.1';
+      const bodyV1 = 'Initial text before immediate edit';
+      const bodyV2 = 'Edited text arrived 4ms later before orchestrator read cursor';
+      await chClient.signalIngest(
+        {
+          id: 'sig-rev-rec-1',
+          type: 'signal.record',
+          actor: 'system',
+          payload: {
+            skeleton: {
+              signalId: sigId,
+              source: 'slack',
+              sourceId: 'DCOLREV:99.1',
+              channel: { id: 'slack:DCOLREV', kind: 'dm', dmPeer: 'other' },
+              sender: { ref: 'U_COL_1', kind: 'human' },
+              sentAt: now,
+              refs: { mentions: [] },
+              contentType: 'text',
+              bodyHash: sha256(bodyV1),
+              bodyBytes: Buffer.byteLength(bodyV1),
+            },
+          },
+        },
+        bodyV1,
+      );
+      const revRes = await chClient.signalIngest(
+        {
+          id: 'sig-rev-upd-2',
+          type: 'signal.revise',
+          actor: 'system',
+          expectedRev: 1,
+          payload: {
+            signalId: sigId,
+            bodyHash: sha256(bodyV2),
+            bodyBytes: Buffer.byteLength(bodyV2),
+          },
+        },
+        bodyV2,
+      );
+      expect('outcome' in revRes && revRes.outcome).toBe('accepted');
+
+      const dispatched: DispatchRequest[] = [];
+      const hosts = new Map<HostKind, HostPlugin>([
+        ['antigravity-desktop', createFakeHost(dispatched)],
+      ]);
+      const orch = new SheepdogOrchestrator({
+        dataDir,
+        client: orchClient,
+        profile,
+        hosts,
+        ownerBotDmChannelId: 'slack:DOWNERBOT1',
+        clock: () => now,
+      });
+      await orch.initialize();
+      const res = await orch.stepOnce();
+      expect(res.eventsProcessed).toBeGreaterThanOrEqual(2);
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]!.prompt).toContain(bodyV2);
+
+      const finalState = StateSchema.parse((await orchClient.queryState()).state);
+      const triagedSig = getSignal(finalState, sigId);
+      expect(triagedSig?.rev).toBe(2);
+      expect(triagedSig?.triagedAtRev).toBe(2);
+
+      await orch.stop();
     } finally {
       await daemon.stop();
     }
