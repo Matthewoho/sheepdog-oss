@@ -368,6 +368,37 @@ function extractMetaSessionId(meta: unknown): string | undefined {
   return undefined;
 }
 
+function isVipContextFromQuery(
+  profile: CompiledProfile,
+  ctxRes: {
+    readonly hasVipSignal?: boolean | undefined;
+    readonly item?: unknown;
+    readonly obligations: readonly unknown[];
+  },
+): boolean {
+  if (ctxRes.hasVipSignal === true) {
+    return true;
+  }
+  if (isRecord(ctxRes.item)) {
+    const openedBy = ctxRes.item.openedBy;
+    if (typeof openedBy === 'string' && profile.partyById.get(openedBy)?.vip !== undefined) {
+      return true;
+    }
+  }
+  for (const ob of ctxRes.obligations) {
+    if (!isRecord(ob)) continue;
+    const creditor = ob.creditor;
+    if (typeof creditor === 'string' && profile.partyById.get(creditor)?.vip !== undefined) {
+      return true;
+    }
+    const onBehalfOf = ob.onBehalfOf;
+    if (typeof onBehalfOf === 'string' && profile.partyById.get(onBehalfOf)?.vip !== undefined) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function makeToolResult(payload: unknown, isError = false): Record<string, unknown> {
   return {
     content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -859,7 +890,15 @@ export class SheepdogMcpServer {
             );
           }
 
-          const renderedProfile = renderProfileRules(matchedProfile);
+          const effectivePartyId =
+            ctxRes.partyId !== 'unbound'
+              ? ctxRes.partyId
+              : del.targetParty || this.options.partyId;
+          const includeVip = isVipContextFromQuery(matchedProfile, ctxRes);
+          const renderedProfile = renderProfileRules(matchedProfile, {
+            ...(effectivePartyId !== undefined ? { partyId: effectivePartyId } : {}),
+            includeVip,
+          });
           fullRules = renderedProfile.fullRules;
           compactRules = (
             this.options.compactRedlinesText ?? renderedProfile.compactRedlines
@@ -954,6 +993,7 @@ export class SheepdogMcpServer {
         // Stable requestId reused across internal retries so daemon idempotency prevents duplicate sends (Fable R2 §3)
         const requestId = randomUUID();
         let lastErr: unknown;
+        const sayRpcTimeoutMs = this.options.rpcTimeoutMs ?? 6_000;
         for (let attempt = 0; attempt <= this.sayRetryAttempts; attempt += 1) {
           try {
             const res = await this.client.saySubmit(
@@ -986,7 +1026,7 @@ export class SheepdogMcpServer {
                   ? { acknowledgeLatestSeq: p.acknowledgeLatestSeq }
                   : {}),
               },
-              this.rpcTimeoutMs,
+              sayRpcTimeoutMs,
             );
             return makeToolResult(res, !res.accepted);
           } catch (err: unknown) {

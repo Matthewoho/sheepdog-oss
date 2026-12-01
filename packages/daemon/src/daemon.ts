@@ -66,6 +66,7 @@ import {
   type StorePersistenceHooks,
   type StoredCommandRecord,
   type StoredEventEnvelope,
+  type StoredEventRecord,
 } from '@sheepdog/store';
 import {
   BodiesStoreAbortError,
@@ -140,6 +141,10 @@ export interface DaemonExtensionContext {
   getState(): State;
   getSeq(): number;
   getCommandRecord(commandId: string): StoredCommandRecord | undefined;
+  readEventsAfter?(
+    afterSeq: number,
+    limit: number,
+  ): { readonly events: readonly StoredEventRecord[]; readonly lastSeq: number };
   getEphemeralPrincipalMeta(principal: string): EphemeralPrincipalMeta | null;
   readSignalBody(
     signalId: string,
@@ -1026,6 +1031,12 @@ export async function startDaemon(options: DaemonOptions): Promise<DaemonHandle>
       getState: () => state,
       getSeq: () => seq,
       getCommandRecord: (commandId: string) => store?.getCommand(commandId),
+      readEventsAfter: (afterSeq: number, limit: number) => {
+        if (store === null) {
+          return { events: [], lastSeq: seq };
+        }
+        return store.readEventsAfter(afterSeq, limit);
+      },
       getEphemeralPrincipalMeta: (principal: string) =>
         ephemeralTokens.getMetaByPrincipal(principal, clock()),
       readSignalBody: (signalId: string, rev?: number) => {

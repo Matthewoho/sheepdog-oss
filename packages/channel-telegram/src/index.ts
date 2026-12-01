@@ -5,5 +5,6 @@ export {
   TELEGRAM_MAX_MESSAGE_CHARS,
   createTelegramChannelPlugin,
   normalizeTelegramUpdate,
+  normalizeTelegramUpdates,
   type TelegramChannelOptions,
 } from './plugin.js';

@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { NdjsonLineReader } from './ndjson.js';
 import {
   ActionExecuteResultSchema,
+  AudienceInvalidateResultSchema,
   AudienceUpsertResultSchema,
   ControlSubmitResultSchema,
   EventsReadResultSchema,
@@ -42,6 +43,7 @@ import {
   validateSocketPath,
   type ActionExecuteParams,
   type ActionExecuteResult,
+  type AudienceInvalidateResult,
   type AudienceUpsertParams,
   type AudienceUpsertResult,
   type ControlSubmitParams,
@@ -505,6 +507,22 @@ export class SheepdogConnection {
   ): Promise<AudienceUpsertResult> {
     const raw = await this.call('audience.upsert', { ...params }, timeoutMs);
     return AudienceUpsertResultSchema.parse(raw);
+  }
+
+  async audienceInvalidate(
+    channelId: string,
+    observedAt?: number,
+    timeoutMs?: number,
+  ): Promise<AudienceInvalidateResult> {
+    const raw = await this.call(
+      'audience.invalidate',
+      {
+        channelId,
+        ...(observedAt !== undefined ? { observedAt } : {}),
+      },
+      timeoutMs,
+    );
+    return AudienceInvalidateResultSchema.parse(raw);
   }
 
   async actionExecute(

@@ -108,7 +108,7 @@ describe('Spec 007 Wave 2a/2b T1 Falsification & Slack Dual-Token Parity', () =>
         };
 
         if (path === '/api/auth.test') {
-          reply({ ok: true, user_id: 'U_BOT', bot_id: 'B_BOT', app_id: 'A_SELF' });
+          reply({ ok: true, user_id: 'U_BOT', bot_id: 'B_BOT', app_id: 'A_SELF', team_id: 'T_TEST' });
           return;
         }
         if (path === '/api/users.conversations') {
@@ -477,9 +477,9 @@ describe('Spec 007 Wave 2a/2b T1 Falsification & Slack Dual-Token Parity', () =>
 
         if (path === '/api/auth.test') {
           if (auth.includes('xoxp-')) {
-            reply({ ok: true, user_id: 'U_OWNER' });
+            reply({ ok: true, user_id: 'U_OWNER', team_id: 'T_TEST' });
           } else {
-            reply({ ok: true, user_id: 'U_BOT', bot_id: 'B_BOT', app_id: 'A_SELF' });
+            reply({ ok: true, user_id: 'U_BOT', bot_id: 'B_BOT', app_id: 'A_SELF', team_id: 'T_TEST' });
           }
           return;
         }

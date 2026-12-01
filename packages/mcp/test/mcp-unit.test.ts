@@ -1,9 +1,10 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
-import { compileStarterProfile } from '@sheepdog/profile';
+import { STARTER_PROFILE_DATA, compileProfile, compileStarterProfile } from '@sheepdog/profile';
 import { MCP_PROTOCOL_VERSION, MCP_TOOLS, SheepdogMcpServer } from '../src/index.js';
 
 describe('@sheepdog/mcp unit tests (protocol, tools, read-only unbound guard, precedents)', () => {
@@ -194,6 +195,168 @@ describe('@sheepdog/mcp unit tests (protocol, tools, read-only unbound guard, pr
       expect(lines[0]).toMatchObject({ jsonrpc: '2.0', id: null, error: { code: -32700 } });
       expect(lines[1]).toEqual({ jsonrpc: '2.0', id: 7, result: {} });
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Spec 009 Track 1: sheepdog_rules_read delivers per-party seat mandate + commonPlaybook + conditional VIP playbook', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sd2-mcp-rules-'));
+    const sockPath = join(dir, 'sock');
+
+    const profile = compileProfile({
+      ...STARTER_PROFILE_DATA,
+      persona: {
+        ...STARTER_PROFILE_DATA.persona,
+        commonPlaybook: 'COMMON_RULES_MARKER: check live facts before acting.',
+        vipPlaybook: 'VIP_RULES_MARKER: expedite verified VIP requests safely.',
+      },
+      lexicon: {
+        ...STARTER_PROFILE_DATA.lexicon,
+        parties: [
+          ...STARTER_PROFILE_DATA.lexicon.parties.filter((p) => p.id !== 'worker'),
+          {
+            id: 'worker',
+            kind: 'seat',
+            roles: [],
+            displayName: 'Ops Seat',
+            duty: 'SEAT_DUTY_MARKER: own infra diagnostics.',
+            authority: 'SEAT_AUTH_MARKER: test writes allowed.',
+            reminder: 'SEAT_REMINDER_MARKER: always readback.',
+          },
+          {
+            id: 'vip-exec',
+            kind: 'seat',
+            roles: [],
+            displayName: 'VIP Requester',
+            vip: { authorizedQuote: 'Approved VIP scope', authorizedAt: '2026-10-21' },
+          },
+        ],
+      },
+    });
+
+    let currentDeliveryId = 'del-nonvip-1';
+    let currentHasVip = false;
+    let currentRulesAcked = false;
+
+    const mockDaemon = createServer((socket) => {
+      let buf = '';
+      socket.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        while (true) {
+          const nl = buf.indexOf('\n');
+          if (nl < 0) break;
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line.length === 0) continue;
+          const req = JSON.parse(line) as { id: string; method: string };
+          if (req.method === 'hello') {
+            socket.write(`${JSON.stringify({ id: req.id, ok: true, result: { principal: 'party:worker' } })}\n`);
+          } else if (req.method === 'query.context') {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                ok: true,
+                result: {
+                  partyId: 'worker',
+                  sessionRole: 'main',
+                  policyVersion: profile.version,
+                  delivery: {
+                    id: currentDeliveryId,
+                    rev: 3,
+                    targetParty: 'worker',
+                    itemId: 'item-1',
+                    obligationIds: [],
+                    signalIds: ['sig-1'],
+                    priority: 'normal',
+                    receiptRequired: true,
+                    status: 'started',
+                    attempt: 1,
+                    createdAt: 1000,
+                    updatedAt: 1000,
+                  },
+                  item: null,
+                  obligations: [],
+                  signalIds: ['sig-1'],
+                  ...(currentHasVip ? { hasVipSignal: true } : {}),
+                  rulesAcked: currentRulesAcked,
+                  stopped: false,
+                  seq: 10,
+                },
+              })}\n`,
+            );
+          } else if (req.method === 'gate.ackRules') {
+            currentRulesAcked = true;
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                ok: true,
+                result: { ok: true, deliveryId: currentDeliveryId, seq: 11 },
+              })}\n`,
+            );
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((r) => mockDaemon.listen(sockPath, () => r()));
+    try {
+      const server = new SheepdogMcpServer({
+        dataDir: dir,
+        partyId: 'worker',
+        token: 'party:worker:dummy',
+        boundSessionId: 'sess-worker-1',
+        profile,
+      });
+
+      // 1. Non-VIP delivery: receives seat mandate + commonPlaybook, NO VIP playbook
+      const nonVipRes = await server.handleJsonRpcMessage({
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'sheepdog_rules_read', arguments: {} },
+      });
+      const nonVipContent = (
+        nonVipRes?.result as { structuredContent?: { compact?: boolean; rules?: string } } | undefined
+      )?.structuredContent;
+      expect(nonVipContent?.compact).toBe(false);
+      expect(nonVipContent?.rules).toContain('COMMON_RULES_MARKER');
+      expect(nonVipContent?.rules).toContain('SEAT_DUTY_MARKER');
+      expect(nonVipContent?.rules).toContain('SEAT_AUTH_MARKER');
+      expect(nonVipContent?.rules).toContain('SEAT_REMINDER_MARKER');
+      expect(nonVipContent?.rules).not.toContain('VIP_RULES_MARKER');
+
+      // 2. Repeated call on same delivery -> compact redlines
+      const compactRes = await server.handleJsonRpcMessage({
+        jsonrpc: '2.0',
+        id: 22,
+        method: 'tools/call',
+        params: { name: 'sheepdog_rules_read', arguments: {} },
+      });
+      const compactContent = (
+        compactRes?.result as { structuredContent?: { compact?: boolean; rules?: string } } | undefined
+      )?.structuredContent;
+      expect(compactContent?.compact).toBe(true);
+      expect((compactContent?.rules ?? '').length).toBeLessThanOrEqual(1000);
+
+      // 3. New VIP delivery (`hasVipSignal: true`) -> includes VIP playbook!
+      currentDeliveryId = 'del-vip-2';
+      currentHasVip = true;
+      currentRulesAcked = false;
+      const vipRes = await server.handleJsonRpcMessage({
+        jsonrpc: '2.0',
+        id: 23,
+        method: 'tools/call',
+        params: { name: 'sheepdog_rules_read', arguments: {} },
+      });
+      const vipContent = (
+        vipRes?.result as { structuredContent?: { compact?: boolean; rules?: string } } | undefined
+      )?.structuredContent;
+      expect(vipContent?.compact).toBe(false);
+      expect(vipContent?.rules).toContain('COMMON_RULES_MARKER');
+      expect(vipContent?.rules).toContain('SEAT_DUTY_MARKER');
+      expect(vipContent?.rules).toContain('VIP_RULES_MARKER');
+    } finally {
+      await new Promise<void>((r) => mockDaemon.close(() => r()));
       rmSync(dir, { recursive: true, force: true });
     }
   });

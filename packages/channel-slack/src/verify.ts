@@ -444,6 +444,7 @@ export function normalizeSlackEvent(
     if (sourceId === undefined) return null;
     const senderRef = getString(nestedMsg, 'user') ?? getString(nestedMsg, 'bot_id') ?? 'unknown';
 
+    const rawEditTs = getString(ev, 'ts') ?? getString(ev, 'event_ts');
     return {
       type: 'message_revise',
       platform: 'slack',
@@ -452,7 +453,8 @@ export function normalizeSlackEvent(
       channelKind,
       senderRef,
       isSelfBot: false,
-      revisedAt: parseSlackTsToMs(getString(ev, 'ts') ?? getString(ev, 'event_ts'), now),
+      revisedAt: parseSlackTsToMs(rawEditTs, now),
+      ...(rawEditTs !== undefined ? { sourceOrderKey: rawEditTs } : {}),
       body: nextText,
     };
   }

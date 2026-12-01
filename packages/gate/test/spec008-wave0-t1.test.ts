@@ -591,7 +591,7 @@ describe('Spec 008 Wave 0 Gate Invariants (I-008-1, I-008-2, I-008-9 / W0-L1 & W
 
   it('Audit P1-4, P2-1 & Goal 2: resolves item platform from live signals, guards user identity in say.submit & action.execute, and localizes zh-CN cards', async () => {
     const dataDir = makeTempDir('sd2-audit-p14-p21-zh-');
-    const now = 1_765_200_000_000;
+    let now = 1_765_200_000_000;
     const profile = makeMultiPlatformProfile();
 
     const daemon = await startGatedDaemon({
@@ -755,6 +755,7 @@ describe('Spec 008 Wave 0 Gate Invariants (I-008-1, I-008-2, I-008-9 / W0-L1 & W
     expect(denyBtn?.label).toBe('拒绝');
 
     // Now flip lark:oc_test_ext_grp_zh into an ownerOnly Hub BEFORE owner approves!
+    now += 500;
     await chClient.audienceUpsert({
       channelId: 'lark:oc_test_ext_grp_zh',
       channelKind: 'topic_group',
@@ -763,7 +764,7 @@ describe('Spec 008 Wave 0 Gate Invariants (I-008-1, I-008-2, I-008-9 / W0-L1 & W
       ownerOnly: true,
       isOwnerBotDm: false,
       checkedWithTokenKind: 'bot',
-      observedAt: now + 500,
+      observedAt: now,
       ttlMs: 3_600_000,
     });
 

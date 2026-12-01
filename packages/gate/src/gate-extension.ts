@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ActionExecuteParamsSchema,
+  AudienceInvalidateParamsSchema,
   AudienceUpsertParamsSchema,
   CliControlKindSchema,
   ControlSubmitParamsSchema,
@@ -58,6 +59,7 @@ import {
 } from '@sheepdog/delivery';
 import {
   EMPTY_BODY_SHA256,
+  EventSchema,
   decide,
   getDelivery,
   getGrant,
@@ -156,6 +158,8 @@ export interface GateExtensionOptions {
   readonly askTtlMs?: number;
   /** Retention period for terminal outbox & pending_asks payloads (default 7 days). */
   readonly outboxRetentionMs?: number;
+  /** Bounded wait for on-demand audience refresh during cold say.submit (default 2500ms when worker active). */
+  readonly audienceRefreshWaitMs?: number;
   /** Display locale for owner-facing approval cards, buttons, and status summaries (default `'en'`). */
   readonly locale?: GateLocale;
 }
@@ -452,6 +456,7 @@ export const GATE_RPC_METHODS: readonly string[] = [
   'outbox.resolveAmbiguous',
   'outbox.inspect',
   'audience.upsert',
+  'audience.invalidate',
   'action.execute',
   'web.registerEndpoint',
   'web.issueBootstrapLink',
@@ -460,6 +465,8 @@ export const GATE_RPC_METHODS: readonly string[] = [
 
 const DEFAULT_ASK_TTL_MS = 15 * 60_000;
 const DEFAULT_OUTBOX_RETENTION_MS = 7 * 24 * 60 * 60_000;
+const DEFAULT_AUDIENCE_REFRESH_WAIT_MS = 2_500;
+const PENDING_AUDIENCE_REFRESH_TTL_MS = 15_000;
 const MAX_CARD_SPEC_BYTES = 65_536;
 
 /**
@@ -919,10 +926,59 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
   const callCache = new Map<string, ToolCallCacheEntry>();
   const fpCounters = new Map<string, number>();
   const stopBlockCounts = new Map<string, number>();
+  const allowedLedgerIntentIds = new Set<string>();
   const latestHumanTextByChannel = new Map<
     string,
     { readonly seq: number; readonly signalId: string; readonly isOwner: boolean; readonly sentAt: number }
   >();
+  const pendingAudienceRefresh = new Map<
+    string,
+    { requestedAt: number; readonly waiters: Set<() => void> }
+  >();
+
+  const pruneExpiredAudienceRefreshes = (now: number): void => {
+    for (const [chId, entry] of pendingAudienceRefresh.entries()) {
+      if (now - entry.requestedAt > PENDING_AUDIENCE_REFRESH_TTL_MS && entry.waiters.size === 0) {
+        pendingAudienceRefresh.delete(chId);
+      }
+    }
+  };
+
+  const notifyAudienceRefreshReady = (channelId: string): void => {
+    const entry = pendingAudienceRefresh.get(channelId);
+    if (entry === undefined) return;
+    pendingAudienceRefresh.delete(channelId);
+    for (const wake of Array.from(entry.waiters)) {
+      wake();
+    }
+  };
+
+  const waitForAudienceRefresh = (channelId: string, now: number, waitMs: number): Promise<void> => {
+    let entry = pendingAudienceRefresh.get(channelId);
+    if (entry === undefined) {
+      entry = { requestedAt: now, waiters: new Set() };
+      pendingAudienceRefresh.set(channelId, entry);
+    } else {
+      entry.requestedAt = now;
+    }
+    if (waitMs <= 0) {
+      return Promise.resolve();
+    }
+    const targetEntry = entry;
+    return new Promise<void>((resolveWait) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        targetEntry.waiters.delete(done);
+        resolveWait();
+      };
+      const timer = setTimeout(done, waitMs);
+      timer.unref();
+      targetEntry.waiters.add(done);
+    });
+  };
 
   const isStructurallyGuaranteedDmChannel = (channelId: string): boolean => {
     if (/^slack:D[A-Z0-9]+$/i.test(channelId)) return true;
@@ -1078,7 +1134,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
     }
     const cached = outboxStore?.getAudienceCache(channelId);
     if (cached === undefined) return undefined;
-    if (now - cached.observedAt > cached.ttlMs) {
+    if (cached.ttlMs <= 0 || now - cached.observedAt > cached.ttlMs) {
       return undefined;
     }
     return {
@@ -1457,6 +1513,54 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         options.extraProtectedRoots ?? [],
       );
       outboxStore = openOutboxStore(ctx.dataDir);
+      allowedLedgerIntentIds.clear();
+      // P1-3 & Fix 5: Single-pass startup backfill of `signal_thread_refs` and allowed ledger intents
+      // from existing ledger events without modifying `@sheepdog/kernel` snapshot compatibility.
+      if (ctx.readEventsAfter !== undefined) {
+        let afterSeq = 0;
+        const pageLimit = 500;
+        const rowsToUpsert: Array<{
+          readonly signalId: string;
+          readonly channelId: string;
+          readonly threadRef: string;
+          readonly updatedAt: number;
+        }> = [];
+        for (;;) {
+          const page = ctx.readEventsAfter(afterSeq, pageLimit);
+          if (page.events.length === 0) break;
+          for (const rec of page.events) {
+            afterSeq = rec.seq;
+            if (rec.type === 'signal.recorded') {
+              const parsedEv = EventSchema.safeParse(rec.event);
+              if (!parsedEv.success || parsedEv.data.type !== 'signal.recorded') continue;
+              const sk = parsedEv.data.payload.skeleton;
+              const threadRef = sk.refs.thread ?? sk.refs.root;
+              if (threadRef !== undefined && threadRef.trim().length > 0) {
+                rowsToUpsert.push({
+                  signalId: sk.signalId,
+                  channelId: sk.channel.id,
+                  threadRef: threadRef.trim(),
+                  updatedAt: rec.at,
+                });
+              }
+            } else if (rec.type === 'intent.judged') {
+              const parsedEv = EventSchema.safeParse(rec.event);
+              if (
+                parsedEv.success &&
+                parsedEv.data.type === 'intent.judged' &&
+                (parsedEv.data.payload.decision === 'allow' ||
+                  parsedEv.data.payload.decision === 'allow_report')
+              ) {
+                allowedLedgerIntentIds.add(parsedEv.data.payload.intentId);
+              }
+            }
+          }
+          if (page.events.length < pageLimit || afterSeq >= page.lastSeq) break;
+        }
+        if (rowsToUpsert.length > 0) {
+          outboxStore.upsertSignalThreadRefsBatch(rowsToUpsert);
+        }
+      }
       sessionIndex = rebuildSessionIndexFromState(ctx.getState());
       rebuildLatestHumanTextIndex(ctx.getState(), ctx.getSeq());
       reconcileStagedOutbox(ctx, true);
@@ -1473,8 +1577,18 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
       const prof = resolveActiveProfile(ctx);
       for (const ev of events) {
         sessionIndex = evolveSessionIndex(sessionIndex, ev);
+        if (
+          ev.type === 'intent.judged' &&
+          (ev.payload.decision === 'allow' || ev.payload.decision === 'allow_report')
+        ) {
+          allowedLedgerIntentIds.add(ev.payload.intentId);
+        }
         if (ev.type === 'signal.recorded') {
           const sk = ev.payload.skeleton;
+          const threadRef = sk.refs.thread ?? sk.refs.root;
+          if (threadRef !== undefined && threadRef.trim().length > 0) {
+            outboxStore?.upsertSignalThreadRef(sk.signalId, sk.channel.id, threadRef.trim(), ev.at);
+          }
           if (
             sk.sender.kind === 'human' &&
             (sk.contentType === 'text' || sk.contentType === 'rich')
@@ -1521,6 +1635,12 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
         clearTimeout(debounceTimer);
         debounceTimer = undefined;
       }
+      for (const entry of Array.from(pendingAudienceRefresh.values())) {
+        for (const wake of Array.from(entry.waiters)) {
+          wake();
+        }
+      }
+      pendingAudienceRefresh.clear();
       if (lastCtx !== null) {
         try {
           flushSnapshotNow(lastCtx);
@@ -3112,46 +3232,6 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             return { ok: true, result: resp };
           }
 
-          // Run @sheepdog/policy OutboundGates (CardContracts + PhraseLint + custom gates)
-          // When cardSpec is present, inspect BOTH p.body AND all visible text inside cardSpec (zero gate bypass!)
-          const gateInspectBody =
-            extractedCardSpecText.length > 0 ? `${p.body}\n\n${extractedCardSpecText}` : p.body;
-          const prof = resolveActiveProfile(ctx);
-          if (prof !== null) {
-            const sayReq: SayRequest = {
-              kind: p.kind,
-              actor: partyId,
-              ...(resolved.itemId !== undefined ? { itemId: resolved.itemId } : {}),
-              ...(p.summary !== undefined ? { summary: p.summary } : {}),
-              body: gateInspectBody,
-              ...(p.options !== undefined
-                ? {
-                    options: p.options.map((opt) => ({
-                      id: opt.id,
-                      label: opt.label,
-                      ...(opt.isRejectOnly !== undefined ? { isRejectOnly: opt.isRejectOnly } : {}),
-                    })),
-                  }
-                : {}),
-              ...(p.risk !== undefined ? { risk: p.risk } : {}),
-              ...(p.rollback !== undefined ? { rollback: p.rollback } : {}),
-              ...(p.floor !== undefined ? { floor: p.floor } : {}),
-              ...(p.evidenceIntentIds !== undefined
-                ? { evidenceIntentIds: p.evidenceIntentIds }
-                : {}),
-            };
-            const gateRes = evaluateOutboundGates(sayReq, prof, options.extraOutboundGates);
-            if (!gateRes.ok) {
-              const resp: SaySubmitResult = {
-                status: 'rejected',
-                accepted: false,
-                findings: [...gateRes.findings],
-                guidance: 'Outbound message rejected by quality/contract gates; fix findings first.',
-              };
-              return { ok: true, result: resp };
-            }
-          }
-
           // Owner-directed `ask` / `report` with omitted `channelId` always targets the owner's own
           // verified surface (matching item platform from live kernel signals if available, else primary owner Bot DM, else `web:control`),
           // so asking/reporting to the owner NEVER gets double-wrapped as an `Unverified audience` approval card!
@@ -3172,7 +3252,24 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           }
 
           // Classify outbound intent & judge via kernel (P1-10 + Spec 006 Source D: self-reported audience & threshold can ONLY tighten, NEVER loosen!)
-          const liveAudienceFact = resolveLiveAudience(resolvedTargetChannelId, now);
+          let liveAudienceFact = resolveLiveAudience(resolvedTargetChannelId, now);
+          if (
+            liveAudienceFact === undefined &&
+            !isOwnerDirectedAskOrReport &&
+            resolvedTargetChannelId !== undefined &&
+            !resolvedTargetChannelId.startsWith('web:') &&
+            isValidCanonicalChannelId(resolvedTargetChannelId)
+          ) {
+            const hasActiveChannelWorker = (outboxStore?.getCurrentEpoch() ?? 0) > 0;
+            const refreshWaitMs =
+              options.audienceRefreshWaitMs !== undefined
+                ? Math.max(0, options.audienceRefreshWaitMs)
+                : hasActiveChannelWorker
+                  ? DEFAULT_AUDIENCE_REFRESH_WAIT_MS
+                  : 0;
+            await waitForAudienceRefresh(resolvedTargetChannelId, now, refreshWaitMs);
+            liveAudienceFact = resolveLiveAudience(resolvedTargetChannelId, ctx.clock());
+          }
           const authAudience: LiveAudienceFact | undefined =
             liveAudienceFact ??
             (isOwnerDirectedAskOrReport
@@ -3233,6 +3330,87 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             sessionRole: resolved.sessionRole,
           });
 
+          // Run @sheepdog/policy OutboundGates (CardContracts + PhraseLint + custom gates)
+          // AFTER classifying `intent` so built-in & private gates receive authoritative `proposedIntent`!
+          // When cardSpec is present, inspect BOTH p.body AND all visible text inside cardSpec (zero gate bypass!)
+          const gateInspectBody =
+            extractedCardSpecText.length > 0 ? `${p.body}\n\n${extractedCardSpecText}` : p.body;
+          const prof = resolveActiveProfile(ctx);
+          if (prof !== null) {
+            const verifiedEvidenceIntentIds =
+              p.evidenceIntentIds !== undefined
+                ? Array.from(
+                    new Set(p.evidenceIntentIds.filter((id) => allowedLedgerIntentIds.has(id))),
+                  )
+                : [];
+            const sayReq: SayRequest = {
+              kind: p.kind,
+              actor: partyId,
+              ...(resolved.itemId !== undefined ? { itemId: resolved.itemId } : {}),
+              ...(p.summary !== undefined ? { summary: p.summary } : {}),
+              body: gateInspectBody,
+              ...(p.options !== undefined
+                ? {
+                    options: p.options.map((opt) => ({
+                      id: opt.id,
+                      label: opt.label,
+                      ...(opt.isRejectOnly !== undefined ? { isRejectOnly: opt.isRejectOnly } : {}),
+                    })),
+                  }
+                : {}),
+              proposedIntent: intent,
+              ...(p.risk !== undefined ? { risk: p.risk } : {}),
+              ...(p.rollback !== undefined ? { rollback: p.rollback } : {}),
+              ...(p.floor !== undefined ? { floor: p.floor } : {}),
+              ...(p.evidenceIntentIds !== undefined
+                ? { evidenceIntentIds: p.evidenceIntentIds }
+                : {}),
+              verifiedEvidenceIntentIds,
+            };
+            const gateRes = evaluateOutboundGates(sayReq, prof, options.extraOutboundGates);
+            if (!gateRes.ok) {
+              const resp: SaySubmitResult = {
+                status: 'rejected',
+                accepted: false,
+                findings: [...gateRes.findings],
+                guidance: 'Outbound message rejected by quality/contract gates; fix findings first.',
+              };
+              return { ok: true, result: resp };
+            }
+          }
+
+          // Spec 009 Track 1 Bug C: Automatically derive threadKey when replying to a threaded signal on the same channel
+          let effectiveThreadKey = p.threadKey;
+          if (
+            effectiveThreadKey === undefined &&
+            p.kind === 'reply' &&
+            resolved.itemId !== undefined &&
+            resolvedTargetChannelId !== undefined
+          ) {
+            const curState = ctx.getState();
+            const item = getItem(curState, resolved.itemId);
+            if (item !== undefined) {
+              for (let i = item.signals.length - 1; i >= 0; i -= 1) {
+                const sigId = item.signals[i];
+                if (sigId === undefined) continue;
+                const sig = getSignal(curState, sigId);
+                if (
+                  sig === undefined ||
+                  sig.channel?.id !== resolvedTargetChannelId ||
+                  sig.contentType === 'reaction' ||
+                  sig.contentType === 'click'
+                ) {
+                  continue;
+                }
+                const derived = outboxStore?.getSignalThreadRef(sigId);
+                if (derived !== undefined && derived.trim().length > 0) {
+                  effectiveThreadKey = derived;
+                }
+                break;
+              }
+            }
+          }
+
           const sayPayloadObj = {
             kind: p.kind,
             ...(p.kind === 'ask'
@@ -3251,7 +3429,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             },
             identity: requestedIdentity,
             startCard: p.startCard === true,
-            threadKey: p.threadKey,
+            threadKey: effectiveThreadKey,
             options: p.options,
             risk: p.risk,
             rollback: p.rollback,
@@ -3276,9 +3454,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             idempotencyWindowMs: getDefaultIdempotencyWindowMs(resolvedTargetChannelId ?? null),
             audienceSnapshotJson,
             identityMode: requestedIdentity,
-            threadKey: p.threadKey ?? null,
+            threadKey: effectiveThreadKey ?? null,
             startCard: p.startCard === true,
-            createdAt: now,
+            createdAt: ctx.clock(),
           });
 
           let submitRes;
@@ -3387,6 +3565,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 frozenPayloadJson: JSON.stringify({
                   params: {
                     ...p,
+                    ...(effectiveThreadKey !== undefined ? { threadKey: effectiveThreadKey } : {}),
                     audience: {
                       ...p.audience,
                       ...(resolvedTargetChannelId !== undefined
@@ -3492,6 +3671,37 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             ...(delivery?.signalIds ?? []),
             ...(item?.signals ?? []),
           ]);
+          const prof = resolveActiveProfile(ctx);
+          let hasVipSignal = false;
+          if (prof !== null) {
+            for (const sigId of signalIdsSet) {
+              const sig = getSignal(state, sigId);
+              if (sig?.source !== undefined && sig.sender !== undefined) {
+                const matched = prof.partyBySenderKey.get(`${sig.source}\0${sig.sender.ref}`);
+                if (matched?.vip !== undefined) {
+                  hasVipSignal = true;
+                  break;
+                }
+              }
+            }
+            if (!hasVipSignal && item !== null) {
+              if (prof.partyById.get(item.openedBy)?.vip !== undefined) {
+                hasVipSignal = true;
+              }
+            }
+            if (!hasVipSignal) {
+              for (const ob of obligations) {
+                if (
+                  prof.partyById.get(ob.creditor)?.vip !== undefined ||
+                  (ob.onBehalfOf !== undefined &&
+                    prof.partyById.get(ob.onBehalfOf)?.vip !== undefined)
+                ) {
+                  hasVipSignal = true;
+                  break;
+                }
+              }
+            }
+          }
           const policyVersion = state.policy?.version ?? null;
           const rulesAcked =
             policyVersion !== null &&
@@ -3508,6 +3718,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               item,
               obligations,
               signalIds: Array.from(signalIdsSet),
+              ...(hasVipSignal ? { hasVipSignal: true } : {}),
               rulesAcked,
               stopped: resolved.stopped,
               seq: ctx.getSeq(),
@@ -3738,11 +3949,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                 }
                 const live = resolveLiveAudience(snap.channelId, now);
                 if (live === undefined) {
-                  // P1-4: Missing or expired cache triggers refresh rather than killing the row!
-                  if (snap.wasAuthoritative) {
-                    return { kind: 'needs_refresh', channelId: snap.channelId };
-                  }
-                  return { kind: 'ok' };
+                  // Spec 009 Track 1 Bug C: ALWAYS require fresh audience verification for external judged rows
+                  // (whether original snapshot was authoritative or not) so unverified rows never slip past claim!
+                  return { kind: 'needs_refresh', channelId: snap.channelId };
                 }
                 const tightening = checkAudienceTightening(snap, live);
                 if (tightening !== null) {
@@ -3768,11 +3977,26 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               now,
             );
           }
+          pruneExpiredAudienceRefreshes(now);
+          const mergedNeedsRefresh = new Set<string>(claimRes.needsAudienceRefresh);
+          const claimPrefixes = parsed.data.channelPrefixes;
+          for (const [chId, pending] of pendingAudienceRefresh.entries()) {
+            if (now - pending.requestedAt > PENDING_AUDIENCE_REFRESH_TTL_MS) {
+              continue;
+            }
+            if (
+              claimPrefixes === undefined ||
+              claimPrefixes.length === 0 ||
+              claimPrefixes.some((pfx) => chId.startsWith(pfx))
+            ) {
+              mergedNeedsRefresh.add(chId);
+            }
+          }
           return {
             ok: true,
             result: {
               entries: claimRes.claimed.map((row) => formatOutboxEntry(row)),
-              needsAudienceRefresh: [...claimRes.needsAudienceRefresh],
+              needsAudienceRefresh: Array.from(mergedNeedsRefresh),
               seq: ctx.getSeq(),
             },
           };
@@ -4067,6 +4291,12 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
           const clampedObservedAt = Math.min(p.observedAt, now);
           const clampedTtlMs = Math.min(p.ttlMs, 3_600_000);
           const prevAud = outboxStore.getAudienceCache(p.channelId);
+          const isStaleWrite =
+            prevAud !== undefined &&
+            (clampedObservedAt < prevAud.observedAt ||
+              (clampedObservedAt === prevAud.observedAt &&
+                ((prevAud.hasExternalOrg && !p.hasExternalOrg) ||
+                  (!prevAud.ownerOnly && p.ownerOnly === true))));
           outboxStore.upsertAudienceCache({
             channelId: p.channelId,
             channelKind: p.channelKind,
@@ -4080,6 +4310,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               ? { checkedWithTokenKind: p.checkedWithTokenKind }
               : {}),
           });
+          notifyAudienceRefreshReady(p.channelId);
           // Spec 007 I-007-4 & Spec 008 I-008-1 / I-008-8: Dynamic revocation of ANY external non-DM Hub
           // `ownerOnly` IMMEDIATELY invalidates pre-existing open approve tokens on that channel AND emits
           // an authoritative owner security alert to ALL pinned owner Bot DMs + web:control + alert channels!
@@ -4089,7 +4320,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             p.isOwnerBotDm !== true;
           const ownerOnlyRevoked =
             p.ownerOnly === false || (prevAud?.ownerOnly === true && p.ownerOnly !== true);
-          if (isExternalNonDm && ownerOnlyRevoked) {
+          if (!isStaleWrite && isExternalNonDm && ownerOnlyRevoked) {
             outboxStore.invalidateOpenApproveTokensForChannel(
               p.channelId,
               'system:hub_owner_only_revoked',
@@ -4136,6 +4367,48 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             result: {
               ok: true as const,
               channelId: p.channelId,
+              seq: ctx.getSeq(),
+            },
+          };
+        }
+
+        case 'audience.invalidate': {
+          if (parsedPrincipal.kind !== 'system') {
+            return {
+              ok: false,
+              code: 'forbidden_method',
+              message: "Method 'audience.invalidate' is restricted to system:* principals",
+            };
+          }
+          const parsed = AudienceInvalidateParamsSchema.safeParse(rawParams);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: parsed.error.issues[0]?.message ?? 'Invalid params for audience.invalidate',
+            };
+          }
+          const p = parsed.data;
+          if (!isValidCanonicalChannelId(p.channelId)) {
+            return {
+              ok: false,
+              code: 'bad_request',
+              message: `Invalid canonical channelId '${p.channelId}'`,
+            };
+          }
+          if (outboxStore === null) {
+            return { ok: false, code: 'internal', message: 'Outbox store is not initialized' };
+          }
+          const now = ctx.clock();
+          const effectiveObservedAt = Math.min(p.observedAt ?? now, now);
+          const invalidated = outboxStore.invalidateAudienceCache(p.channelId, effectiveObservedAt);
+          notifyAudienceRefreshReady(p.channelId);
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              channelId: p.channelId,
+              invalidated,
               seq: ctx.getSeq(),
             },
           };

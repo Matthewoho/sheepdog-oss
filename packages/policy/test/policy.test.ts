@@ -789,4 +789,64 @@ describe('@sheepdog/policy adversarial command, file, message, and plugin classi
     const pruned = pruneStateForPolicySnapshot(afterRev);
     expect(Object.keys(pruned.grants.buckets)).toHaveLength(0);
   });
+
+  it('Spec 009 Track 1: renderProfileRules includes commonPlaybook, per-party duty/authority/reminder, and conditional vipPlaybook deterministically', () => {
+    const customProfile = compileProfile({
+      ...STARTER_PROFILE_DATA,
+      persona: {
+        ...STARTER_PROFILE_DATA.persona,
+        commonPlaybook: 'COMMON_DISCIPLINE: verify every claim against live state.',
+        vipPlaybook: 'VIP_DISCIPLINE: verify test path first, then execute within approved bounds.',
+      },
+      lexicon: {
+        ...STARTER_PROFILE_DATA.lexicon,
+        parties: [
+          ...STARTER_PROFILE_DATA.lexicon.parties.filter((p) => p.id !== 'worker'),
+          {
+            id: 'worker',
+            kind: 'seat',
+            roles: [],
+            displayName: 'Infra Specialist',
+            duty: 'DUTY_INFRA: manage staging and read-only prod diagnostics.',
+            authority: 'AUTH_INFRA: unrestricted test writes, gated prod writes.',
+            reminder: 'REMINDER_INFRA: include exact rollback steps.',
+          },
+          {
+            id: 'worker-alt',
+            kind: 'seat',
+            roles: [],
+            displayName: 'Release Specialist',
+            duty: 'DUTY_RELEASE: coordinate release trains.',
+          },
+        ],
+      },
+    });
+
+    // 1. No options -> includes commonPlaybook, omits seat mandates and VIP playbook
+    const base = renderProfileRules(customProfile);
+    expect(base.fullRules).toContain('COMMON_DISCIPLINE: verify every claim against live state.');
+    expect(base.fullRules).not.toContain('DUTY_INFRA');
+    expect(base.fullRules).not.toContain('DUTY_RELEASE');
+    expect(base.fullRules).not.toContain('VIP_DISCIPLINE');
+    expect(base.compactRedlines.length).toBeLessThanOrEqual(1000);
+
+    // 2. Specific partyId with includeVip=false -> includes ONLY that seat's mandate + commonPlaybook
+    const workerRules = renderProfileRules(customProfile, { partyId: 'worker', includeVip: false });
+    expect(workerRules.fullRules).toContain('## Seat Mandate (worker — Infra Specialist)');
+    expect(workerRules.fullRules).toContain('DUTY_INFRA: manage staging');
+    expect(workerRules.fullRules).toContain('AUTH_INFRA: unrestricted test writes');
+    expect(workerRules.fullRules).toContain('REMINDER_INFRA: include exact rollback steps.');
+    expect(workerRules.fullRules).toContain('COMMON_DISCIPLINE');
+    expect(workerRules.fullRules).not.toContain('DUTY_RELEASE');
+    expect(workerRules.fullRules).not.toContain('VIP_DISCIPLINE');
+
+    // 3. Specific partyId with includeVip=true -> also appends VIP Playbook deterministically
+    const vipRules1 = renderProfileRules(customProfile, { partyId: 'worker', includeVip: true });
+    const vipRules2 = renderProfileRules(customProfile, { partyId: 'worker', includeVip: true });
+    expect(vipRules1.fullRules).toContain('## VIP Playbook');
+    expect(vipRules1.fullRules).toContain('VIP_DISCIPLINE: verify test path first');
+    expect(vipRules1.fullRules).toBe(vipRules2.fullRules);
+    expect(vipRules1.policyVersion).toBe(customProfile.version);
+    expect(vipRules1.profileDigest).toBe(customProfile.digest);
+  });
 });

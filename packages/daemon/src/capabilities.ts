@@ -37,6 +37,7 @@ const CHANNEL_ALLOWED_METHODS: ReadonlySet<string> = new Set([
   'outbox.inspect',
   'outbox.resolveAmbiguous',
   'audience.upsert',
+  'audience.invalidate',
   'action.execute',
   'web.registerEndpoint',
   'web.redeemBootstrapCode',

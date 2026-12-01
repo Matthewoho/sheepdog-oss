@@ -34,9 +34,12 @@ export const TELEGRAM_MAX_MESSAGE_CHARS = 4096;
 export const TELEGRAM_ALLOWED_UPDATES: readonly string[] = [
   'message',
   'edited_message',
+  'business_message',
+  'edited_business_message',
   'callback_query',
   'chat_member',
   'my_chat_member',
+  'deleted_business_messages',
 ];
 
 export const TELEGRAM_CAPABILITIES: ChannelCapabilities = {
@@ -45,8 +48,8 @@ export const TELEGRAM_CAPABILITIES: ChannelCapabilities = {
   threads: true,
   reactions: false,
   supportsEdit: true,
-  // Telegram Bot API does NOT emit message deletion events.
-  supportsRedact: false,
+  // Supported for Telegram Business `deleted_business_messages`; regular Bot API chats do not emit deletion updates.
+  supportsRedact: true,
   // Telegram sendMessage has NO native server-side deduplication key!
   idempotencyWindowMs: 0,
   maxMessageChars: TELEGRAM_MAX_MESSAGE_CHARS,
@@ -166,12 +169,94 @@ function mapTelegramChatKind(chatObj: object): ChannelAudienceKind {
   return 'group';
 }
 
+const TELEGRAM_MEDIA_OBJECT_KEYS = [
+  'document',
+  'video',
+  'audio',
+  'voice',
+  'animation',
+  'sticker',
+  'video_note',
+] as const;
+
+function hasTelegramMedia(msgObj: object): boolean {
+  const photo: unknown = Reflect.get(msgObj, 'photo');
+  if (Array.isArray(photo) && photo.length > 0) {
+    return true;
+  }
+  for (const key of TELEGRAM_MEDIA_OBJECT_KEYS) {
+    if (getObj(Reflect.get(msgObj, key)) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Normalizes one Telegram `Update` object into a canonical `ChannelInboundEvent`.
+ * Normalizes one Telegram `Update` object into zero, one, or multiple canonical `ChannelInboundEvent`s.
+ * - Handles `deleted_business_messages` (emitting one `message_redact` per deleted `message_id`).
  * - Never auto-follows `migrate_to_chat_id` (emits `audience_changed` on old chat instead).
  * - Requires valid `callback_query.from.id` for button callbacks.
  */
+export function normalizeTelegramUpdates(
+  updateObj: object,
+  selfBotId: string | undefined,
+  now: number = Date.now(),
+): {
+  readonly events: readonly ChannelInboundEvent[];
+  readonly callbackQueryId?: string;
+} {
+  const deletedBiz = getObj(Reflect.get(updateObj, 'deleted_business_messages'));
+  if (deletedBiz !== null) {
+    const chatObj = getObj(Reflect.get(deletedBiz, 'chat'));
+    const chatId = getNum(chatObj, 'id');
+    const rawIds: unknown = Reflect.get(deletedBiz, 'message_ids');
+    if (chatObj === null || chatId === undefined || !Number.isSafeInteger(chatId) || !Array.isArray(rawIds)) {
+      return { events: [] };
+    }
+    const events: ChannelInboundEvent[] = [];
+    for (const rawId of rawIds) {
+      if (typeof rawId !== 'number' || !Number.isSafeInteger(rawId)) continue;
+      events.push({
+        type: 'message_redact',
+        platform: 'telegram',
+        sourceId: `${String(chatId)}:${String(rawId)}`,
+        channelId: `telegram:${String(chatId)}`,
+        redactedAt: now,
+        reason: 'recalled_at_source',
+      });
+    }
+    return { events };
+  }
+
+  const single = normalizeTelegramUpdateSingle(updateObj, selfBotId, now);
+  return {
+    events: single.event !== null ? [single.event] : [],
+    ...(single.callbackQueryId !== undefined ? { callbackQueryId: single.callbackQueryId } : {}),
+  };
+}
+
+/**
+ * Backward-compatible single-event normalizer for one Telegram `Update` object.
+ * Multi-event updates (such as `deleted_business_messages`) return their first event; prefer
+ * `normalizeTelegramUpdates` when consuming updates in full.
+ */
 export function normalizeTelegramUpdate(
+  updateObj: object,
+  selfBotId: string | undefined,
+  now: number = Date.now(),
+): {
+  readonly event: ChannelInboundEvent | null;
+  readonly callbackQueryId?: string;
+} {
+  const res = normalizeTelegramUpdates(updateObj, selfBotId, now);
+  return {
+    event: res.events[0] ?? null,
+    ...(res.callbackQueryId !== undefined ? { callbackQueryId: res.callbackQueryId } : {}),
+  };
+}
+
+function normalizeTelegramUpdateSingle(
   updateObj: object,
   selfBotId: string | undefined,
   now: number = Date.now(),
@@ -240,18 +325,27 @@ export function normalizeTelegramUpdate(
     };
   }
 
-  const editedMsg = getObj(Reflect.get(updateObj, 'edited_message'));
+  const editedMsg =
+    getObj(Reflect.get(updateObj, 'edited_message')) ??
+    getObj(Reflect.get(updateObj, 'edited_business_message'));
   if (editedMsg !== null) {
     const chatObj = getObj(Reflect.get(editedMsg, 'chat'));
     const chatId = getNum(chatObj, 'id');
     const messageId = getNum(editedMsg, 'message_id');
-    const text = getStr(editedMsg, 'text') ?? getStr(editedMsg, 'caption');
+    const rawText = getStr(editedMsg, 'text') ?? getStr(editedMsg, 'caption');
+    const hasMedia = hasTelegramMedia(editedMsg);
+    const body =
+      rawText !== undefined && rawText.trim().length > 0
+        ? rawText
+        : hasMedia
+          ? '[attachment]'
+          : rawText;
     if (
       chatObj === null ||
       chatId === undefined ||
       !Number.isSafeInteger(chatId) ||
       messageId === undefined ||
-      text === undefined
+      body === undefined
     ) {
       return { event: null };
     }
@@ -269,12 +363,14 @@ export function normalizeTelegramUpdate(
         senderRef,
         isSelfBot: selfBotId !== undefined && senderRef === selfBotId,
         revisedAt: editDateSec !== undefined ? editDateSec * 1000 : now,
-        body: text,
+        body,
       },
     };
   }
 
-  const msg = getObj(Reflect.get(updateObj, 'message'));
+  const msg =
+    getObj(Reflect.get(updateObj, 'message')) ??
+    getObj(Reflect.get(updateObj, 'business_message'));
   if (msg !== null) {
     const chatObj = getObj(Reflect.get(msg, 'chat'));
     const chatId = getNum(chatObj, 'id');
@@ -295,8 +391,15 @@ export function normalizeTelegramUpdate(
     }
 
     const messageId = getNum(msg, 'message_id');
-    const text = getStr(msg, 'text') ?? getStr(msg, 'caption');
-    if (messageId === undefined || text === undefined) {
+    const rawText = getStr(msg, 'text') ?? getStr(msg, 'caption');
+    const hasMedia = hasTelegramMedia(msg);
+    const body =
+      rawText !== undefined && rawText.trim().length > 0
+        ? rawText
+        : hasMedia
+          ? '[attachment]'
+          : rawText;
+    if (messageId === undefined || body === undefined) {
       return { event: null };
     }
 
@@ -320,7 +423,10 @@ export function normalizeTelegramUpdate(
         senderKind: isBot ? 'bot' : fromId !== undefined ? 'human' : 'unknown',
         isSelfBot: selfBotId !== undefined && senderRef === selfBotId,
         sentAt: dateSec !== undefined ? dateSec * 1000 : now,
-        body: text,
+        body,
+        ...(hasMedia && (rawText === undefined || rawText.trim().length === 0)
+          ? { contentType: 'media' }
+          : {}),
         ...(threadId !== undefined ? { threadExternalId: String(threadId) } : {}),
         ...(replyToId !== undefined ? { replyToExternalId: String(replyToId) } : {}),
       },
@@ -751,10 +857,10 @@ export function createTelegramChannelPlugin(options: TelegramChannelOptions): Ch
                 const updateId = getNum(uObj, 'update_id');
                 if (updateId === undefined || !Number.isSafeInteger(updateId)) continue;
 
-                const normalized = normalizeTelegramUpdate(uObj, selfBotId);
+                const normalized = normalizeTelegramUpdates(uObj, selfBotId);
                 // Spec 006 §3.7 / M15: MUST durably commit to spool BEFORE advancing/persisting offset!
-                if (normalized.event !== null) {
-                  await sink.onEvent(normalized.event);
+                for (const ev of normalized.events) {
+                  await sink.onEvent(ev);
                 }
                 if (normalized.callbackQueryId !== undefined) {
                   await callTelegramApi(

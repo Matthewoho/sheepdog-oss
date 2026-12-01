@@ -170,6 +170,8 @@ export type ChannelInboundEvent =
       readonly senderRef: string;
       readonly isSelfBot: boolean;
       readonly revisedAt: number;
+      /** Optional platform sub-millisecond revision order key (e.g. raw Slack microsecond `ts`). */
+      readonly sourceOrderKey?: string;
       readonly body: string;
     }
   | {
@@ -178,7 +180,7 @@ export type ChannelInboundEvent =
       readonly sourceId: string;
       readonly channelId: string;
       readonly redactedAt: number;
-      readonly reason: 'source_deleted' | 'owner_request' | 'policy_scrub';
+      readonly reason: 'source_deleted' | 'recalled_at_source' | 'owner_request' | 'policy_scrub';
     }
   | {
       readonly type: 'reaction_added';

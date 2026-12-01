@@ -77,6 +77,9 @@ export const PartyDefinitionSchema = z
     senderRefs: z.array(SenderRefBindingSchema).optional(),
     org: BoundedStringSchema.optional(),
     vip: VipAuthorizationSchema.optional(),
+    duty: z.string().max(4000).optional(),
+    authority: z.string().max(4000).optional(),
+    reminder: z.string().max(8000).optional(),
   })
   .strict()
   .superRefine((party, ctx) => {
@@ -340,6 +343,8 @@ export const PersonaConfigSchema = z
     assistantName: BoundedStringSchema,
     ownerPartyId: UserPartyIdSchema,
     triagePartyId: UserPartyIdSchema,
+    commonPlaybook: z.string().max(32_000).optional(),
+    vipPlaybook: z.string().max(12_000).optional(),
   })
   .strict();
 
@@ -580,7 +585,7 @@ export const ProfilePackLayerSchema = z
       })
       .strict()
       .optional(),
-    persona: PersonaConfigSchema.optional(),
+    persona: PersonaConfigSchema.partial().strict().optional(),
     kernelParams: PolicyParamsSchema.optional(),
     lexicon: z
       .object({

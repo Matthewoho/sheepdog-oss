@@ -60,8 +60,19 @@ export class ChannelRegistry {
     if (resolved === null || resolved.plugin.fetchAudience === undefined) {
       return null;
     }
-    const fact = await resolved.plugin.fetchAudience(channelId, signal);
+    let fact: ChannelAudienceFact | null;
+    try {
+      fact = await resolved.plugin.fetchAudience(channelId, signal);
+    } catch (err) {
+      if (typeof client.audienceInvalidate === 'function') {
+        await client.audienceInvalidate(channelId, Date.now()).catch(() => undefined);
+      }
+      throw err;
+    }
     if (fact === null) {
+      if (typeof client.audienceInvalidate === 'function') {
+        await client.audienceInvalidate(channelId, Date.now());
+      }
       return null;
     }
     await client.audienceUpsert({

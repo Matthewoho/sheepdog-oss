@@ -23,6 +23,7 @@ import {
 } from '@sheepdog/delivery';
 import { DeliveryRunner } from '@sheepdog/delivery/runner';
 import {
+  EMPTY_BODY_SHA256,
   EventSchema,
   StateSchema,
   getDelivery,
@@ -1304,6 +1305,14 @@ export class SheepdogOrchestrator {
       const sigState = getSignal(state, sigId);
       const facts = this.triageIndex.signals.get(sigId);
       if (sigState !== undefined && facts !== undefined) {
+        const bodyBytes =
+          sigState.bodyHash === EMPTY_BODY_SHA256
+            ? 0
+            : ev.type === 'signal.revised' &&
+                ev.payload.bodyHash === sigState.bodyHash &&
+                ev.payload.bodyBytes > 0
+              ? ev.payload.bodyBytes
+              : 1;
         const skeleton: SignalSkeleton = {
           signalId: sigId,
           source: facts.source,
@@ -1314,7 +1323,7 @@ export class SheepdogOrchestrator {
           refs: facts.refs,
           contentType: facts.contentType,
           bodyHash: sigState.bodyHash,
-          bodyBytes: 0,
+          bodyBytes,
         };
         await this.handleSignalEvent(skeleton, sigState.rev, sigState.redacted);
       }

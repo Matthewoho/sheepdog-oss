@@ -46,6 +46,7 @@ export type {
   PolicySnapshot,
   PolicySnapshotV2,
   PrecedentQuery,
+  RenderProfileRulesOptions,
   RenderedProfileRules,
   SayRequest,
   SayRequestOption,

@@ -28,6 +28,7 @@
   "devDependencies": {
     "@sheepdog/daemon": "workspace:*",
     "@sheepdog/gate": "workspace:*",
+    "@sheepdog/kernel": "workspace:*",
     "@sheepdog/profile": "workspace:*"
   }
 }

@@ -76,6 +76,7 @@ export interface LarkUserMessage {
   readonly content: string;
   readonly createTime: string;
   readonly createTimeMs: number;
+  readonly updateTimeMs?: number;
   readonly mentions: readonly LarkUserMessageMention[];
   readonly replyTo?: string;
   readonly rootId?: string;
@@ -379,6 +380,11 @@ function parseRawUserMessage(raw: Record<string, unknown>, tz: string): LarkUser
 
   const createRaw = getStr(raw, 'create_time');
   const normalizedTime = normalizeLarkCliTime(createRaw, tz);
+  const updateRaw = getStr(raw, 'update_time');
+  const updateTimeMs =
+    updateRaw !== undefined && updateRaw.trim().length > 0
+      ? normalizeLarkCliTime(updateRaw, tz).ms
+      : undefined;
   const chatName = getStr(raw, 'chat_name');
   const replyTo = getStr(raw, 'reply_to') ?? getStr(raw, 'parent_id');
   const rootId = getStr(raw, 'root_id');
@@ -398,6 +404,9 @@ function parseRawUserMessage(raw: Record<string, unknown>, tz: string): LarkUser
     content,
     createTime: normalizedTime.iso,
     createTimeMs: normalizedTime.ms,
+    ...(updateTimeMs !== undefined && Number.isFinite(updateTimeMs) && updateTimeMs > 0
+      ? { updateTimeMs }
+      : {}),
     mentions,
     ...(replyTo !== undefined && replyTo.length > 0 ? { replyTo } : {}),
     ...(rootId !== undefined && rootId.length > 0 ? { rootId } : {}),

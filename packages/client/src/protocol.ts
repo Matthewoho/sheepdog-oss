@@ -731,6 +731,7 @@ export const QueryContextResultSchema = z
     item: z.unknown().nullable(),
     obligations: z.array(z.unknown()),
     signalIds: z.array(NonEmptyStringSchema),
+    hasVipSignal: z.boolean().optional(),
     rulesAcked: z.boolean(),
     stopped: z.boolean(),
     seq: NonNegIntSchema,
@@ -1108,6 +1109,24 @@ export const AudienceUpsertResultSchema = z
   })
   .strict();
 export type AudienceUpsertResult = z.infer<typeof AudienceUpsertResultSchema>;
+
+export const AudienceInvalidateParamsSchema = z
+  .object({
+    channelId: NonEmptyStringSchema,
+    observedAt: NonNegIntSchema.optional(),
+  })
+  .strict();
+export type AudienceInvalidateParams = z.infer<typeof AudienceInvalidateParamsSchema>;
+
+export const AudienceInvalidateResultSchema = z
+  .object({
+    ok: z.literal(true),
+    channelId: NonEmptyStringSchema,
+    invalidated: z.boolean(),
+    seq: NonNegIntSchema,
+  })
+  .strict();
+export type AudienceInvalidateResult = z.infer<typeof AudienceInvalidateResultSchema>;
 
 export const ActionExecuteParamsSchema = z
   .object({

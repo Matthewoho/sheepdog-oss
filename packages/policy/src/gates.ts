@@ -27,6 +27,7 @@ import type {
   OutboundGateFinding,
   OutboundGateResult,
   PolicySnapshotV2,
+  RenderProfileRulesOptions,
   RenderedProfileRules,
   SayRequest,
   ToolCall,
@@ -280,8 +281,13 @@ export function pruneStateForPolicySnapshot(state: State): State {
 
 /**
  * Deterministically renders real policy rules & <= 1KB compact redlines directly from `CompiledProfile` (P1-9).
+ * Optionally injects per-party seat mandate (`duty`/`authority`/`reminder`), `commonPlaybook`, and
+ * conditional `vipPlaybook` when requested by `sheepdog_rules_read`.
  */
-export function renderProfileRules(profile: CompiledProfile): RenderedProfileRules {
+export function renderProfileRules(
+  profile: CompiledProfile,
+  opts?: RenderProfileRulesOptions,
+): RenderedProfileRules {
   const cc = profile.data.cardContracts;
   const grants = profile.data.grants;
   const protectedPaths = profile.data.lexicon.protectedPaths;
@@ -329,6 +335,42 @@ export function renderProfileRules(profile: CompiledProfile): RenderedProfileRul
         `- ${g.id}: effect=${g.effect} tags=[${g.scope.tags.join(',')}]${g.scope.resource !== undefined ? ` resource=${g.scope.resource}` : ''}`,
       );
     }
+  }
+
+  const commonPlaybook = profile.data.persona.commonPlaybook?.trim();
+  if (commonPlaybook !== undefined && commonPlaybook.length > 0) {
+    fullLines.push('', '## Common Playbook', commonPlaybook);
+  }
+
+  if (opts?.partyId !== undefined) {
+    const partyDef = profile.partyById.get(opts.partyId);
+    if (partyDef !== undefined) {
+      const seatLines: string[] = [];
+      const duty = partyDef.duty?.trim();
+      const authority = partyDef.authority?.trim();
+      const reminder = partyDef.reminder?.trim();
+      if (duty !== undefined && duty.length > 0) {
+        seatLines.push('### Duty', duty);
+      }
+      if (authority !== undefined && authority.length > 0) {
+        seatLines.push('### Authority', authority);
+      }
+      if (reminder !== undefined && reminder.length > 0) {
+        seatLines.push('### Reminder', reminder);
+      }
+      if (seatLines.length > 0) {
+        fullLines.push(
+          '',
+          `## Seat Mandate (${partyDef.id} — ${partyDef.displayName})`,
+          ...seatLines,
+        );
+      }
+    }
+  }
+
+  const vipPlaybook = profile.data.persona.vipPlaybook?.trim();
+  if (opts?.includeVip === true && vipPlaybook !== undefined && vipPlaybook.length > 0) {
+    fullLines.push('', '## VIP Playbook', vipPlaybook);
   }
 
   const fullRules = fullLines.join('\n');

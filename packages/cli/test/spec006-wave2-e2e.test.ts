@@ -775,7 +775,7 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
         };
         res.writeHead(200, { 'Content-Type': 'application/json' });
         if (path === '/api/auth.test') {
-          res.end(JSON.stringify({ ok: true, user_id: 'UBOTPROF1', bot_id: 'BBOTPROF1' }));
+          res.end(JSON.stringify({ ok: true, user_id: 'UBOTPROF1', bot_id: 'BBOTPROF1', team_id: 'T_TEST' }));
           return;
         }
         if (path === '/api/conversations.info') {
@@ -790,6 +790,10 @@ describe('Spec 006 Wave 2 C10: cross-channel truncation, audience drift/refresh,
           }
           if (ch === 'DIMGUEST1') {
             res.end(JSON.stringify({ ok: true, channel: { id: ch, is_im: true, user: 'UEXTGUEST01', is_ext_shared: false } }));
+            return;
+          }
+          if (ch === 'CLIVETEST1') {
+            res.end(JSON.stringify({ ok: true, channel: { id: ch, is_ext_shared: true, num_members: 4 } }));
             return;
           }
           res.end(JSON.stringify({ ok: true, channel: { id: ch, is_ext_shared: false, num_members: 4 } }));

@@ -48,6 +48,9 @@ importers:
       '@sheepdog/gate':
         specifier: workspace:*
         version: link:../gate
+      '@sheepdog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
       '@sheepdog/profile':
         specifier: workspace:*
         version: link:../profile

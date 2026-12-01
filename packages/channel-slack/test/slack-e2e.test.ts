@@ -159,7 +159,7 @@ async function startMockSlackServer(): Promise<{
       };
 
       if (urlPath === '/api/auth.test') {
-        reply(200, { ok: true, user_id: 'U_SELF_BOT', bot_id: 'B_SELF_BOT' });
+        reply(200, { ok: true, user_id: 'U_SELF_BOT', bot_id: 'B_SELF_BOT', team_id: 'T_E2E_TEAM' });
         return;
       }
       if (urlPath === '/api/apps.connections.open') {
@@ -249,6 +249,16 @@ async function startMockSlackServer(): Promise<{
           return;
         }
         reply(200, { ok: true, members: ['U1', 'U2', 'U3', 'U4'] });
+        return;
+      }
+      if (urlPath === '/api/users.info') {
+        const form = new URLSearchParams(rawBody);
+        const u = form.get('user') ?? '';
+        if (u === 'U_OWNER_1') {
+          reply(200, { ok: true, user: { id: u, team_id: 'T_E2E_TEAM', is_stranger: false } });
+          return;
+        }
+        reply(200, { ok: true, user: { id: u, team_id: 'T_EXTERNAL', is_stranger: true } });
         return;
       }
       reply(404, { ok: false, error: 'unknown_method' });

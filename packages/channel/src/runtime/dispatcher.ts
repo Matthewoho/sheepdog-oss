@@ -56,7 +56,10 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
   const audienceLabelVal: unknown = Reflect.get(parsed, 'audienceLabel');
   const tagsVal: unknown = Reflect.get(parsed, 'tags');
   const replyToVal: unknown = Reflect.get(parsed, 'replyToExternalId');
-  const threadVal: unknown = Reflect.get(parsed, 'threadExternalId');
+  const threadVal: unknown =
+    Reflect.get(parsed, 'threadExternalId') ??
+    Reflect.get(parsed, 'threadKey') ??
+    entry.threadKey;
   const replyBroadcastVal: unknown = Reflect.get(parsed, 'replyBroadcast');
   const startCardVal: unknown = Reflect.get(parsed, 'startCard');
   const cardToneVal: unknown = Reflect.get(parsed, 'cardTone');
@@ -175,8 +178,12 @@ function parseOutboundPayload(entry: OutboxClaimedEntry): OutboundMessage | null
       ? { audienceLabel: audienceLabelVal }
       : {}),
     itemId: entry.itemId,
-    ...(typeof replyToVal === 'string' ? { replyToExternalId: replyToVal } : {}),
-    ...(typeof threadVal === 'string' ? { threadExternalId: threadVal } : {}),
+    ...(typeof replyToVal === 'string' && replyToVal.trim().length > 0
+      ? { replyToExternalId: replyToVal.trim() }
+      : {}),
+    ...(typeof threadVal === 'string' && threadVal.trim().length > 0
+      ? { threadExternalId: threadVal.trim() }
+      : {}),
     ...(actionButtons !== undefined && actionButtons.length > 0 ? { actionButtons } : {}),
   };
 }
@@ -223,6 +230,7 @@ export class OutboxDispatcher {
   private loopPromise: Promise<void> | null = null;
   private watcherPromise: Promise<void> | null = null;
   private wakeResolve: (() => void) | null = null;
+  private pendingImmediateRecheck = false;
   private readonly inFlight = new Set<Promise<void>>();
   private readonly pausedUntil = new Map<ChannelPlatform, number>();
   private readonly audienceRefreshBackoffUntil = new Map<string, number>();
@@ -326,6 +334,7 @@ export class OutboxDispatcher {
       limit: 20,
     });
 
+    let refreshedCount = 0;
     for (const chId of claimRes.needsAudienceRefresh) {
       const backoffExp = this.audienceRefreshBackoffUntil.get(chId) ?? 0;
       if (backoffExp > Date.now()) {
@@ -337,11 +346,15 @@ export class OutboxDispatcher {
           this.audienceRefreshBackoffUntil.set(chId, Date.now() + 10_000);
         } else {
           this.audienceRefreshBackoffUntil.delete(chId);
+          refreshedCount += 1;
         }
       } catch (err) {
         this.audienceRefreshBackoffUntil.set(chId, Date.now() + 10_000);
         this.onError?.(`audience_refresh_failed(${chId}): ${this.redactor.redactError(err)}`);
       }
+    }
+    if (refreshedCount > 0) {
+      this.pendingImmediateRecheck = true;
     }
 
     const tasks: Array<Promise<void>> = [];
@@ -580,7 +593,8 @@ export class OutboxDispatcher {
     while (!signal.aborted) {
       try {
         const count = await this.runOnce(signal);
-        if (count > 0) {
+        if (count > 0 || this.pendingImmediateRecheck) {
+          this.pendingImmediateRecheck = false;
           continue;
         }
       } catch (err) {

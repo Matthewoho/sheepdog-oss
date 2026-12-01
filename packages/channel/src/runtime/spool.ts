@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -38,6 +39,19 @@ export interface SpooledEventRow {
   readonly payloadJson: string;
   readonly createdAt: number;
   readonly ingestedAt: number | null;
+  readonly attempts: number;
+}
+
+export interface SignalMutationState {
+  readonly signalId: string;
+  readonly latestRevisedAt: number | null;
+  readonly latestReviseOrderKey: string | null;
+  readonly latestReviseBody: string | null;
+  readonly latestReviseApplied: boolean;
+  readonly redactedAt: number | null;
+  readonly redactReason: 'owner_request' | 'recalled_at_source' | null;
+  readonly redactApplied: boolean;
+  readonly updatedAt: number;
 }
 
 export class SpoolOverflowError extends Error {
@@ -142,8 +156,11 @@ function deriveDedupKey(ev: ChannelInboundEvent): string {
   switch (ev.type) {
     case 'message_upsert':
       return `upsert:${ev.channelId}:${ev.sourceId}`;
-    case 'message_revise':
-      return `revise:${ev.channelId}:${ev.sourceId}:${String(ev.revisedAt)}`;
+    case 'message_revise': {
+      const bodySig = createHash('sha256').update(ev.body, 'utf8').digest('hex').slice(0, 16);
+      const orderPart = ev.sourceOrderKey !== undefined ? `:${ev.sourceOrderKey}` : '';
+      return `revise:${ev.channelId}:${ev.sourceId}:${String(ev.revisedAt)}${orderPart}:${bodySig}`;
+    }
     case 'message_redact':
       return `redact:${ev.channelId}:${ev.sourceId}`;
     case 'reaction_added':
@@ -176,6 +193,73 @@ function readNullableNumCol(r: object, k: string): number | null {
   if (v === null || v === undefined) return null;
   if (typeof v !== 'number') throw new Error(`Expected number|null for '${k}'`);
   return v;
+}
+
+function readNullableStrCol(r: object, k: string): string | null {
+  const v: unknown = Reflect.get(r, k);
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'string') throw new Error(`Expected string|null for '${k}'`);
+  return v;
+}
+
+function parseDecimalTimestampMicros(key: string): bigint | null {
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(key.trim());
+  if (m === null) return null;
+  const secStr = m[1] ?? '0';
+  const fracRaw = m[2] ?? '';
+  const fracPadded = fracRaw.slice(0, 9).padEnd(9, '0');
+  try {
+    return BigInt(secStr) * 1_000_000_000n + BigInt(fracPadded);
+  } catch {
+    return null;
+  }
+}
+
+function compareRevisionOrder(
+  aMs: number,
+  aKey: string | null | undefined,
+  bMs: number,
+  bKey: string | null | undefined,
+): number {
+  if (aMs !== bMs) return aMs < bMs ? -1 : 1;
+  const ak = aKey ?? null;
+  const bk = bKey ?? null;
+  if (ak === bk) return 0;
+  if (ak === null) return -1;
+  if (bk === null) return 1;
+  const aBig = parseDecimalTimestampMicros(ak);
+  const bBig = parseDecimalTimestampMicros(bk);
+  if (aBig !== null && bBig !== null) {
+    if (aBig === bBig) return 0;
+    return aBig < bBig ? -1 : 1;
+  }
+  return ak < bk ? -1 : 1;
+}
+
+function parseSignalMutationRow(raw: unknown): SignalMutationState {
+  if (raw === null || typeof raw !== 'object') {
+    throw new Error('Unexpected non-object row in signal_mutation_state');
+  }
+  const rawReason = readNullableStrCol(raw, 'redact_reason');
+  const redactReason: 'owner_request' | 'recalled_at_source' | null =
+    rawReason === 'owner_request'
+      ? 'owner_request'
+      : rawReason === 'recalled_at_source'
+        ? 'recalled_at_source'
+        : null;
+  return {
+    signalId: readStrCol(raw, 'signal_id'),
+    latestRevisedAt: readNullableNumCol(raw, 'latest_revised_at'),
+    latestReviseOrderKey: Object.hasOwn(raw, 'latest_revise_order_key')
+      ? readNullableStrCol(raw, 'latest_revise_order_key')
+      : null,
+    latestReviseBody: readNullableStrCol(raw, 'latest_revise_body'),
+    latestReviseApplied: readNumCol(raw, 'latest_revise_applied') !== 0,
+    redactedAt: readNullableNumCol(raw, 'redacted_at'),
+    redactReason,
+    redactApplied: readNumCol(raw, 'redact_applied') !== 0,
+    updatedAt: readNumCol(raw, 'updated_at'),
+  };
 }
 
 function parsePlatform(raw: string): ChannelPlatform {
@@ -211,6 +295,7 @@ function parseSpoolRow(raw: unknown): SpooledEventRow {
     payloadJson: readStrCol(raw, 'payload_json'),
     createdAt: readNumCol(raw, 'created_at'),
     ingestedAt: readNullableNumCol(raw, 'ingested_at'),
+    attempts: readNumCol(raw, 'attempts'),
   };
 }
 
@@ -267,7 +352,31 @@ export class ChannelInboundSpool {
           cursor_value TEXT NOT NULL,
           updated_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS signal_mutation_state (
+          signal_id TEXT PRIMARY KEY,
+          latest_revised_at INTEGER,
+          latest_revise_order_key TEXT,
+          latest_revise_body TEXT,
+          latest_revise_applied INTEGER NOT NULL DEFAULT 0,
+          redacted_at INTEGER,
+          redact_reason TEXT,
+          redact_applied INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL
+        );
       `);
+      const mutCols = this.db.prepare(`PRAGMA table_info(signal_mutation_state)`).all();
+      const mutColNames = new Set<string>();
+      for (const r of mutCols) {
+        if (r !== null && typeof r === 'object') {
+          const nameVal: unknown = Reflect.get(r, 'name');
+          if (typeof nameVal === 'string') {
+            mutColNames.add(nameVal);
+          }
+        }
+      }
+      if (!mutColNames.has('latest_revise_order_key')) {
+        this.db.exec(`ALTER TABLE signal_mutation_state ADD COLUMN latest_revise_order_key TEXT`);
+      }
       // Backfill columns cleanly if opening an older spool database
       const cols = this.db.prepare(`PRAGMA table_info(inbound_spool)`).all();
       const colNames = new Set<string>();
@@ -424,6 +533,169 @@ export class ChannelInboundSpool {
       .run(key, value, now);
   }
 
+  getSignalMutationState(signalId: string): SignalMutationState | null {
+    const row = this.db
+      .prepare(`SELECT * FROM signal_mutation_state WHERE signal_id = ?`)
+      .get(signalId);
+    return row === undefined ? null : parseSignalMutationRow(row);
+  }
+
+  recordPendingRevise(
+    signalId: string,
+    revisedAt: number,
+    body: string,
+    now: number = Date.now(),
+    sourceOrderKey?: string,
+  ): { readonly accepted: boolean; readonly state: SignalMutationState } {
+    const existing = this.getSignalMutationState(signalId);
+    const nextOrderKey = sourceOrderKey ?? null;
+    if (existing !== null) {
+      if (existing.redactedAt !== null) {
+        return { accepted: false, state: existing };
+      }
+      if (existing.latestRevisedAt !== null) {
+        const cmp = compareRevisionOrder(
+          revisedAt,
+          nextOrderKey,
+          existing.latestRevisedAt,
+          existing.latestReviseOrderKey,
+        );
+        if (cmp < 0) {
+          return { accepted: false, state: existing };
+        }
+        if (cmp === 0) {
+          // Allow idempotent retry of the exact same unapplied revision (e.g. after uncertain transport)
+          if (!existing.latestReviseApplied && existing.latestReviseBody === body) {
+            return { accepted: true, state: existing };
+          }
+          return { accepted: false, state: existing };
+        }
+      }
+    }
+    this.db
+      .prepare(`
+        INSERT INTO signal_mutation_state (
+          signal_id, latest_revised_at, latest_revise_order_key, latest_revise_body, latest_revise_applied,
+          redacted_at, redact_reason, redact_applied, updated_at
+        ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+        ON CONFLICT(signal_id) DO UPDATE SET
+          latest_revised_at = excluded.latest_revised_at,
+          latest_revise_order_key = excluded.latest_revise_order_key,
+          latest_revise_body = excluded.latest_revise_body,
+          latest_revise_applied = 0,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        signalId,
+        revisedAt,
+        nextOrderKey,
+        body,
+        existing?.redactedAt ?? null,
+        existing?.redactReason ?? null,
+        existing?.redactApplied === true ? 1 : 0,
+        now,
+      );
+    const updated = this.getSignalMutationState(signalId);
+    if (updated === null) {
+      throw new Error(`Failed to read back signal_mutation_state for '${signalId}'`);
+    }
+    return { accepted: true, state: updated };
+  }
+
+  markReviseApplied(
+    signalId: string,
+    revisedAt: number,
+    now: number = Date.now(),
+    sourceOrderKey?: string,
+  ): void {
+    if (sourceOrderKey !== undefined) {
+      this.db
+        .prepare(`
+          UPDATE signal_mutation_state
+          SET latest_revise_applied = 1, updated_at = ?
+          WHERE signal_id = ? AND latest_revised_at = ? AND latest_revise_order_key = ?
+        `)
+        .run(now, signalId, revisedAt, sourceOrderKey);
+      return;
+    }
+    this.db
+      .prepare(`
+        UPDATE signal_mutation_state
+        SET latest_revise_applied = 1, updated_at = ?
+        WHERE signal_id = ? AND latest_revised_at = ?
+      `)
+      .run(now, signalId, revisedAt);
+  }
+
+  scrubRedactedSpoolPayloads(channelId: string, sourceId: string): number {
+    const upsertKey = `upsert:${channelId}:${sourceId}`;
+    const revisePrefix = `revise:${channelId}:${sourceId}:%`;
+    const scrubbedJson = JSON.stringify({ redacted: true, scrubbed: true });
+    const res = this.db
+      .prepare(`
+        UPDATE inbound_spool
+        SET payload_json = ?
+        WHERE (dedup_key = ? OR dedup_key LIKE ?)
+          AND (ingested_at IS NOT NULL OR dead_lettered_at IS NOT NULL)
+      `)
+      .run(scrubbedJson, upsertKey, revisePrefix);
+    return Number(res.changes);
+  }
+
+  recordPendingRedact(
+    signalId: string,
+    redactedAt: number,
+    reason: 'owner_request' | 'recalled_at_source',
+    now: number = Date.now(),
+  ): SignalMutationState {
+    const existing = this.getSignalMutationState(signalId);
+    const nextRedactedAt =
+      existing?.redactedAt !== null && existing?.redactedAt !== undefined
+        ? Math.max(existing.redactedAt, redactedAt)
+        : redactedAt;
+    const nextApplied = existing?.redactApplied === true ? 1 : 0;
+    const nextReason = existing?.redactApplied === true && existing.redactReason !== null ? existing.redactReason : reason;
+    // Immediately scrub any buffered plaintext edit body (`latest_revise_body = NULL`) once redacted!
+    this.db
+      .prepare(`
+        INSERT INTO signal_mutation_state (
+          signal_id, latest_revised_at, latest_revise_order_key, latest_revise_body, latest_revise_applied,
+          redacted_at, redact_reason, redact_applied, updated_at
+        ) VALUES (?, ?, ?, NULL, 1, ?, ?, ?, ?)
+        ON CONFLICT(signal_id) DO UPDATE SET
+          latest_revise_body = NULL,
+          latest_revise_applied = 1,
+          redacted_at = excluded.redacted_at,
+          redact_reason = excluded.redact_reason,
+          redact_applied = excluded.redact_applied,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        signalId,
+        existing?.latestRevisedAt ?? null,
+        existing?.latestReviseOrderKey ?? null,
+        nextRedactedAt,
+        nextReason,
+        nextApplied,
+        now,
+      );
+    const updated = this.getSignalMutationState(signalId);
+    if (updated === null) {
+      throw new Error(`Failed to read back signal_mutation_state for '${signalId}'`);
+    }
+    return updated;
+  }
+
+  markRedactApplied(signalId: string, now: number = Date.now()): void {
+    this.db
+      .prepare(`
+        UPDATE signal_mutation_state
+        SET latest_revise_body = NULL, latest_revise_applied = 1, redact_applied = 1, updated_at = ?
+        WHERE signal_id = ?
+      `)
+      .run(now, signalId);
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -435,9 +707,50 @@ export class ChannelInboundSpool {
   }
 }
 
+const MAX_SKELETON_ATTACHMENTS = 16;
+const MAX_ATTACHMENT_BOUNDED_CHARS = 128;
+
+function sanitizeSkeletonAttachments(
+  raw: readonly ChannelSignalAttachment[] | undefined,
+): readonly ChannelSignalAttachment[] | undefined {
+  if (raw === undefined || raw.length === 0) return undefined;
+  const out: ChannelSignalAttachment[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_SKELETON_ATTACHMENTS) break;
+    const id = item.id.trim().slice(0, MAX_ATTACHMENT_BOUNDED_CHARS);
+    const mimeType = item.mimeType.trim().slice(0, MAX_ATTACHMENT_BOUNDED_CHARS);
+    if (
+      id.length === 0 ||
+      mimeType.length === 0 ||
+      !Number.isFinite(item.bytes) ||
+      item.bytes < 0
+    ) {
+      continue;
+    }
+    const floored = Math.min(Number.MAX_SAFE_INTEGER, Math.floor(item.bytes));
+    const safeBytes = Object.is(floored, -0) ? 0 : floored;
+    const localPath =
+      typeof item.localPath === 'string' && item.localPath.trim().length > 0
+        ? item.localPath.trim()
+        : undefined;
+    const name =
+      typeof item.name === 'string' && item.name.trim().length > 0
+        ? item.name.trim().slice(0, MAX_ATTACHMENT_BOUNDED_CHARS)
+        : undefined;
+    out.push({
+      id,
+      mimeType,
+      bytes: safeBytes,
+      ...(localPath !== undefined ? { localPath } : {}),
+      ...(name !== undefined ? { name } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function parseAttachmentsArray(raw: unknown): readonly ChannelSignalAttachment[] | undefined {
   if (!Array.isArray(raw)) return undefined;
-  const out: ChannelSignalAttachment[] = [];
+  const candidates: ChannelSignalAttachment[] = [];
   for (const item of raw) {
     if (item === null || typeof item !== 'object') continue;
     const id: unknown = Reflect.get(item, 'id');
@@ -445,18 +758,14 @@ function parseAttachmentsArray(raw: unknown): readonly ChannelSignalAttachment[]
     const bytes: unknown = Reflect.get(item, 'bytes');
     if (
       typeof id !== 'string' ||
-      id.length === 0 ||
       typeof mimeType !== 'string' ||
-      mimeType.length === 0 ||
-      typeof bytes !== 'number' ||
-      !Number.isFinite(bytes) ||
-      bytes < 0
+      typeof bytes !== 'number'
     ) {
       continue;
     }
     const localPath: unknown = Reflect.get(item, 'localPath');
     const name: unknown = Reflect.get(item, 'name');
-    out.push({
+    candidates.push({
       id,
       mimeType,
       bytes,
@@ -464,7 +773,7 @@ function parseAttachmentsArray(raw: unknown): readonly ChannelSignalAttachment[]
       ...(typeof name === 'string' ? { name } : {}),
     });
   }
-  return out.length > 0 ? out : undefined;
+  return sanitizeSkeletonAttachments(candidates);
 }
 
 function parseInboundFromJson(json: string): ChannelInboundEvent | null {
@@ -598,6 +907,7 @@ function parseInboundFromJson(json: string): ChannelInboundEvent | null {
       const senderRef: unknown = Reflect.get(raw, 'senderRef');
       const isSelfBot: unknown = Reflect.get(raw, 'isSelfBot');
       const revisedAt: unknown = Reflect.get(raw, 'revisedAt');
+      const sourceOrderKeyRaw: unknown = Reflect.get(raw, 'sourceOrderKey');
       const body: unknown = Reflect.get(raw, 'body');
       if (
         typeof sourceId !== 'string' ||
@@ -623,6 +933,9 @@ function parseInboundFromJson(json: string): ChannelInboundEvent | null {
         senderRef,
         isSelfBot,
         revisedAt,
+        ...(typeof sourceOrderKeyRaw === 'string' && sourceOrderKeyRaw.length > 0
+          ? { sourceOrderKey: sourceOrderKeyRaw }
+          : {}),
         body,
       };
     }
@@ -636,6 +949,7 @@ function parseInboundFromJson(json: string): ChannelInboundEvent | null {
         typeof channelId !== 'string' ||
         typeof redactedAt !== 'number' ||
         (reason !== 'source_deleted' &&
+          reason !== 'recalled_at_source' &&
           reason !== 'owner_request' &&
           reason !== 'policy_scrub')
       ) {
@@ -707,32 +1021,49 @@ function mapSenderKind(raw: 'human' | 'bot' | 'service' | 'unknown'): 'human' | 
   return raw === 'human' ? 'human' : 'app';
 }
 
-function buildSkeletonBaseFromUpsert(
+export function buildSkeletonBaseFromUpsert(
   ev: Extract<ChannelInboundEvent, { type: 'message_upsert' }>,
 ): SignalSkeletonBase {
+  const channel: SignalSkeletonBase['channel'] =
+    ev.dmPeer !== undefined
+      ? { id: ev.channelId, kind: ev.channelKind, dmPeer: ev.dmPeer }
+      : { id: ev.channelId, kind: ev.channelKind };
+
+  const thread =
+    ev.threadExternalId !== undefined && ev.threadExternalId.trim().length > 0
+      ? ev.threadExternalId.trim()
+      : undefined;
+  const root =
+    ev.rootExternalId !== undefined && ev.rootExternalId.trim().length > 0
+      ? ev.rootExternalId.trim()
+      : undefined;
+  const replyTo =
+    ev.replyToExternalId !== undefined && ev.replyToExternalId.trim().length > 0
+      ? ev.replyToExternalId.trim()
+      : undefined;
+  const mentions = (ev.mentions ?? [])
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0);
+  const refs: SignalSkeletonBase['refs'] = {
+    mentions,
+    ...(thread !== undefined ? { thread } : {}),
+    ...(root !== undefined ? { root } : {}),
+    ...(replyTo !== undefined ? { replyTo } : {}),
+  };
+
+  const attachments = sanitizeSkeletonAttachments(ev.attachments);
   return {
     source: ev.platform,
     sourceId: scopedSourceIdForChannel(ev.channelId, ev.sourceId),
-    channel: {
-      id: ev.channelId,
-      kind: ev.channelKind,
-      ...(ev.dmPeer !== undefined ? { dmPeer: ev.dmPeer } : {}),
-      ...(ev.threadExternalId !== undefined ? { thread: ev.threadExternalId } : {}),
-    },
+    channel,
     sender: {
       ref: ev.senderRef,
       kind: mapSenderKind(ev.senderKind),
     },
     sentAt: ev.sentAt,
-    refs: {
-      mentions: ev.mentions !== undefined ? [...ev.mentions] : [],
-      ...(ev.rootExternalId !== undefined ? { root: ev.rootExternalId } : {}),
-      ...(ev.replyToExternalId !== undefined ? { replyTo: ev.replyToExternalId } : {}),
-    },
+    refs,
     contentType: ev.contentType ?? 'text',
-    ...(ev.attachments !== undefined && ev.attachments.length > 0
-      ? { attachments: ev.attachments }
-      : {}),
+    ...(attachments !== undefined ? { attachments } : {}),
   };
 }
 
@@ -790,6 +1121,7 @@ export async function drainSpoolBatch(options: {
     ev: Extract<ChannelInboundEvent, { type: 'action_callback' }>,
   ) => Promise<void>;
   readonly onAudienceChanged?: (channelId: string) => Promise<void>;
+  readonly onChannelSeen?: (channelId: string) => void;
   readonly onDeadLetter?: (spoolId: number, reason: string) => void;
   readonly maxHandlerAttempts?: number;
   readonly limit?: number;
@@ -847,7 +1179,105 @@ export async function drainSpoolBatch(options: {
         continue;
       }
       if ('outcome' in res && res.outcome === 'accepted') {
+        // Reconcile any durable out-of-order redact/revise recorded in signal_mutation_state before this upsert!
+        const mut = options.spool.getSignalMutationState(signalId);
+        if (mut !== null && mut.redactedAt !== null && !mut.redactApplied) {
+          const got = await options.client.signalGet(signalId);
+          if (got.signal.redacted) {
+            options.spool.markRedactApplied(signalId, clock());
+          } else {
+            const pendingReason =
+              mut.redactReason === 'owner_request' ? 'owner_request' : 'recalled_at_source';
+            const redRes = await options.client.submit({
+              id: makeRedactCommandId(signalId),
+              type: 'signal.redact',
+              actor: 'system',
+              expectedRev: got.signal.rev,
+              payload: {
+                signalId,
+                reason: pendingReason,
+              },
+            });
+            if ('outcome' in redRes && redRes.outcome === 'accepted') {
+              options.spool.markRedactApplied(signalId, clock());
+            } else if ('outcome' in redRes && redRes.outcome === 'rejected') {
+              const reason = `${redRes.rejection.code}: ${redRes.rejection.message}`;
+              options.spool.markDeadLetter(row.spoolId, reason, clock());
+              options.onDeadLetter?.(row.spoolId, reason);
+              continue;
+            } else {
+              uncertainSignals.add(signalId);
+              continue;
+            }
+          }
+        } else if (
+          mut !== null &&
+          mut.redactedAt === null &&
+          mut.latestReviseBody !== null &&
+          !mut.latestReviseApplied &&
+          (mut.latestRevisedAt === null || mut.latestRevisedAt >= ev.sentAt)
+        ) {
+          const got = await options.client.signalGet(signalId);
+          if (got.signal.redacted) {
+            options.spool.markRedactApplied(signalId, clock());
+          } else {
+            const revPrepared = prepareUpsertBody(signalId, base, mut.latestReviseBody);
+            if (revPrepared.bodyHash === got.signal.bodyHash) {
+              if (mut.latestRevisedAt !== null) {
+                options.spool.markReviseApplied(
+                  signalId,
+                  mut.latestRevisedAt,
+                  clock(),
+                  mut.latestReviseOrderKey ?? undefined,
+                );
+              }
+            } else {
+              const revCmdId = makeReviseCommandId(
+                signalId,
+                got.signal.rev,
+                revPrepared.bodyHash,
+              );
+              const revRes = await options.client.signalIngest(
+                {
+                  id: revCmdId,
+                  type: 'signal.revise',
+                  actor: 'system',
+                  expectedRev: got.signal.rev,
+                  payload: {
+                    signalId,
+                    bodyHash: revPrepared.bodyHash,
+                    bodyBytes: revPrepared.bodyBytes,
+                  },
+                },
+                revPrepared.body,
+              );
+              if ('outcome' in revRes && revRes.outcome === 'accepted') {
+                if (mut.latestRevisedAt !== null) {
+                  options.spool.markReviseApplied(
+                    signalId,
+                    mut.latestRevisedAt,
+                    clock(),
+                    mut.latestReviseOrderKey ?? undefined,
+                  );
+                }
+              } else if ('outcome' in revRes && revRes.outcome === 'rejected') {
+                const reason = `${revRes.rejection.code}: ${revRes.rejection.message}`;
+                options.spool.markDeadLetter(row.spoolId, reason, clock());
+                options.onDeadLetter?.(row.spoolId, reason);
+                continue;
+              } else {
+                uncertainSignals.add(signalId);
+                continue;
+              }
+            }
+          }
+        }
         options.spool.markIngested(row.spoolId, clock());
+        const postMut = options.spool.getSignalMutationState(signalId);
+        if (postMut !== null && postMut.redactedAt !== null) {
+          options.spool.scrubRedactedSpoolPayloads(ev.channelId, ev.sourceId);
+        }
+        options.onChannelSeen?.(ev.channelId);
         processed += 1;
         continue;
       }
@@ -873,13 +1303,31 @@ export async function drainSpoolBatch(options: {
       if (uncertainSignals.has(signalId)) {
         continue;
       }
+      // Enforce monotonic edit ordering & post-redact suppression durably in signal_mutation_state!
+      const recorded = options.spool.recordPendingRevise(
+        signalId,
+        ev.revisedAt,
+        ev.body,
+        clock(),
+        ev.sourceOrderKey,
+      );
+      if (!recorded.accepted) {
+        options.spool.markIngested(row.spoolId, clock());
+        if (recorded.state.redactedAt !== null) {
+          options.spool.scrubRedactedSpoolPayloads(ev.channelId, ev.sourceId);
+        }
+        processed += 1;
+        continue;
+      }
       let currentRev = 1;
       let currentHash = '';
+      let currentRedacted = false;
       let exists = false;
       try {
         const got = await options.client.signalGet(signalId);
         currentRev = got.signal.rev;
         currentHash = got.signal.bodyHash;
+        currentRedacted = got.signal.redacted;
         exists = true;
       } catch (err) {
         if (isNotFoundRpcError(err)) {
@@ -890,6 +1338,13 @@ export async function drainSpoolBatch(options: {
         }
       }
       if (!exists) {
+        // Durably stored in signal_mutation_state with latest_revise_applied=0; will apply immediately when message_upsert arrives!
+        options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
+      }
+      if (currentRedacted) {
+        options.spool.markRedactApplied(signalId, clock());
         options.spool.markIngested(row.spoolId, clock());
         processed += 1;
         continue;
@@ -905,6 +1360,7 @@ export async function drainSpoolBatch(options: {
       };
       const prepared = prepareUpsertBody(signalId, fallbackBase, ev.body);
       if (prepared.bodyHash === currentHash) {
+        options.spool.markReviseApplied(signalId, ev.revisedAt, clock(), ev.sourceOrderKey);
         options.spool.markIngested(row.spoolId, clock());
         processed += 1;
         continue;
@@ -928,6 +1384,7 @@ export async function drainSpoolBatch(options: {
         continue;
       }
       if ('outcome' in res && res.outcome === 'accepted') {
+        options.spool.markReviseApplied(signalId, ev.revisedAt, clock(), ev.sourceOrderKey);
         options.spool.markIngested(row.spoolId, clock());
         processed += 1;
         continue;
@@ -949,8 +1406,13 @@ export async function drainSpoolBatch(options: {
       if (uncertainSignals.has(signalId)) {
         continue;
       }
+      const redactReason = ev.reason === 'owner_request' ? 'owner_request' : 'recalled_at_source';
+      // Durably record pending redact in signal_mutation_state (and scrub any already-ingested spool plaintext!)
+      options.spool.recordPendingRedact(signalId, ev.redactedAt, redactReason, clock());
+      options.spool.scrubRedactedSpoolPayloads(ev.channelId, ev.sourceId);
       let currentRev: number | null = null;
       let alreadyDone = false;
+      let signalNotFound = false;
       try {
         const got = await options.client.signalGet(signalId);
         if (got.signal.redacted) {
@@ -960,14 +1422,22 @@ export async function drainSpoolBatch(options: {
         }
       } catch (err) {
         if (isNotFoundRpcError(err)) {
-          alreadyDone = true;
+          signalNotFound = true;
         } else {
           // Transient error: NEVER drop a redact! Leave pending for retry.
           throw err;
         }
       }
-      if (alreadyDone || currentRev === null) {
+      if (signalNotFound) {
+        // Durably recorded with redact_applied=0; will apply immediately when message_upsert arrives!
         options.spool.markIngested(row.spoolId, clock());
+        processed += 1;
+        continue;
+      }
+      if (alreadyDone || currentRev === null) {
+        options.spool.markRedactApplied(signalId, clock());
+        options.spool.markIngested(row.spoolId, clock());
+        options.spool.scrubRedactedSpoolPayloads(ev.channelId, ev.sourceId);
         processed += 1;
         continue;
       }
@@ -979,11 +1449,13 @@ export async function drainSpoolBatch(options: {
         expectedRev: currentRev,
         payload: {
           signalId,
-          reason: ev.reason,
+          reason: redactReason,
         },
       });
       if ('outcome' in res && res.outcome === 'accepted') {
+        options.spool.markRedactApplied(signalId, clock());
         options.spool.markIngested(row.spoolId, clock());
+        options.spool.scrubRedactedSpoolPayloads(ev.channelId, ev.sourceId);
         processed += 1;
         continue;
       }

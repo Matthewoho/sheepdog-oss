@@ -157,6 +157,7 @@ export interface LarkTrackedMessageMeta {
   readonly chatId: string;
   readonly channelKind: ChannelAudienceKind;
   readonly dmPeer?: 'self_bot' | 'other';
+  readonly lastBody?: string;
 }
 
 export interface LarkChannelPlugin extends ChannelPlugin {
@@ -1067,6 +1068,7 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): LarkChanne
   let lastChatListRefreshAt = 0;
   const knownChatTypes = new Map<string, string>();
   const recentPolledMessages = new Map<string, LarkTrackedMessageMeta>();
+  const redactedPolledMessageIds = new Set<string>();
   const seenPolledReactions = new Set<string>();
   const scheduledImageDownloads = new Set<string>();
   const activeMediaDownloads = new Set<Promise<void>>();
@@ -1247,6 +1249,7 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): LarkChanne
                 chatId: extChat,
                 channelKind: ev.channelKind,
                 ...(ev.dmPeer !== undefined ? { dmPeer: ev.dmPeer } : {}),
+                lastBody: ev.body,
               },
               MAX_TRACKED_POLL_MESSAGES,
             );
@@ -1461,9 +1464,24 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): LarkChanne
 
             for (const msg of searchRes.messages) {
               if (ac.signal.aborted) break;
-              if (msg.deleted === true) continue;
               if (!isSafeLarkId(msg.chatId, 'oc')) continue;
               if (ignoreMutedChats && mutedChatIds.has(msg.chatId)) continue;
+
+              if (msg.deleted === true) {
+                if (!redactedPolledMessageIds.has(msg.messageId)) {
+                  await sink.onEvent({
+                    type: 'message_redact',
+                    platform: 'lark',
+                    sourceId: msg.messageId,
+                    channelId: `lark:${msg.chatId}`,
+                    redactedAt: Math.max(Date.now(), msg.createTimeMs),
+                    reason: 'recalled_at_source',
+                  });
+                  addBoundedSet(redactedPolledMessageIds, msg.messageId, MAX_TRACKED_POLL_MESSAGES);
+                }
+                if (msg.createTimeMs > maxSeenMs) maxSeenMs = msg.createTimeMs;
+                continue;
+              }
 
               const rawMentions: LarkRawMention[] = msg.mentions.map((m) => ({
                 ...(m.key !== undefined ? { key: m.key } : {}),
@@ -1486,6 +1504,40 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): LarkChanne
                     ? 'self_bot'
                     : 'other'
                   : undefined;
+
+              const prevMeta = recentPolledMessages.get(msg.messageId);
+              if (msg.updated === true && prevMeta !== undefined) {
+                if (prevMeta.lastBody === undefined || prevMeta.lastBody !== parsedContent.text) {
+                  await sink.onEvent({
+                    type: 'message_revise',
+                    platform: 'lark',
+                    sourceId: msg.messageId,
+                    channelId: `lark:${msg.chatId}`,
+                    channelKind,
+                    senderRef: msg.senderId || 'unknown',
+                    isSelfBot: false,
+                    revisedAt: Math.max(msg.updateTimeMs ?? Date.now(), msg.createTimeMs),
+                    body: parsedContent.text,
+                  });
+                  if (isSafeLarkId(msg.messageId, 'om')) {
+                    setBoundedMap(
+                      recentPolledMessages,
+                      msg.messageId,
+                      {
+                        chatId: msg.chatId,
+                        channelKind,
+                        ...(dmPeer !== undefined ? { dmPeer } : {}),
+                        lastBody: parsedContent.text,
+                      },
+                      MAX_TRACKED_POLL_MESSAGES,
+                    );
+                  }
+                }
+                if (msg.createTimeMs > maxSeenMs) {
+                  maxSeenMs = msg.createTimeMs;
+                }
+                continue;
+              }
 
               const mentionList = [...parsedContent.mentions];
               for (const m of msg.mentions) {
@@ -1523,6 +1575,23 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): LarkChanne
 
               await sink.onEvent(ev);
 
+              // Post-restart edit coverage: when `updated === true` on a message not yet in in-memory
+              // `recentPolledMessages`, also emit `message_revise` so already-ingested signals get updated
+              // (while brand-new signals cleanly no-op on identical bodyHash).
+              if (msg.updated === true) {
+                await sink.onEvent({
+                  type: 'message_revise',
+                  platform: 'lark',
+                  sourceId: msg.messageId,
+                  channelId: `lark:${msg.chatId}`,
+                  channelKind,
+                  senderRef: msg.senderId || 'unknown',
+                  isSelfBot: false,
+                  revisedAt: Math.max(msg.updateTimeMs ?? Date.now(), msg.createTimeMs),
+                  body: parsedContent.text,
+                });
+              }
+
               if (isSafeLarkId(msg.messageId, 'om')) {
                 setBoundedMap(
                   recentPolledMessages,
@@ -1531,6 +1600,7 @@ export function createLarkChannelPlugin(options: LarkChannelOptions): LarkChanne
                     chatId: msg.chatId,
                     channelKind,
                     ...(dmPeer !== undefined ? { dmPeer } : {}),
+                    lastBody: parsedContent.text,
                   },
                   MAX_TRACKED_POLL_MESSAGES,
                 );

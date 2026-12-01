@@ -135,6 +135,8 @@ export interface SayRequest {
   readonly rollback?: string;
   readonly floor?: string;
   readonly evidenceIntentIds?: readonly string[];
+  /** Subset of `evidenceIntentIds` verified against real ledger `intent.judged` (`decision: 'allow'`) events. */
+  readonly verifiedEvidenceIntentIds?: readonly string[];
 }
 
 export interface OutboundGateFinding {
@@ -200,6 +202,11 @@ export interface OfflineToolGateResult {
   readonly ownMcpTool?: boolean;
   readonly exitPlanMode?: boolean;
   readonly rawEffect?: Effect;
+}
+
+export interface RenderProfileRulesOptions {
+  readonly partyId?: string;
+  readonly includeVip?: boolean;
 }
 
 export interface RenderedProfileRules {

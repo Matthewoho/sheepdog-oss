@@ -485,6 +485,45 @@ async function main(): Promise<void> {
           shadowMode: cfg.shadowMode,
           ...(shadowPlatforms.size > 0 ? { shadowPlatforms } : {}),
         });
+        const AUDIENCE_PREWARM_COOLDOWN_MS = 60_000;
+        const prewarmedChannelsAt = new Map<string, number>();
+        const prewarmingChannels = new Set<string>();
+        const prewarmChannelAudience = (channelId: string): void => {
+          if (cfg.shadowMode || channelId.startsWith('web:') || rootAc.signal.aborted) {
+            return;
+          }
+          const colonIdx = channelId.indexOf(':');
+          if (colonIdx <= 0) return;
+          const platform = channelId.slice(0, colonIdx);
+          if (shadowPlatforms.has(platform)) {
+            return;
+          }
+          const nowMs = Date.now();
+          const lastAt = prewarmedChannelsAt.get(channelId);
+          if (lastAt !== undefined && nowMs - lastAt < AUDIENCE_PREWARM_COOLDOWN_MS) {
+            return;
+          }
+          if (prewarmingChannels.has(channelId)) {
+            return;
+          }
+          prewarmingChannels.add(channelId);
+          prewarmedChannelsAt.set(channelId, nowMs);
+          if (prewarmedChannelsAt.size > 2_000) {
+            const oldestKey = prewarmedChannelsAt.keys().next().value;
+            if (oldestKey !== undefined) {
+              prewarmedChannelsAt.delete(oldestKey);
+            }
+          }
+          void registry
+            .refreshAudience(channelId, client, rootAc.signal)
+            .catch(() => {
+              prewarmedChannelsAt.delete(channelId);
+            })
+            .finally(() => {
+              prewarmingChannels.delete(channelId);
+            });
+        };
+
         const drainOptions = {
           spool: spoolRef,
           client,
@@ -497,6 +536,9 @@ async function main(): Promise<void> {
           },
           onAudienceChanged: async (channelId: string) => {
             await registry.refreshAudience(channelId, client, rootAc.signal);
+          },
+          onChannelSeen: (channelId: string) => {
+            prewarmChannelAudience(channelId);
           },
           onDeadLetter: (spoolId: number, reason: string) => {
             process.stderr.write(

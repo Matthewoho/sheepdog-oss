@@ -9,6 +9,7 @@ import {
 import type {
   ActionExecuteParams,
   ActionExecuteResult,
+  AudienceInvalidateResult,
   AudienceUpsertParams,
   AudienceUpsertResult,
   ControlSubmitParams,
@@ -468,6 +469,19 @@ export class SheepdogClient {
     const { connection } = await this.connect();
     try {
       return await connection.audienceUpsert(params, timeoutMs);
+    } finally {
+      await connection.close().catch(() => undefined);
+    }
+  }
+
+  async audienceInvalidate(
+    channelId: string,
+    observedAt?: number,
+    timeoutMs?: number,
+  ): Promise<AudienceInvalidateResult> {
+    const { connection } = await this.connect();
+    try {
+      return await connection.audienceInvalidate(channelId, observedAt, timeoutMs);
     } finally {
       await connection.close().catch(() => undefined);
     }

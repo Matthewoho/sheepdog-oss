@@ -7,10 +7,12 @@ import { ChannelDeliveryError, type ChannelInboundEvent } from '@sheepdog/channe
 import { ChannelInboundSpool, SecretRedactor } from '@sheepdog/channel/runtime';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  TELEGRAM_ALLOWED_UPDATES,
   TELEGRAM_CAPABILITIES,
   TELEGRAM_MAX_CALLBACK_BYTES,
   createTelegramChannelPlugin,
   normalizeTelegramUpdate,
+  normalizeTelegramUpdates,
 } from '../src/index.js';
 
 async function waitUntil(pred: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
@@ -212,7 +214,8 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
     });
 
     try {
-      expect(TELEGRAM_CAPABILITIES.supportsRedact).toBe(false);
+      expect(TELEGRAM_CAPABILITIES.supportsRedact).toBe(true);
+      expect(TELEGRAM_ALLOWED_UPDATES).toContain('deleted_business_messages');
       expect(TELEGRAM_CAPABILITIES.idempotencyWindowMs).toBe(0);
       expect(TELEGRAM_CAPABILITIES.maxCallbackBytes).toBe(TELEGRAM_MAX_CALLBACK_BYTES);
 
@@ -456,6 +459,84 @@ describe('Spec 006 Wave 2 C8: @sheepdog/channel-telegram E2E', () => {
         type: 'audience_changed',
         channelId: 'telegram:-12345',
       });
+
+      // P1-1: Attachment-only threaded media message (photo/document without text/caption) is preserved with '[attachment]'!
+      const photoThread = normalizeTelegramUpdate(
+        {
+          update_id: 901,
+          message: {
+            message_id: 42,
+            message_thread_id: 777,
+            date: 1700000123,
+            from: { id: 10001, is_bot: false },
+            chat: { id: -100777888, type: 'supergroup', is_forum: true },
+            photo: [{ file_id: 'AgACAgIAAxkBAAIB', width: 800, height: 600 }],
+          },
+        },
+        undefined,
+      );
+      expect(photoThread.event).toMatchObject({
+        type: 'message_upsert',
+        platform: 'telegram',
+        channelId: 'telegram:-100777888',
+        channelKind: 'topic_group',
+        body: '[attachment]',
+        contentType: 'media',
+        threadExternalId: '777',
+      });
+
+      const docThread = normalizeTelegramUpdate(
+        {
+          update_id: 902,
+          message: {
+            message_id: 43,
+            message_thread_id: 777,
+            date: 1700000124,
+            from: { id: 10001, is_bot: false },
+            chat: { id: -100777888, type: 'supergroup', is_forum: true },
+            document: { file_id: 'BQACAgIAAxkBAAIC', file_name: 'report.pdf' },
+          },
+        },
+        undefined,
+      );
+      expect(docThread.event).toMatchObject({
+        type: 'message_upsert',
+        body: '[attachment]',
+        contentType: 'media',
+        threadExternalId: '777',
+      });
+
+      // Round 2 Fix 4.2: deleted_business_messages produces message_redact per deleted message_id
+      const bizDel = normalizeTelegramUpdates(
+        {
+          update_id: 903,
+          deleted_business_messages: {
+            business_connection_id: 'bc_001',
+            chat: { id: 10001, type: 'private' },
+            message_ids: [88, 89],
+          },
+        },
+        undefined,
+        1_750_000_000_000,
+      );
+      expect(bizDel.events).toEqual([
+        {
+          type: 'message_redact',
+          platform: 'telegram',
+          sourceId: '10001:88',
+          channelId: 'telegram:10001',
+          redactedAt: 1_750_000_000_000,
+          reason: 'recalled_at_source',
+        },
+        {
+          type: 'message_redact',
+          platform: 'telegram',
+          sourceId: '10001:89',
+          channelId: 'telegram:10001',
+          redactedAt: 1_750_000_000_000,
+          reason: 'recalled_at_source',
+        },
+      ]);
     } finally {
       await mock.close();
     }

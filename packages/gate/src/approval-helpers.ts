@@ -143,9 +143,10 @@ export function checkAudienceTightening(
     return `audience_widened_${snapshot.channelKind}_to_${live.channelKind}`;
   }
   const prevWasMass =
-    snapshot.channelKind !== 'dm' &&
-    snapshot.memberCount !== null &&
-    snapshot.memberCount >= snapshot.massReachThreshold;
+    (!snapshot.wasAuthoritative && snapshot.memberCount === null) ||
+    (snapshot.channelKind !== 'dm' &&
+      snapshot.memberCount !== null &&
+      snapshot.memberCount >= snapshot.massReachThreshold);
   const nowIsMass =
     live.channelKind !== 'dm' &&
     live.channelKind !== 'internal' &&

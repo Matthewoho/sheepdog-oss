@@ -11,6 +11,7 @@ export {
   DEFAULT_MAX_SPOOL_ENTRIES,
   SpoolLockBusyError,
   SpoolOverflowError,
+  buildSkeletonBaseFromUpsert,
   drainSpoolBatch,
   toIntakeSourceRecord,
   type ChannelInboundSpoolOptions,

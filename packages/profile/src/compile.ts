@@ -248,9 +248,31 @@ export function mergeProfileLayers(
       layer.routing?.selfBotSenders,
     );
 
+    const mergedPersona =
+      layer.persona !== undefined
+        ? {
+            ...merged.persona,
+            ...(layer.persona.assistantName !== undefined
+              ? { assistantName: layer.persona.assistantName }
+              : {}),
+            ...(layer.persona.ownerPartyId !== undefined
+              ? { ownerPartyId: layer.persona.ownerPartyId }
+              : {}),
+            ...(layer.persona.triagePartyId !== undefined
+              ? { triagePartyId: layer.persona.triagePartyId }
+              : {}),
+            ...(layer.persona.commonPlaybook !== undefined
+              ? { commonPlaybook: layer.persona.commonPlaybook }
+              : {}),
+            ...(layer.persona.vipPlaybook !== undefined
+              ? { vipPlaybook: layer.persona.vipPlaybook }
+              : {}),
+          }
+        : merged.persona;
+
     const nextCandidate: ProfileInput = {
       schemaVersion: 1,
-      persona: layer.persona ?? merged.persona,
+      persona: mergedPersona,
       kernelParams: layer.kernelParams ?? merged.kernelParams,
       lexicon: {
         parties: mergeById(merged.lexicon.parties, layer.lexicon?.parties, dis?.parties),

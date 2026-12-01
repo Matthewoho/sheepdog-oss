@@ -342,6 +342,7 @@ export interface OutboxStore {
     },
   ): void;
   getAudienceCache(channelId: string): AudienceCacheRow | undefined;
+  invalidateAudienceCache(channelId: string, observedAt: number): boolean;
   getOwnerBotDmChannelId(): string | undefined;
   listOwnerBotDmChannelIds(): readonly string[];
   listVerifiedOwnerOnlyChannels(now: number): readonly AudienceCacheRow[];
@@ -358,6 +359,16 @@ export interface OutboxStore {
   scrubExpiredPayloads(now: number, retentionMs: number): number;
   putReceiptNote(deliveryId: string, noteHash: string, noteText: string, storedAt: number): void;
   getReceiptNote(deliveryId: string, noteHash: string): string | undefined;
+  upsertSignalThreadRef(signalId: string, channelId: string, threadRef: string, updatedAt: number): void;
+  upsertSignalThreadRefsBatch(
+    rows: ReadonlyArray<{
+      readonly signalId: string;
+      readonly channelId: string;
+      readonly threadRef: string;
+      readonly updatedAt: number;
+    }>,
+  ): void;
+  getSignalThreadRef(signalId: string): string | undefined;
   close(): void;
 }
 
@@ -761,6 +772,13 @@ const CREATE_V3_TABLES_SQL = `
     note_text TEXT NOT NULL,
     stored_at INTEGER NOT NULL,
     PRIMARY KEY (delivery_id, note_hash)
+  );
+
+  CREATE TABLE IF NOT EXISTS signal_thread_refs (
+    signal_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    thread_ref TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
   );
 `;
 
@@ -1998,6 +2016,28 @@ export function openOutboxStore(dataDir: string): OutboxStore {
 
     upsertAudienceCache(entry): void {
       runTxn(db, () => {
+        const existingRaw = db
+          .prepare(
+            `SELECT observed_at, has_external_org, owner_only FROM audience_cache WHERE channel_id = ?`,
+          )
+          .get(entry.channelId);
+        if (existingRaw !== undefined && typeof existingRaw === 'object' && existingRaw !== null) {
+          const existingObservedAt = readNum(existingRaw, 'observed_at');
+          if (entry.observedAt < existingObservedAt) {
+            // Out-of-order stale refresh MUST NOT overwrite a newer observation or revocation!
+            return;
+          }
+          if (entry.observedAt === existingObservedAt) {
+            const existingHasExternalOrg = readNum(existingRaw, 'has_external_org') !== 0;
+            const existingOwnerOnly = readNum(existingRaw, 'owner_only') !== 0;
+            const looserExternal = existingHasExternalOrg && !entry.hasExternalOrg;
+            const looserOwnerOnly = !existingOwnerOnly && entry.ownerOnly === true;
+            if (looserExternal || looserOwnerOnly) {
+              // Same-millisecond tie-break: fail closed — a looser row MUST NEVER overwrite a tighter row!
+              return;
+            }
+          }
+        }
         if (entry.isOwnerBotDm) {
           // Ensure at most one pinned ownerBotDmChannelId per platform prefix
           const prefix = entry.channelId.includes(':')
@@ -2033,6 +2073,38 @@ export function openOutboxStore(dataDir: string): OutboxStore {
       return row === undefined ? undefined : parseAudienceCacheRow(row);
     },
 
+    invalidateAudienceCache(channelId: string, observedAt: number): boolean {
+      let invalidated = false;
+      runTxn(db, () => {
+        const existingRaw = db
+          .prepare(`SELECT observed_at, channel_kind FROM audience_cache WHERE channel_id = ?`)
+          .get(channelId);
+        let channelKind = 'group';
+        if (existingRaw !== undefined && typeof existingRaw === 'object' && existingRaw !== null) {
+          const existingObservedAt = readNum(existingRaw, 'observed_at');
+          if (observedAt < existingObservedAt) {
+            // A strictly newer authoritative observation already landed; do not regress its watermark.
+            return;
+          }
+          const existingKind = readNullableStr(existingRaw, 'channel_kind');
+          if (existingKind !== null && existingKind.length > 0) {
+            channelKind = existingKind;
+          }
+        }
+        // Persist a fail-closed tombstone (`ttl_ms = 0`, `has_external_org = 1`, `owner_only = 0`)
+        // instead of deleting the row so any older in-flight refresh (`entry.observedAt < observedAt`)
+        // or same-ms looser refresh is blocked by monotonic ordering in `upsertAudienceCache`!
+        db.prepare(`
+          INSERT OR REPLACE INTO audience_cache (
+            channel_id, channel_kind, has_external_org, member_count, observed_at, ttl_ms,
+            owner_only, is_owner_bot_dm, checked_with_token_kind
+          ) VALUES (?, ?, 1, 999999, ?, 0, 0, 0, 'bot')
+        `).run(channelId, channelKind, observedAt);
+        invalidated = true;
+      });
+      return invalidated;
+    },
+
     getOwnerBotDmChannelId(): string | undefined {
       const row = db
         .prepare(
@@ -2066,7 +2138,7 @@ export function openOutboxStore(dataDir: string): OutboxStore {
         .prepare(`SELECT * FROM audience_cache WHERE owner_only = 1 OR is_owner_bot_dm = 1`)
         .all()
         .map(parseAudienceCacheRow);
-      return rows.filter((r) => r.isOwnerBotDm || now - r.observedAt <= r.ttlMs);
+      return rows.filter((r) => r.ttlMs > 0 && (r.isOwnerBotDm || now - r.observedAt <= r.ttlMs));
     },
 
     setWebEndpoint(webUrl: string, now: number): void {
@@ -2173,6 +2245,35 @@ export function openOutboxStore(dataDir: string): OutboxStore {
       ) {
         const val: unknown = Reflect.get(row, 'note_text');
         return typeof val === 'string' ? val : undefined;
+      }
+      return undefined;
+    },
+
+    upsertSignalThreadRef(signalId, channelId, threadRef, updatedAt) {
+      db.prepare(
+        `INSERT OR REPLACE INTO signal_thread_refs (signal_id, channel_id, thread_ref, updated_at) VALUES (?, ?, ?, ?)`,
+      ).run(signalId, channelId, threadRef, updatedAt);
+    },
+
+    upsertSignalThreadRefsBatch(rows) {
+      if (rows.length === 0) return;
+      runTxn(db, () => {
+        const stmt = db.prepare(
+          `INSERT OR REPLACE INTO signal_thread_refs (signal_id, channel_id, thread_ref, updated_at) VALUES (?, ?, ?, ?)`,
+        );
+        for (const r of rows) {
+          stmt.run(r.signalId, r.channelId, r.threadRef, r.updatedAt);
+        }
+      });
+    },
+
+    getSignalThreadRef(signalId) {
+      const row = db
+        .prepare(`SELECT thread_ref FROM signal_thread_refs WHERE signal_id = ?`)
+        .get(signalId);
+      if (row !== undefined && typeof row === 'object' && row !== null && Object.hasOwn(row, 'thread_ref')) {
+        const val: unknown = Reflect.get(row, 'thread_ref');
+        return typeof val === 'string' && val.length > 0 ? val : undefined;
       }
       return undefined;
     },
