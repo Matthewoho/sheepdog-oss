@@ -1706,8 +1706,17 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               cur = parent;
             }
           }
+          const callerExtraRoots: string[] = [];
+          if (p.extraProtectedRoots !== undefined) {
+            for (const rawRoot of p.extraProtectedRoots) {
+              const absRoot = resolve(rawRoot);
+              callerExtraRoots.push(absRoot, resolveRealOrParent(absRoot));
+            }
+          }
           const preCheckProtectedRoots =
-            cwdRoots.length > 0 ? [...protectedRoots, ...cwdRoots] : protectedRoots;
+            cwdRoots.length > 0 || callerExtraRoots.length > 0
+              ? [...protectedRoots, ...cwdRoots, ...callerExtraRoots]
+              : protectedRoots;
           const preSp = classifyToolCall(
             toolCall,
             {
@@ -1835,6 +1844,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
               p.cwd !== undefined && p.cwd.trim().length > 0
                 ? [
                     ...protectedRoots,
+                    ...callerExtraRoots,
                     resolve(join(p.cwd, '.agents', 'hooks.json')),
                     resolveRealOrParent(join(p.cwd, '.agents', 'hooks.json')),
                     resolve(join(p.cwd, '.codex', 'hooks.json')),
@@ -1844,7 +1854,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                     resolve(join(p.cwd, '.gemini', 'settings.json')),
                     resolveRealOrParent(join(p.cwd, '.gemini', 'settings.json')),
                   ]
-                : protectedRoots;
+                : callerExtraRoots.length > 0
+                  ? [...protectedRoots, ...callerExtraRoots]
+                  : protectedRoots;
             const jitJudgeCmdId = `gate_jit_${matchingTicket.askRef}`;
             const ticketIntents: readonly Intent[] =
               profForTicket !== null
@@ -2280,6 +2292,7 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
             p.cwd !== undefined && p.cwd.trim().length > 0
               ? [
                   ...protectedRoots,
+                  ...callerExtraRoots,
                   resolve(join(p.cwd, '.agents', 'hooks.json')),
                   resolveRealOrParent(join(p.cwd, '.agents', 'hooks.json')),
                   resolve(join(p.cwd, '.codex', 'hooks.json')),
@@ -2289,7 +2302,9 @@ export function createGateExtension(options: GateExtensionOptions = {}): DaemonR
                   resolve(join(p.cwd, '.gemini', 'settings.json')),
                   resolveRealOrParent(join(p.cwd, '.gemini', 'settings.json')),
                 ]
-              : protectedRoots;
+              : callerExtraRoots.length > 0
+                ? [...protectedRoots, ...callerExtraRoots]
+                : protectedRoots;
           const intents: readonly Intent[] =
             prof !== null
               ? classifyToolCall(

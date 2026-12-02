@@ -527,6 +527,7 @@ export const GateToolCallParamsSchema = z
     toolCall: GateToolCallShapeSchema,
     cwd: NonEmptyStringSchema.optional(),
     realPaths: z.array(NonEmptyStringSchema).optional(),
+    extraProtectedRoots: z.array(NonEmptyStringSchema).max(32).optional(),
     mcpServerName: NonEmptyStringSchema.optional(),
   })
   .strict();

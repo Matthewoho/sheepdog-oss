@@ -732,6 +732,9 @@ export async function runHookHotPath(
       toolCall,
       ...(cwd !== undefined ? { cwd } : {}),
       ...(realPaths.length > 0 ? { realPaths } : {}),
+      ...(config.extraProtectedRoots.length > 0
+        ? { extraProtectedRoots: config.extraProtectedRoots.map((r) => resolve(r)) }
+        : {}),
       mcpServerName,
     },
     config.rpcTimeoutMs,
