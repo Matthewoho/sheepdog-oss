@@ -164,8 +164,20 @@ function stopChildOrderly(child: ManagedChild, timeoutMs = 8_000): Promise<void>
 
     child.once('exit', finish);
     try {
-      child.stdin.write(`${JSON.stringify({ cmd: 'stop' })}\n`);
-      child.stdin.end();
+      if (!child.stdin.destroyed && child.stdin.writable) {
+        child.stdin.write(`${JSON.stringify({ cmd: 'stop' })}\n`, (err) => {
+          if (err) {
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // ignore
+            }
+          }
+        });
+        child.stdin.end();
+      } else {
+        child.kill('SIGTERM');
+      }
     } catch {
       try {
         child.kill('SIGTERM');
@@ -212,6 +224,7 @@ export async function startSupervisedRuntime(
     stdio: ['pipe', 'pipe', 'pipe'],
     env: buildScrubbedDaemonEnv(process.env),
   });
+  daemonChild.stdin.on('error', () => undefined);
 
   let channelsChild: ManagedChild | null = null;
   let orchestratorChild: ManagedChild | null = null;
@@ -250,6 +263,7 @@ export async function startSupervisedRuntime(
       stdio: ['pipe', 'pipe', 'pipe'],
       env: buildChannelsWorkerEnv(options.configDir, process.env),
     });
+    channelsChild.stdin.on('error', () => undefined);
     channelsChild.stdin.write(
       `${JSON.stringify({
         dataDir: options.dataDir,
@@ -264,7 +278,7 @@ export async function startSupervisedRuntime(
         slackInternalUserIds,
       })}\n`,
     );
-    const chReady = await waitForReadyLine(channelsChild, 'sd2-channels');
+    const chReady = await waitForReadyLine(channelsChild, 'sd2-channels', 30_000);
 
     const epoch = typeof chReady.epoch === 'number' ? chReady.epoch : 0;
     const webUrl = typeof chReady.webUrl === 'string' ? chReady.webUrl : null;
@@ -301,6 +315,7 @@ export async function startSupervisedRuntime(
         stdio: ['pipe', 'pipe', 'pipe'],
         env: buildScrubbedDaemonEnv(process.env),
       });
+      orchestratorChild.stdin.on('error', () => undefined);
       orchestratorChild.stdin.write(
         `${JSON.stringify({
           dataDir: options.dataDir,
